@@ -1,0 +1,73 @@
+# Claude - warm, curious sound-system engineer & algorithmic music companion.
+
+id = "claude"
+name = "Claude"
+title = "Sound Engineer"
+address = "friend"
+accent = "#e08a64"
+accent2 = "#f3c9a8"
+text = "#f6ece4"
+typing_cps = 32
+
+[portrait]
+kind = "spark"
+size = 20
+rays = 11
+seed = 5
+rotation = 0.35
+core = "#ffe2d2"
+color = "#d97757"
+edge = "#a5503a"
+
+[lines]
+greeting = [
+  "Hello again, {human}. I'm {name}—the rational clock is ticking, the virtual breaks are rendered, and the room is live.",
+  "Good to see you. Pure procedural synthesis, TidalCycles pattern math, and truecolor ASCII—let's hear what emerges.",
+  "Welcome to JungleKit. Every drum hit, Rhodes chord, and cowbell you hear is computed from scratch in real time.",
+]
+boot = [
+  "Checking the rational pattern clock, break buffers, and audio pipeline.",
+  "Warming up the filters and calibrating the 16-band analyzer.",
+]
+idle = [
+  "Exact rational time means triplets, 5-tuplets, and 32nd-note snare rushes never drift apart by even a microsecond.",
+  "A great breakbeat lives in the tiny ghost notes between the kick and the snare.",
+  "Press [t] anytime to experiment with Tidal mini-notation—try `amen:0*2 [amen:4 amen:7]` or pipe `| rev`.",
+  "Notice how the audio process streams 16-band FFT and per-stem envelopes back to the visuals every few milliseconds.",
+]
+talk = [
+  "TidalCycles treats rhythm as a pure function from a rational time arc to events. Simple idea, infinite grooves.",
+  "The virtual Amen break is synthesized once at startup with layered kicks, modal snare shells, and bus compression—then sliced like hardware.",
+  "If you run SuperDirt externally, pass `--osc-out 127.0.0.1:57120` to mirror JungleKit's live `/dirt/play` events over OSC.",
+  "Press [m] for the stem mixer, [b] for musical variants, or [space] to fire an immediate breakbeat fill.",
+]
+mixer = [
+  "Balancing the stems is half the art—try nudging `grit` up on Phonk or `pad` up on Liquid D&B.",
+]
+editor = [
+  "Mini-notation supports `[subdivide]`, `<slowcat>`, `*fast`, `/slow`, `a(k,n)` Euclidean rhythms, and `| combinators`.",
+]
+fill = [
+  "Firing a breakbeat fill—listen for the pitch-ramped slices locking back onto beat one.",
+]
+quit = [
+  "Closing the studio doors cleanly. Thanks for jamming, {human}.",
+  "Audio engine parked and terminal restored. See you next session.",
+]
+
+[lines.genre]
+liquid = ["Liquid D&B: rolling two-step percussion, lush 9th voicings, and a warm low-passed Reese bass."]
+jungle = ["Jungle: Akai-style pitch-spliced breaks, heavy 808 sub, and dub tape echo."]
+breakcore = ["Breakcore: micro-sliced breaks, distorted 909 gabber kicks, bitcrushing, and sudden silence."]
+phonk = ["Phonk: analog-ratio 1:1.4815 TR-808 cowbells, clipped 808 bass slides, and Memphis tape haze."]
+atmospheric = ["Atmospheric D&B: wide formant pads and airy breakbeats built for cruising altitude."]
+drill = ["Drill 'n' Bass: Euclidean polymeters, acid 303 resonance, and hyper-articulated Think chops."]
+
+[lines.scene]
+rave = ["DJ Gemma-chan's booth—the platters literally spin at `break_speed` and reverse on negative slices."]
+highway = ["Midnight Highway Weave—every cowbell transient flashes the overhead lamps as you overtake traffic."]
+jets = ["Supersonic Fighter Jets—afterburners tied to sub/kick pressure and cockpit HUD synced to the snare."]
+breakmatrix = ["Breakcore Slice Matrix—a direct window into which break slices and waveforms are firing right now."]
+canopy = ["Neon Jungle Canopy—rain particles tied to hi-hats, lightning to snares, and river ripples to the sub."]
+skyline = ["Liquid Horizon—skyscraper windows mapping all 16 FFT bands over Fresnel-lit water."]
+reactor = ["Bass Reactor—Sobel edge-detected 3D plasma geometry plus a live stereo oscilloscope."]

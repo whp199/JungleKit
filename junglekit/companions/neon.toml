@@ -1,0 +1,168 @@
+# Neon-chan - Gemma-chan's cool, luminous older sister on the midnight decks.
+# Copy this file to ~/.config/junglekit/companions/ to make your own companion.
+
+id = "neon"
+name = "Neon-chan"
+title = "Midnight Selector"
+address = "Captain"
+accent = "#38f2ff"
+accent2 = "#ff5cd6"
+text = "#ecf6ff"
+typing_cps = 34
+
+[portrait]
+kind = "sprite"
+# one character per pixel; "." is transparent. Two pixel rows = one terminal row.
+palette = { K = "#131029", H = "#262256", h = "#3b367d", l = "#6c66c4", c = "#32f0ff", C = "#b6fdff", p = "#ff5cd6", P = "#ffb8ee", s = "#fff1eb", S = "#e8cdc6", b = "#ffa3ca", w = "#ffffff", e = "#32e8ff", E = "#1e6ec4", k = "#161233", m = "#d66b96", M = "#8a2b56", d = "#1c1b36", D = "#312f59" }
+
+[portrait.frames]
+idle = """
+.......KKKKKKKK.......
+.....KKhhhhhhhhKK.....
+....KhhlllhhlllhhK....
+...KhhllhhhhhhllhhK...
+...KhhhhhhHHhhhCChK...
+..KhhhhhHhhhhhHChpPK..
+..KhhhHhhHhhHhhhhpPK..
+..KhhHhsHssssHshhhhK..
+..KhhHsssssssssshhhK..
+..KhHhskkksskkksHhhK..
+..KhHhsweEssweEsHhhK..
+..KhHhscEEsscEEsHhhK..
+..KhHcsbssssssbpHhhK..
+..KhhcssssSssssphhhK..
+..KhhcHsssmmssHphhhK..
+..KhhcHKSssssSKphhhK..
+..KhHcHddKSSKddHpHhK..
+..KhHcdDccppccDdHphK..
+..KHccddDDppDDddppHK..
+..KHcddDddDDddDddpHK..
+...KHddDddddddDddHK...
+....KKddddddddddKK....
+"""
+blink = """
+.......KKKKKKKK.......
+.....KKhhhhhhhhKK.....
+....KhhlllhhlllhhK....
+...KhhllhhhhhhllhhK...
+...KhhhhhhHHhhhCChK...
+..KhhhhhHhhhhhHChpPK..
+..KhhhHhhHhhHhhhhpPK..
+..KhhHhsHssssHshhhhK..
+..KhhHsssssssssshhhK..
+..KhHhssssssssssHhhK..
+..KhHhssssssssssHhhK..
+..KhHhskkksskkksHhhK..
+..KhHcsbssssssbpHhhK..
+..KhhcssssSssssphhhK..
+..KhhcHsssmmssHphhhK..
+..KhhcHKSssssSKphhhK..
+..KhHcHddKSSKddHpHhK..
+..KhHcdDccppccDdHphK..
+..KHccddDDppDDddppHK..
+..KHcddDddDDddDddpHK..
+...KHddDddddddDddHK...
+....KKddddddddddKK....
+"""
+talk = """
+.......KKKKKKKK.......
+.....KKhhhhhhhhKK.....
+....KhhlllhhlllhhK....
+...KhhllhhhhhhllhhK...
+...KhhhhhhHHhhhCChK...
+..KhhhhhHhhhhhHChpPK..
+..KhhhHhhHhhHhhhhpPK..
+..KhhHhsHssssHshhhhK..
+..KhhHsssssssssshhhK..
+..KhHhskkksskkksHhhK..
+..KhHhsweEssweEsHhhK..
+..KhHhscEEsscEEsHhhK..
+..KhHcsbssssssbpHhhK..
+..KhhcssssSssssphhhK..
+..KhhcHsssMMssHphhhK..
+..KhhcHKSsmmsSKphhhK..
+..KhHcHddKSSKddHpHhK..
+..KhHcdDccppccDdHphK..
+..KHccddDDppDDddppHK..
+..KHcddDddDDddDddpHK..
+...KHddDddddddDddHK...
+....KKddddddddddKK....
+"""
+happy = """
+.......KKKKKKKK.......
+.....KKhhhhhhhhKK.....
+....KhhlllhhlllhhK....
+...KhhllhhhhhhllhhK...
+...KhhhhhhHHhhhCChK...
+..KhhhhhHhhhhhHChpPK..
+..KhhhHhhHhhHhhhhpPK..
+..KhhHhsHssssHshhhhK..
+..KhhHsssssssssshhhK..
+..KhHhssssssssssHhhK..
+..KhHhssksssskssHhhK..
+..KhHhskskssksksHhhK..
+..KhHcsbbssssbbpHhhK..
+..KhhcssssSssssphhhK..
+..KhhcHsssmmssHphhhK..
+..KhhcHKSssssSKphhhK..
+..KhHcHddKSSKddHpHhK..
+..KhHcdDccppccDdHphK..
+..KHccddDDppDDddppHK..
+..KHcddDddDDddDddpHK..
+...KHddDddddddDddHK...
+....KKddddddddddKK....
+"""
+
+[lines]
+greeting = [
+  "Evening, {human}. {name} on the midnight selector—sub-bass warm, neon sharp, breaks locked.",
+  "Welcome to the 3 AM frequency, {human}. Gemma left the faders pinned to red, so I smoothed the filter out for us.",
+  "Tokyo highway neon, 174 BPM liquid chords, and clean procedural DSP. Let's ride.",
+]
+boot = [
+  "Synchronizing the rational Tidal clock and warming the tape delay lines...",
+  "Lighting up the midnight spectrum in cyan and magenta.",
+]
+idle = [
+  "There's a calm inside 174 BPM—when the drums move fast enough, the chords feel weightless.",
+  "Gemma insists breakcore is 'relaxing.' I prefer liquid D&B over a rainy waterfront, personally.",
+  "Open [t] to reshape the live pattern in real time. Even a single `~` rest changes the whole pocket.",
+  "Watch the sub-bass envelope bend the perspective lines. Everything here is listening to the mix.",
+]
+talk = [
+  "Press [g] to drift between genres, or [l] to lock your favorite groove while exploring every visual.",
+  "In Phonk, the cowbell's hypnotic edge comes from two detuned square waves at a 1 : 1.4815 ratio.",
+  "Try [r] to switch between crisp ASCII glyphs and velvety half-block pixels—both have their own charm.",
+  "Press [space] whenever you want a live fill or drop transition right on the next beat.",
+]
+mixer = [
+  "Every stem sits on its own fader. Try pulling back the lead and letting the Rhodes and sub breathe.",
+]
+editor = [
+  "Tidal mini-notation is pure rhythm geometry. Try `<0 1 2 3>` or `euclid` patterns like `bd(3,8)`.",
+]
+fill = [
+  "Clean transition into the drop. Feel the room open up.",
+  "Cueing the fill right on the phrase boundary.",
+]
+quit = [
+  "Fading out the midnight broadcast. Catch you on the next late-night drive, {human}.",
+  "Decks parked, echo tail decaying into silence. Take care out there.",
+]
+
+[lines.genre]
+liquid = ["Liquid D&B—warm maj9 voicings gliding over a rolling two-step break. My favorite hour."]
+jungle = ["Classic jungle chops and dub delay. Gemma's grinning ear to ear right now."]
+breakcore = ["196 BPM breakcore. Controlled demolition—just keep an eye on the chaos gauge."]
+phonk = ["Memphis tape grit and midnight drift bass. Built for the Wangan expressway."]
+atmospheric = ["High-altitude atmospheric D&B. Pure horizon light and drifting pads."]
+drill = ["Drill 'n' Bass—fractal polyrhythms and acidic 303 resonance."]
+
+[lines.scene]
+rave = ["My little sister really owns that booth. Look at the crowd moving in sync with the sub."]
+highway = ["Wangan midnight. Tail-lights trailing through the mist, streetlights strobing to the cowbell."]
+jets = ["Supersonic echelon cruising through twilight clouds. Clean lines, hot afterburners."]
+breakmatrix = ["Every break slice mapped straight into cyberspace. Watch the waveform tear on the rush."]
+canopy = ["Bioluminescent monsoon rainforest—electric rain on the hi-hats, thunder on the snares."]
+skyline = ["Liquid Horizon—a whole waterfront skyline acting as our 16-band spectrum analyzer."]
+reactor = ["Bass Reactor. Pure geometry spinning in lockstep with the rational cycle clock."]
