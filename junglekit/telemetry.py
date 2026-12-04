@@ -55,11 +55,14 @@ _SYNTH_MOODS = (
 )
 
 # The engine's telemetry block (1024 samples at 48 kHz) and, in step with the Meter in junglekit.audio.render,
-# how its drum gates open and its energy and chaos settle per block, so that a scene gets the same shapes on
-# the same scale with or without sound.
+# how its drum gates open, how long its onset pulses hold and how fast they fall (blocks held, fall per block),
+# how its energy and chaos settle per block and what goes into its chaos, so that a scene gets the same shapes
+# on the same scale with or without sound.  tests/audio_check.py holds these to the Meter.
 _BLOCK_S = 1024 / 48000.0
 _DRUM_NOW, _DRUM_FULL, _HIT_GATE = 0.05, 0.5, 0.25
+_PULSES = {"kick": (2, 0.80), "snare": (2, 0.80), "hat": (1, 0.62), "lead": (1, 0.80), "fx": (2, 0.86)}
 _ENERGY_SETTLE, _CHAOS_SETTLE = 0.72, 0.80
+_CHAOS_NO_BREAK, _CHAOS_FLUX = 0.3, 0.14     # chaos keeps this of the mark while no break plays, adds this of the flux
 _ENERGY_TAPS = tuple((1.0 - _ENERGY_SETTLE) * _ENERGY_SETTLE ** k for k in range(8))
 # Which of a mood's intensities each kind of bar takes (the drums return inside the breakdown)
 _SYNTH_INTENSITY_OF = {"drop": 0, "groove": 1, "breakdown": 2, "swell": 2, "return": 2, "build": 3}
@@ -191,6 +194,13 @@ def _drum_gate(level, tops=0.0):
     return min(1.0, floor / _DRUM_NOW) * min(1.0, peak / _DRUM_FULL)
 
 
+def _energy(brk, kick, bass, lead, pad, intensity):
+    """The Meter's energy of one block before it settles: what the break, the kick, the bass, the lead and the pads
+    play, scaled by how hard the composer means the section to go (its intensity, 0..1)."""
+    return min(1.0, (0.32 * brk + 0.25 * kick + 0.22 * bass + 0.14 * lead + 0.10 * pad) / 0.62
+               * (0.88 + 0.22 * intensity))
+
+
 def _synth_stems(cycle, g, variant, bar_s, tops_level):
     """The pulse's stem followers and drum pulses at ``cycle`` (in bars): break, kick, snare, hat, the drums'
     share of the flux, bass, sub, lead and pad."""
@@ -225,14 +235,15 @@ def _synth_stems(cycle, g, variant, bar_s, tops_level):
     brk = max(l_k * _decay(d_k, 0.22), l_s * _decay(d_s, 0.22), 0.6 * l_g * _decay(d_g, 0.15),
               0.45 * l_h * _decay(d_h, 0.12), 0.20 * drums)
     grit = tops * tops_level
-    kick = _onset(d_k, _drum_gate(l_k), 2, 0.80)
-    snare = max(0.5 * brk, _onset(d_s, _drum_gate(l_s), 2, 0.80), _onset(d_g, 0.28 * _drum_gate(l_g), 2, 0.80))
+    kick = _onset(d_k, _drum_gate(l_k), *_PULSES["kick"])
+    snare = max(0.5 * brk, _onset(d_s, _drum_gate(l_s), *_PULSES["snare"]),
+                _onset(d_g, 0.28 * _drum_gate(l_g), *_PULSES["snare"]))
     if kind == "build":
         # a roll of soft strokes, swelling under the accents
         roll = 0.62 * (0.30 + 0.35 * phase) * _drum_gate(drums)
-        snare = max(snare, _onset((phase * 16.0 % 1.0) * bar_s / 16.0, roll, 2, 0.80))
-    hat = max(0.3 * brk, _onset(d_h, 0.74 * _drum_gate(l_h, grit), 1, 0.62),
-              _onset(d_q, 0.50 * _drum_gate(l_q, grit), 1, 0.62), 0.5 * grit)
+        snare = max(snare, _onset((phase * 16.0 % 1.0) * bar_s / 16.0, roll, *_PULSES["snare"]))
+    hat = max(0.3 * brk, _onset(d_h, 0.74 * _drum_gate(l_h, grit), *_PULSES["hat"]),
+              _onset(d_q, 0.50 * _drum_gate(l_q, grit), *_PULSES["hat"]), 0.5 * grit)
     onset = max(_decay(d_k, 0.055) * l_k, _decay(d_s, 0.055) * l_s)
     flux = drums * 0.05 + 0.30 * onset + 0.10 * l_h * _decay(d_h, 0.04)
 
@@ -253,7 +264,7 @@ def _synth_stems(cycle, g, variant, bar_s, tops_level):
         d_l = _since(phase, tuple(s / 16.0 for s in lead_steps))
         d_l = None if d_l is None else d_l * bar_s
         lead = max(0.66 * lead_level * _decay(d_l, lead_decay * bar_s * 1.6),
-                   _onset(d_l, 0.95 * lead_level, 1, 0.80))
+                   _onset(d_l, 0.95 * lead_level, *_PULSES["lead"]))
     else:
         lead = 0.0
     pad = pad_lv * (1.0 + (0.25 if pad_lv > 0.5 else 0.12) * math.sin(cycle * 0.75 + 0.4))
@@ -462,7 +473,7 @@ class Telemetry:
             fx_env = 0.145 + 0.025 * math.sin(t * 0.9)
         throw = _hash01(bar_index // 16, 7 + salt) / throw_chance
         if phrase_bar == 7 and is_drop and cycle_phase >= 0.75 and throw < 1.0:
-            fx_env = max(fx_env, _onset((cycle_phase - 0.75) * bar_s, 0.68 + 0.30 * throw, 2, 0.86))
+            fx_env = max(fx_env, _onset((cycle_phase - 0.75) * bar_s, 0.68 + 0.30 * throw, *_PULSES["fx"]))
 
         # 16-band log-spaced spectrum shaped from active stems
         b_idx = np.arange(16, dtype=np.float32)
@@ -502,8 +513,7 @@ class Telemetry:
                 break
             brk, kck, _, _, _, bas, _, led, pad = stems if k == 0 else _synth_stems(c, g, variant, bar_s, tops_level)
             inten = min(e_max, intensities[_SYNTH_INTENSITY_OF[_synth_kind(int(c), variant)]] * swing)
-            e = (0.32 * brk + 0.25 * kck + 0.22 * bas + 0.14 * led + 0.10 * pad) / 0.62 * (0.88 + 0.22 * inten)
-            energy += w * min(1.0, e)
+            energy += w * _energy(brk, kck, bas, led, pad, inten)
             weight += w
         energy = float(min(1.0, energy / weight))
         flux = float(min(1.0, 0.07 + drum_flux + 0.05 * lead_env))
@@ -513,9 +523,9 @@ class Telemetry:
         def mark(b):
             drums = _SYNTH_PARTS[_synth_kind(b, variant)][0]
             if drums <= 0.0:
-                return 0.12 * 0.3 + 0.14 * 0.07
+                return 0.12 * _CHAOS_NO_BREAK + _CHAOS_FLUX * 0.07
             u = _hash01(b, variant + 1 + salt)
-            return next((m for share, m in chaos_marks if u < share), chaos_marks[-1][1]) + 0.14 * 0.19
+            return next((m for share, m in chaos_marks if u < share), chaos_marks[-1][1]) + _CHAOS_FLUX * 0.19
 
         settle = _CHAOS_SETTLE ** (cycle_phase * bar_s / _BLOCK_S)
         chaos = float(min(1.0, mark(bar_index) + (mark(bar_index - 1) - mark(bar_index)) * settle))

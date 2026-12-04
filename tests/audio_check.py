@@ -1300,17 +1300,22 @@ def _job_mix_draw(sheets: dict) -> dict:
         return sum(want(composer_mod._pick(rng, options)) for _ in range(n)) / n
 
     # a recipe that fits many cues is picked no more often than one that fits a single cue at the same weight
-    both = [(1.0, many, 8 * k, 0, 1.0) for k in range(20)] + [(1.0, one, 64, 0, 1.0)]
+    both = [(1.0, many, 8 * k, 0, 1.0, 1.0) for k in range(20)] + [(1.0, one, 64, 0, 1.0, 1.0)]
     got = share(both, lambda o: o[1] is many)
     assert abs(got - 0.5) < 0.05, f"a recipe offered 20 times is picked {got:.0%} of the time against one offered once"
     # each recipe weighs what its best option weighs, and its options are then drawn by their own weights
-    got = share([(0.5, many, 8, 0, 1.0), (0.2, many, 16, 0, 1.0), (1.0, one, 8, 0, 1.0)], lambda o: o[1] is many)
+    got = share([(0.5, many, 8, 0, 1.0, 1.0), (0.2, many, 16, 0, 1.0, 1.0), (1.0, one, 8, 0, 1.0, 1.0)],
+                lambda o: o[1] is many)
     assert abs(got - 1.0 / 3.0) < 0.04, f"best options of 0.5 and 1.0: the first recipe is picked {got:.0%}"
-    got = share([(0.9, many, 8, 0, 1.0), (0.1, many, 16, 0, 1.0)], lambda o: o[2] == 8)
+    got = share([(0.9, many, 8, 0, 1.0, 1.0), (0.1, many, 16, 0, 1.0, 1.0)], lambda o: o[2] == 8)
     assert abs(got - 0.9) < 0.03, f"options of 0.9 and 0.1 within a recipe: the first is picked {got:.0%}"
     # an option that leaves a hole in the set is taken only when nothing else is left
-    assert share([(0.05, many, 8, 0, 1.0), (5.0, one, 8, 0, 0.08)], lambda o: o[1] is one, 400) == 0.0
-    assert composer_mod._pick(rng, [(0.08, many, 8, 0, 0.08), (0.02, one, 8, 0, 0.02)])[4] < 1.0
+    assert share([(0.05, many, 8, 0, 1.0, 1.0), (5.0, one, 8, 0, 0.08, 1.0)], lambda o: o[1] is one, 400) == 0.0
+    assert composer_mod._pick(rng, [(0.08, many, 8, 0, 0.08, 1.0), (0.02, one, 8, 0, 0.02, 1.0)])[4] < 1.0
+    # within the recipe picked, an out bar past the mood's window is taken only when none inside it is offered
+    got = share([(0.1, many, 96, 0, 1.0, 1.0), (0.3, many, 160, 0, 1.0, 0.3)], lambda o: o[2] == 160, 400)
+    assert got == 0.0, f"an out bar past the window is picked {got:.0%} of the time against one inside it"
+    assert composer_mod._pick(rng, [(0.3, many, 160, 0, 1.0, 0.3)])[2] == 160
     # only a hand-over that leaves nothing but the two tracks' music up counts as one without a beat
     beatless = {rec["id"] for rec in composer_mod.SB.DJ_TRANSITIONS if composer_mod._beatless(rec)}
     assert beatless == {"ambient_wash_16"}, beatless
@@ -1319,9 +1324,12 @@ def _job_mix_draw(sheets: dict) -> dict:
     picks = []
     real = composer_mod._pick
 
+    late = []                       # per pick: inside the window, or nothing inside it offered for that recipe
+
     def record(gen, options):
         out = real(gen, options)
         picks.append(([(o[1]["id"], o[2], o[3], o[4]) for o in options], out[4]))
+        late.append(out[5] >= 1.0 or all(o[5] < 1.0 for o in options if o[1] is out[1] and o[4] >= 1.0))
         return out
 
     composer_mod._pick = record
@@ -1336,6 +1344,7 @@ def _job_mix_draw(sheets: dict) -> dict:
     for options, hole in picks:
         assert len({o[:3] for o in options}) == len(options), f"an option offered twice: {options}"
         assert hole >= 1.0 or all(o[3] < 1.0 for o in options), f"a hole was picked over a clean option: {options}"
+    assert all(late), f"{late.count(False)} of {len(late)} picks took an out bar past the window over one inside it"
 
     # the bars the engine is about to play, as the look-ahead has them; asking plans nothing
     comp = Composer(seed=SEED, genre="jungle", variant=1, start="drop", bank=_StubBank(sheets))
@@ -1353,33 +1362,72 @@ def _job_mix_draw(sheets: dict) -> dict:
 def _job_mix_marks(sheets: dict) -> dict:
     """The pads of two tracks in keys a note apart in a hand-over without a beat, and the marks of the bars in
     which a hand-over holds the drums out."""
-    washes = held_out = breakdowns = 0
-    for genre in STYLE_ORDER:
-        for seed in (6, 26):
-            comp = Composer(seed=seed, genre=genre, variant=0, start=None, bank=_StubBank(sheets))
-            done = False
-            while comp.bar < 320 and not done:
-                plan = comp.plan()
-                m, g = plan.marks, plan.bar
-                front = m.track_index % 2
-                if m.mix_title and max(plan.buses[(front, "breaks")].gain + plan.buses[(front, "kick")].gain) < 0.25:
-                    held_out += 1
-                    assert not m.is_drop, f"{genre} seed {seed} bar {g}: a drop while a mix holds out the drums"
-                    breakdowns += m.is_breakdown
-                t = comp._trans_at(g)
-                if t is None or t.rec["id"] != "ambient_wash_16" or t.dist == 0:
-                    continue
-                new = next(p for p in comp.places if p.tin is t).tr.index % 2
-                pad_in, pad_out = plan.buses[(new, "pad")].gain, plan.buses[(1 - new, "pad")].gain
-                i, where = g - t.g0, f"{genre} seed {seed}, wash bar {g - t.g0 + 1}"
-                washes += i == 0
-                done = i == t.bars - 1
-                # the pads change hands over the bar before the swap, and the new one is up from the swap on
-                assert i >= t.swap - 1 or max(pad_in) == 0.0, f"{where}: the new pad is in at {pad_in}"
-                assert i < t.swap or max(pad_out) == 0.0, f"{where}: the old pad is still up at {pad_out}"
-                assert i != t.swap or pad_in[0] >= 0.25, f"{where}: the new pad starts the swap bar at {pad_in}"
-    assert washes > 0 and held_out > 0 and breakdowns > 0, (washes, held_out, breakdowns)
-    return {"washes": washes, "held_out": held_out, "breakdowns": breakdowns}
+    washes = held_out = breakdowns = drummed = 0
+    low = 0.0                       # the summed pad level of such a wash against the one its recipe has for the two
+    irs = {"wash": None, "freeze": None, "long": None}
+
+    def pad_gain(comp, pl, g):
+        """What the recipe makes of a deck's pad bus in bar g."""
+        buses = {stem: composer_mod.Bus(gain=(1.0, 1.0)) for stem in STEMS}
+        comp._overlay(pl, g, buses, None, irs)
+        return buses["pad"].gain
+
+    def drums_up(comp, plan, g):
+        """Does a deck play drums in bar g with its drum buses up?"""
+        for pl in comp._active(g):
+            on, d = pl.tr.sec_at(pl.local(g))[0].on, pl.tr.index % 2
+            if (on["breaks"] > 0.0 or on["kick"] > 0.0) \
+                    and max(plan.buses[(d, "breaks")].gain + plan.buses[(d, "kick")].gain) >= 0.25:
+                return True
+        return False
+
+    # focus sets with washes a note apart; a rave and a cruise set whose hand-overs hold the front deck's drums
+    # out while the new track's play (a quick blend's last bar before the swap, a breakdown swap's build)
+    sets = [(genre, 0, seed, 320) for genre in STYLE_ORDER for seed in (6, 26)] \
+        + [("jungle", 2, 4, 121), ("atmospheric", 1, 3, 185)]
+    for genre, variant, seed, bars in sets:
+        comp = Composer(seed=seed, genre=genre, variant=variant, start=None, bank=_StubBank(sheets))
+        done = False
+        while comp.bar < bars and not done:
+            plan = comp.plan()
+            m, g = plan.marks, plan.bar
+            front = m.track_index % 2
+            if m.mix_title and max(plan.buses[(front, "breaks")].gain + plan.buses[(front, "kick")].gain) < 0.25:
+                held_out += 1
+                assert not m.is_drop, f"{genre} seed {seed} bar {g}: a drop while a mix holds out the drums"
+                breakdowns += m.is_breakdown
+                if drums_up(comp, plan, g):
+                    # the other track's drums play: the mix is a groove or a build, not a breakdown
+                    fr = comp._front(g)
+                    sec = fr.tr.sec_at(fr.local(g))[0]
+                    drummed += 1
+                    assert not m.is_breakdown or sec.kind in ("ambient", "rollout") or sec.role == "breakdown", \
+                        f"{genre}/{variant} seed {seed} bar {g}: BREAKDOWN while the other deck's drums play"
+            t = comp._trans_at(g)
+            if t is None or t.rec["id"] != "ambient_wash_16" or t.dist == 0 or variant:
+                continue
+            new = next(p for p in comp.places if p.tin is t)
+            old = next(p for p in comp.places if p.tout is t)
+            pad_in, pad_out = plan.buses[(new.tr.index % 2, "pad")].gain, plan.buses[(old.tr.index % 2, "pad")].gain
+            i, where = g - t.g0, f"{genre} seed {seed}, wash bar {g - t.g0 + 1}"
+            washes += i == 0
+            done = i == t.bars - 1
+            # the pads change hands over the bar before the swap, and the new one is up from the swap on
+            assert i >= t.swap - 1 or max(pad_in) == 0.0, f"{where}: the new pad is in at {pad_in}"
+            assert i < t.swap or max(pad_out) == 0.0, f"{where}: the old pad is still up at {pad_out}"
+            assert i != t.swap or pad_in[0] >= 0.25, f"{where}: the new pad starts the swap bar at {pad_in}"
+            # at every bar line the pad that plays holds the level the recipe gives the two pads together
+            got_in, got_out = pad_gain(comp, new, g), pad_gain(comp, old, g)
+            for k in (0, 1):
+                both = [10.0 ** (row[min(i + k, len(row) - 1)] / 20.0) if row[min(i + k, len(row) - 1)] > -90.0
+                        else 0.0 for row in (t.rec["A"]["music"], t.rec["B"]["music"])]
+                if i + k >= t.bars:
+                    both[1] = 1.0
+                db = 20.0 * math.log10(max(1e-9, math.hypot(got_in[k], got_out[k])) / math.hypot(*both))
+                low = min(low, db)
+                assert db > -1.5, f"{where}: the pads are {db:.1f} dB under the level the wash has for the two"
+    assert washes > 0 and held_out > 0 and breakdowns > 0 and drummed > 0, (washes, held_out, breakdowns, drummed)
+    return {"washes": washes, "held_out": held_out, "breakdowns": breakdowns, "drummed": drummed, "low": low}
 
 
 def test_dj_model() -> None:
@@ -1390,15 +1438,20 @@ def test_dj_model() -> None:
     _ok(f"mix requests: 'next' at {requests['points']} points of 6 sets, after a swap too, shows a new track within "
         f"{requests['waits'][0]}..{requests['waits'][1]} bars; pressed twice never later; the style key three "
         f"times never later than once ({requests['sooner']} sooner)")
-    _ok(f"mix draw: recipes by their best option, holes as a last resort, each option once in {draw['picks']} "
-        f"picks, look-ahead of the next two bars")
-    _ok(f"mix marks: {marks['washes']} washes a note apart hand their pads over in the bar before the swap; no "
-        f"drop in {marks['held_out']} mixed bars without drums, {marks['breakdowns']} shown as a breakdown")
+    _ok(f"mix draw: recipes by their best option, holes as a last resort, an out bar past the window only where the "
+        f"recipe has none in it, each option once in {draw['picks']} picks, look-ahead of the next two bars")
+    _ok(f"mix marks: {marks['washes']} washes a note apart hand their pads over in the bar before the swap, at "
+        f"most {max(0.0, -marks['low']):.1f} dB under the two pads' level at a bar line; no drop in "
+        f"{marks['held_out']} mixed bars without drums, {marks['breakdowns']} shown as a breakdown, none of the "
+        f"{marks['drummed']} in which the other deck's drums play")
 
 
-def _job_break_centre(names: tuple) -> dict:
-    """Per break: the left/right balance (dB) of its kick-only and of its snare-only hits, 100 Hz - 10 kHz."""
-    specs = {name: spec("breakbeat:render", _persist=True, name=name, bpm=166.0, seed=0, take=0) for name in names}
+def _job_break_centre(cases: tuple) -> dict:
+    """Per break (label, render arguments): the left/right balance (dB) of its kick-only and of its snare-only
+    hits, 100 Hz - 10 kHz, as the master desk passes them on (its EQ, and its filters on the side alone, which
+    turn the side against the mid in the low mids)."""
+    from junglekit.audio import filt
+    specs = {label: spec("breakbeat:render", _persist=True, **kw) for label, kw in cases}
     bank = Bank(workers=default_workers()).start()
     try:
         bank.request(specs.values())
@@ -1411,7 +1464,11 @@ def _job_break_centre(names: tuple) -> dict:
             m = 1 << int(math.ceil(math.log2(n + 8192)))
             f = np.fft.rfftfreq(m, 1.0 / SR)
             band = np.clip((f - 88.0) / 24.0, 0.0, 1.0) * np.clip((11200.0 - f) / 2400.0, 0.0, 1.0)
-            x = np.fft.irfft(np.fft.rfft(np.asarray(sound["audio"], dtype=np.float64)[:, :n], m) * band, m)[:, :n]
+            xs = np.fft.rfft(np.asarray(sound["audio"], dtype=np.float64)[:, :n], m) * band
+            xs = xs * filt.response(f, [e for e in Desk.EQ if e[0] != "blp"])
+            mid = 0.5 * (xs[0] + xs[1])
+            side = 0.5 * (xs[0] - xs[1]) * filt.response(f, list(Desk.SIDE_EQ) + [("hp", Desk.SIDE_HP, 0.7071)])
+            x = np.fft.irfft(np.stack([mid + side, mid - side]), m)[:, :n]
             kick, snare = np.asarray(sound["kick"]), np.asarray(sound["snare"])
             lean = {}
             for drum, mine, other, span in (("kick", kick, snare, 0.100), ("snare", snare, kick, 0.060)):
@@ -1429,12 +1486,25 @@ def _job_break_centre(names: tuple) -> dict:
 
 def test_break_centre() -> None:
     # the room pair's left and right are independent noise, which can pull the body of every kick or snare of
-    # a break to one side; a break is recorded with the draw of that noise that keeps them in the middle
-    names = ("stairwell_stomp", "double_dutch", "drag_strip")
-    leans = _farm([("break centre", _job_break_centre, (names,))], 1, 240.0)[0]
+    # a break to one side; a break is recorded with the version of its room (the side 0-6 ms behind the mid) that
+    # is estimated to keep them nearest the middle after the master desk.  With the session's own room these
+    # breaks leaned, after the desk: two by their snare (0.7 dB) and the break of a set (sunday_ride at 169 BPM in
+    # a big room) by its kick and its snare (1.3 and 1.4 dB).  The estimate is not exact: this holds these
+    # breaks, it does not promise the middle for every break.
+    assert getattr(breakbeat, "_MASTER_EQ", None) == [e for e in Desk.EQ if e[0] != "blp"], \
+        "breakbeat's copy of the master desk's EQ is not the desk's"
+    assert getattr(breakbeat, "_MASTER_SIDE", None) == list(Desk.SIDE_EQ) + [("hp", Desk.SIDE_HP, 0.7071)], \
+        "breakbeat's copy of the master desk's side filters is not the desk's"
+    assert Desk.WIDTH == 1.0, "breakbeat chooses the room of a break with the desk's side at unity"
+    cases = tuple((name, dict(name=name, bpm=166.0, seed=0, take=0))
+                  for name in ("stairwell_stomp", "double_dutch", "drag_strip"))
+    cases += (("sunday_ride 169", dict(name="sunday_ride", bpm=169.0, seed=0, take=0, color="mpc60", crush=0.6,
+                                       room=0.9)),)
+    bounds = {"sunday_ride 169": {"kick": 1.0, "snare": 1.0}}
+    leans = _farm([("break centre", _job_break_centre, (cases,))], 1, 240.0)[0]
     for name, lean in leans.items():
-        for drum, db in lean.items():
-            assert abs(db) < 0.45, f"the {drum} hits of {name} lean {db:+.2f} dB to one side"
+        for drum, bound in bounds.get(name, {"kick": 0.5, "snare": 0.5}).items():
+            assert abs(lean[drum]) < bound, f"the {drum} hits of {name} lean {lean[drum]:+.2f} dB to one side"
     _ok("break centre: kick / snare hits " + ", ".join(f"{name} {lean['kick']:+.2f} / {lean['snare']:+.2f} dB"
                                                        for name, lean in leans.items()))
 
@@ -1884,11 +1954,82 @@ def test_part_writing() -> None:
     pieces = beds["pieces"]
     assert len(pieces) >= 10 and len(set(pieces)) == len(pieces), f"a bed piece repeats take and point: {pieces}"
     assert len({take for _, take, _ in pieces}) == 5, f"the bed pieces do not go through the five takes: {pieces}"
-    assert beds["drones"] and set(beds["drones"]) == {0.75}, f"the drone of a deep sub: tone {beds['drones']}"
+    assert beds["drones"] and min(beds["drones"]) >= 0.75, f"the drone of a deep sub: tone {beds['drones']}"
     _ok(f"part writing: a drop that lands in a bass phrase keeps it (bars {', '.join(str(x[0]) for x in landing)}: "
         f"{', '.join(f'{x[2]:.1f}' for x in landing)} dBFS against {', '.join(f'{x[1]:.1f}' for x in landing)}), "
         f"vinyl clicks at most {max(beds['crest']):.1f} dB over the surface, {len(pieces)} bed pieces through five "
         f"takes without a repeat, the drone of a deep sub with its harmonics")
+
+
+def _crest_scan(x: np.ndarray) -> np.ndarray:
+    """5 ms windows of a stereo signal: the peak of the louder channel over the RMS of the 20 ms around it, dB."""
+    n, h, w = x.shape[1], int(0.010 * SR), int(0.005 * SR)
+    p2 = np.concatenate([[0.0], np.cumsum((x * x).mean(axis=0))])
+    i = np.arange(n)
+    lo, hi = np.clip(i - h, 0, n), np.clip(i + h, 0, n)
+    loc = np.sqrt(np.maximum((p2[hi] - p2[lo]) / np.maximum(hi - lo, 1), 1e-30))
+    r = np.abs(x).max(axis=0) / loc
+    k = n // w
+    return 20.0 * np.log10(np.maximum(r[:k * w].reshape(k, w).max(axis=1), 1e-12))
+
+
+def _job_crackle_and_drone() -> dict:
+    """The crest scan of the five vinyl takes, full band and over 3 kHz; the drone that the first track of a Focus
+    set whose sub sits deep holds under its beatless lead-in (planned with a stand-in break), rendered with the
+    line it held before beside it -> harmonics re its root, RMS of both."""
+    from junglekit.audio import atmos, bass
+    from junglekit.audio import harmony as H
+    takes = []
+    for take in range(5):
+        x = atmos.bed("vinyl", 16.0, seed=take).astype(np.float64)
+        top = np.fft.rfft(x, axis=-1)
+        top[:, np.fft.rfftfreq(x.shape[1], 1.0 / SR) < 3000.0] = 0.0
+        full, top = _crest_scan(x), _crest_scan(np.fft.irfft(top, x.shape[1], axis=-1))
+        takes.append((float(full.max()), float(top.max()), int((top > 12.0).sum())))
+    lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
+    sheet = {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
+             "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
+    comp = Composer(seed=101, genre="atmospheric", variant=0, bank=_StubBank({"any": sheet}))
+    kw = None
+    for _ in range(64):
+        for ev in comp.plan().events:
+            k = ev.src.kwargs()
+            if ev.src.fn == "bass:line" and k["patch"] == "sub" and k["macro"].get("decay") == 1.0:
+                kw = k
+                break
+        if kw is not None:
+            break
+    assert kw is not None and kw["notes"][0][2] <= 31, f"no drone on a deep root in the lead-in: {kw}"
+    old = dict(kw, macro={"tone": 0.75, "decay": 1.0, "glide": 0.3})
+    f0 = H.midi_hz(kw["notes"][0][2])
+    a, b = int(0.5 * SR), int((kw["dur"] - 0.2) * SR)
+    out = {"takes": takes, "midi": kw["notes"][0][2], "dur": kw["dur"]}
+    for name, k in (("drone", kw), ("before", old)):
+        y = np.asarray(bass.line(**k), dtype=np.float64)[a:b]
+        win = np.hanning(len(y))
+        spec_ = np.abs(np.fft.rfft(y * win, 16 * len(y)))
+        f = np.fft.rfftfreq(16 * len(y), 1.0 / SR)
+        line = [_db(spec_[(f > h * f0 * 0.97) & (f < h * f0 * 1.03)].max()) for h in (1, 2, 3)]
+        out[name] = (line[1] - line[0], line[2] - line[0], _db(_rms(y)))
+    return out
+
+
+def test_crackle_and_drone() -> None:
+    (res,) = _farm([("crackle and drone", _job_crackle_and_drone, ())], 1, 120.0)
+    for take, (full, top, ticks) in enumerate(res["takes"]):
+        # the surface noise alone reaches about 13-14 dB in this scan: no click may stand much over it
+        assert full <= 14.5, f"vinyl take {take}: a click {full:.1f} dB over the 20 ms around it"
+        assert top <= 19.5, f"vinyl take {take}: a click {top:.1f} dB over the 20 ms around it, over 3 kHz"
+        assert ticks >= 200, f"vinyl take {take}: only {ticks} windows of ticks stand out of the top end"
+    h2, h3, level = res["drone"]
+    assert -20.0 <= h2 <= -15.0 and -20.0 <= h3 <= -15.0, \
+        f"the drone on midi {res['midi']}: 2nd {h2:.1f} dB, 3rd {h3:.1f} dB re its root"
+    assert abs(level - res["before"][2]) <= 0.5, f"the drone's level moved {level - res['before'][2]:+.2f} dB"
+    _ok(f"vinyl crackle: the loudest clicks {min(t[0] for t in res['takes']):.1f}-{max(t[0] for t in res['takes']):.1f} "
+        f"dB over the 20 ms around them ({max(t[1] for t in res['takes']):.1f} over 3 kHz), "
+        f"{min(t[2] for t in res['takes'])}+ ticks standing out per take; the drone on midi {res['midi']}: 2nd "
+        f"{h2:.1f}, 3rd {h3:.1f} dB re its root (were {res['before'][0]:.1f}, {res['before'][1]:.1f}), level "
+        f"{level - res['before'][2]:+.2f} dB")
 
 
 # ----------------------------------------------------------------------------- the live engine in trouble
@@ -2025,6 +2166,179 @@ def test_engine_faults() -> None:
         f"fades out, the engine reports {dry['report']!r} and takes it back when the sound returns")
     _ok(f"bad samples: NaN and infinity in two stems of a bar and in the master chain, {spoiled['bars']} bars "
         f"without a bad or a silent second, the desk starts afresh once")
+
+
+class _LateBreaks(_StubBank):
+    """Stands in for the bank of the live engine while its one worker has not built the breaks yet: until
+    ``late`` is cleared a break is neither ready nor waited for."""
+    n_workers = 1
+
+    def __init__(self, sheets: dict):
+        super().__init__(sheets)
+        self.late = True
+
+    def get(self, s: Spec, wait: bool = True):
+        if self.late and s.fn == "breakbeat:render":
+            return None
+        return super().get(s, wait)
+
+    def have(self, s: Spec) -> bool:
+        return not (self.late and s.fn == "breakbeat:render")
+
+
+def _stand_in_sheet() -> dict:
+    lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
+    return {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
+            "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
+
+
+def _lookahead_engine(bank, start) -> JungleEngine:
+    """An engine without workers whose composer plans live with a stand-in bank, and whose renderer hands
+    back a silent bar at once: what the engine asks for, counts and logs, in milliseconds a bar."""
+    engine = JungleEngine(genre="jungle", variant=1, seed=SEED, workers=0)
+    engine.composer = Composer(seed=SEED, genre="jungle", variant=1, start=start, bank=bank)
+    engine.composer.live = True
+    engine.renderer.render = lambda plan: engine_mod.Pack(plan.bar, plan.bpm, BLOCK,
+                                                          np.zeros((NSTEMS, 2, BLOCK), dtype=np.float32), plan.marks)
+    return engine
+
+
+def _job_opening() -> dict:
+    """The first requests of a set that opens without drums: the bed it opens on and the first track's break
+    before anything else, or with a single worker right after the first bar's own sounds."""
+    orders = {}
+    for workers in (6, 1):
+        engine = _lookahead_engine(_LateBreaks({"any": _stand_in_sheet()}), None)
+        engine.bank.n_workers = workers
+        comp = engine.composer
+        comp.upcoming()
+        first = [sp.key for sp in comp.upcoming(bars=1)]                # the first bar's own sounds
+        beds = [sp.key for sp in comp.upcoming(bars=2) if sp.fn == "atmos:bed"]
+        brk = composer_mod.P.break_spec(comp.places[0].tr.brk).key
+        asked: list = []
+        two: list = []
+        engine.bank.request = lambda specs, front=False, soon=False: asked.append(([sp.key for sp in specs], soon))
+        next_two = engine._next_two
+
+        def recorded(next_two=next_two, two=two):
+            specs = next_two()
+            two.append([sp.key for sp in specs])
+            return specs
+
+        engine._next_two = recorded
+        try:
+            engine.render_next()
+            engine.render_next()
+        finally:
+            engine.close()
+        assert beds and brk not in two[0], "the set does not open on a bed without drums"
+        want = beds + [brk] + two[0] if workers > 1 else beds + first + [brk] + two[0]
+        assert asked[0] == (want, True), \
+            f"with {workers} workers the first bar does not ask for the bed it opens on and the first break first"
+        assert asked[2] == (two[1], True), "the second bar asks for the opening again"
+        orders[workers] = len(want) - len(two[0])
+    return orders
+
+
+def _job_unready() -> dict:
+    """A set that starts on a drop while its breaks are not built: every bar is planned without them, which is
+    counted bar by bar and logged once; once more when they have arrived and are late again; and not at all
+    for a break that failed to build."""
+    said: list[str] = []
+    engine_mod._log = said.append               # what would go to audio.log
+    bank = _LateBreaks({"any": _stand_in_sheet()})
+    engine = _lookahead_engine(bank, "drop")
+    comp = engine.composer
+    missed: list = []
+
+    def lines() -> list[str]:
+        return [line for line in said if "not ready when planned" in line]
+
+    try:
+        for _ in range(6):
+            engine.render_next()
+            missed.append(list(comp.missed))
+        keys = {sp.key for bar in missed for sp in bar}
+        assert all(missed) and {sp.fn for bar in missed for sp in bar} == {"breakbeat:render"}, missed
+        assert engine.not_ready == sum(map(len, missed)) > len(keys), \
+            f"{engine.not_ready} sounds counted for bars planned without {[len(bar) for bar in missed]}"
+        seen, fresh = set(), []
+        for bar, specs in enumerate(missed):
+            new = [sp for sp in specs if sp.key not in seen]
+            seen.update(sp.key for sp in specs)
+            if new:
+                fresh.append(f"bar {bar}: {len(new)} sound{'s' if len(new) > 1 else ''} not ready when planned "
+                             f"(breakbeat:render{f' x{len(new)}' if len(new) > 1 else ''})")
+        first = lines()
+        assert first == fresh, f"logged {first}, not each missing break once: {fresh}"
+
+        bank.late = False                       # the breaks arrive
+        for sp in {sp.key: sp for bar in missed for sp in bar}.values():
+            engine.bank.put(sp, np.zeros(4, dtype=np.float32))
+        count = engine.not_ready
+        engine.render_next()
+        assert not comp.missed and engine.not_ready == count and lines() == first
+
+        bank.late = True                        # ... and are late again (thrown out of memory, say)
+        engine.bank.mem.clear()
+        engine.render_next()
+        again = lines()[len(first):]
+        assert len(again) == 1 and engine.not_ready == count + len(comp.missed), again
+
+        for sp in comp.missed:                  # a break that failed to build is the bank's to report
+            engine.bank.failed[sp.key] = "no such break"
+        count = engine.not_ready
+        engine.render_next()
+        assert comp.missed and engine.not_ready == count and len(lines()) == len(first) + 1
+    finally:
+        engine.close()
+    return {"bars": len(missed), "counted": sum(map(len, missed)), "said": first + again}
+
+
+def _job_next_two() -> dict:
+    """The sounds of the next two bars come from the composer's upcoming(bars=2), the same as its look-ahead
+    table holds; a composer that cannot name them has its table read, which is logged once."""
+    said: list[str] = []
+    engine_mod._log = said.append
+    engine = _lookahead_engine(_LateBreaks({"any": _stand_in_sheet()}), "drop")
+    comp = engine.composer
+    try:
+        for _ in range(3):
+            engine.render_next()
+        comp.upcoming()
+        table: list = []                        # what the engine read from the composer's table before
+        for g in (comp.bar, comp.bar + 1):
+            for sp in comp._ahead[g][1]:
+                if isinstance(sp, Spec) and sp.key not in {x.key for x in table}:
+                    table.append(sp)
+        upcoming, calls = comp.upcoming, []
+        comp.upcoming = lambda bars=None: calls.append(bars) or upcoming(bars)
+        got = engine._next_two()
+        assert table and calls == [2], f"the engine asked the composer for {calls}, not upcoming(bars=2)"
+        assert [sp.key for sp in got] == [sp.key for sp in table], "upcoming(bars=2) names other sounds"
+
+        comp.upcoming = lambda: upcoming()
+        for _ in range(3):
+            got = engine._next_two()
+            assert list(dict.fromkeys(sp.key for sp in got)) == [sp.key for sp in table], \
+                "without upcoming(bars=2) the engine does not read the look-ahead table"
+        assert sum("look-ahead" in line for line in said) == 1, said
+    finally:
+        engine.close()
+    return {"specs": len(table)}
+
+
+def test_engine_lookahead() -> None:
+    if not HAVE_FORK:
+        print("  [skip] engine look-ahead: this platform cannot fork", flush=True)
+        return
+    orders, unready, two = _farm([("opening", _job_opening, ()), ("not ready when planned", _job_unready, ()),
+                                  ("next two bars", _job_next_two, ())], 3, 120.0)
+    _ok(f"engine look-ahead: a set asks first for the bed it opens on and its first break, with one worker after "
+        f"the {orders[1] - orders[6]} sounds of the first bar; {unready['counted']} sounds counted over "
+        f"{unready['bars']} bars planned without their breaks and logged once ({unready['said'][0]!r}), again when "
+        f"late again, not when failed; the next two bars ({two['specs']} sounds) come from upcoming(bars=2), from "
+        f"the composer's table with one line in the log when it cannot name them")
 
 
 # ----------------------------------------------------------------------------- levels
@@ -2196,34 +2510,142 @@ def test_bus_edges() -> None:
         f"a held voice and a cut get the same edge, a continuing ramp none")
 
 
+def _job_fader_flag() -> list:
+    """The Meter's flags as the engine sets them from its own faders: before any fader moves, in the block the
+    breaks fader goes down in and the block after it, and in the first block after it comes back."""
+    engine = _engine("jungle", 1)
+    heard: list = []
+    try:
+        _play(engine, heard, lambda t: len(heard) == 8)
+        flags = [engine.meter.open.tolist()]
+        engine.apply(("vol", "breaks", 0.0))
+        for _ in range(2):
+            engine.render_block()
+            flags.append(engine.meter.open.tolist())
+        engine.apply(("vol", "breaks", 0.8))
+        engine.render_block()
+        flags.append(engine.meter.open.tolist())
+    finally:
+        engine.close()
+    return flags
+
+
 def test_drum_pulses() -> None:
     from junglekit.audio.render import Meter
     quiet = np.zeros((2, BLOCK), dtype=np.float32)
     every = int(0.25 * SR / BLOCK)
+    brk = STEMS.index("breaks")
 
-    def flashes(level: float, shut=()) -> tuple:
-        """Kick and snare flashes (largest pulse of the last second) and hit counts of two seconds of a break
-        at ``level`` (1: a drop) with an accented kick and snare every quarter second."""
-        meter = Meter()
+    def play(meter: Meter, level: float, seconds: float) -> list:
+        """A break at ``level`` (1: a drop) with an accented kick and snare every quarter second: the kick and
+        snare flashes of every block."""
         levels = np.zeros((NSTEMS, 2), dtype=np.float32)
-        levels[STEMS.index("breaks")] = (0.1 * level, 0.4 * level)
-        for name in shut:
-            meter.open[STEMS.index(name)] = False
-            levels[STEMS.index(name)] = 0.0
+        levels[brk] = (0.1 * level, 0.4 * level)
         seen = []
-        for i in range(int(2.0 * SR / BLOCK)):
+        for i in range(int(seconds * SR / BLOCK)):
             hits = [(0, "k", 1.0, 0.0, 0), (0, "s", 1.0, 0.0, 0)] if i % every == every // 2 else []
             tel = meter.update(quiet, levels, hits, None, 0.0, 0)
             seen.append((tel.kick_env, tel.snare_env))
-        kick, snare = np.max(seen[-int(SR / BLOCK):], axis=0)
+        return seen
+
+    def flashes(level: float) -> tuple:
+        """Kick and snare flashes (largest pulse of the last second) and hit counts of two seconds at ``level``."""
+        meter = Meter()
+        kick, snare = np.max(play(meter, level, 2.0)[-int(SR / BLOCK):], axis=0)
         return float(kick), float(snare), meter.kick_hits, meter.snare_hits
 
-    drop, low, shut = flashes(1.0), flashes(0.25), flashes(1.0, ("breaks",))
+    def after_drop(shut: bool, snare: bool) -> tuple:
+        """A second of a drop, then the breaks' flag down (or left up) and the break silent, as the desk leaves it
+        once its fader is down; three blocks on, while the break's follower still reads about 0.4, a snare (or
+        none). The snare flash, the break's follower and the snares counted in that block."""
+        meter = Meter()
+        play(meter, 1.0, 1.0)
+        meter.open[brk] = not shut
+        silent = np.zeros((NSTEMS, 2), dtype=np.float32)
+        for _ in range(2):
+            meter.update(quiet, silent, [], None, 0.0, 0)
+        counted = meter.snare_hits
+        tel = meter.update(quiet, silent, [(0, "s", 1.0, 0.0, 0)] if snare else [], None, 0.0, 0)
+        return tel.snare_env, tel.break_env, meter.snare_hits - counted
+
+    drop, low = flashes(1.0), flashes(0.25)
     assert drop[0] > 0.95 and drop[1] > 0.95 and drop[2] == drop[3] > 0, f"a drop does not flash whole: {drop}"
     assert 0.3 * drop[0] < low[0] < 0.7 * drop[0] and low[1] < 0.7 * drop[1], f"12 dB down: {low}, a drop {drop}"
-    assert shut == (0.0, 0.0, 0, 0), f"the breaks fader is shut and the drums flash: {shut}"
+    # right after a drop the break's follower is still up: only the fader's flag keeps a snare from showing
+    up, shut, none = after_drop(False, True), after_drop(True, True), after_drop(True, False)
+    assert up[0] > 0.95 and up[2] == 1, f"a snare right after a drop does not show with its fader up: {up}"
+    assert shut[1] > 0.25 and shut == none, f"the breaks fader is shut and a snare shows: {shut}, without it {none}"
+    # the engine sets the flags from its faders: down from the block after the breaks fader goes down in
+    flags = _farm([("fader flag", _job_fader_flag, ())], 1, 240.0)[0]
+    others = [i for i in range(NSTEMS) if i != brk]
+    assert all(flags[0]), f"a stem is shut before any fader moved: {flags[0]}"
+    assert not flags[2][brk] and all(flags[2][i] for i in others), f"the breaks fader is down: flags {flags[2]}"
+    assert flags[3][brk], "the breaks fader is up again and its flag is still down"
     _ok(f"drum pulses: kick / snare flash {drop[0]:.2f} / {drop[1]:.2f} in a drop, {low[0]:.2f} / {low[1]:.2f} "
-        f"with the break 12 dB down, nothing with its fader shut")
+        f"with the break 12 dB down; with the breaks fader shut right after a drop (follower {shut[1]:.2f}) a snare "
+        f"adds nothing (it flashes {up[0]:.2f} with the fader up), and the engine shuts the flag within a block")
+
+
+def test_pulse_in_step() -> None:
+    """The built-in pulse (junglekit.telemetry) stands in for the Meter without sound: it copies the Meter's drum
+    gates and onset pulses and works out its energy and chaos the same way. Held to the Meter itself."""
+    from junglekit.audio.render import Marks, Meter, Pack
+    pulse = telemetry
+    meter = Meter()
+    gates = pulse._DRUM_NOW, pulse._DRUM_FULL, pulse._HIT_GATE
+    assert gates == (Meter.DRUM_NOW, Meter.DRUM_FULL, Meter.HIT_GATE), f"the drum gates of the pulse: {gates}"
+    # onset pulses after one hit, block by block
+    for name, (hold, fall) in pulse._PULSES.items():
+        own = getattr(meter, "p_" + name)
+        assert (own.hold, own.decay) == (hold, fall), f"the {name} pulse: {own.hold, own.decay}, copied {hold, fall}"
+        fresh = type(own)(own.hold, own.decay)
+        fresh.hit(0.9)
+        shape = [fresh.step() for _ in range(16)]
+        copied = [pulse._onset((k + 0.5) * pulse._BLOCK_S, 0.9, hold, fall) for k in range(16)]
+        assert np.allclose(shape, copied, atol=1e-3), f"the {name} pulse falls {shape}, the copy {copied}"
+
+    # energy and chaos from one set of stem levels, every stem at a level of its own
+    quiet = np.zeros((2, BLOCK), dtype=np.float32)
+    levels = np.zeros((NSTEMS, 2), dtype=np.float32)
+    for stem, rms_peak in (("breaks", (0.05, 0.1)), ("kick", (0.08, 0.2)), ("bass", (0.06, 0.1)),
+                           ("lead", (0.04, 0.1)), ("pad", (0.02, 0.05))):
+        levels[STEMS.index(stem)] = rms_peak
+
+    def bar(intensity: float, chaos: float) -> Pack:
+        return Pack(0, 170.0, BLOCK, np.zeros((NSTEMS, 2, 1), dtype=np.float32),
+                    Marks(intensity=intensity, chaos=chaos))
+
+    def copied_energy(intensity: float) -> float:
+        """The pulse's energy for what the Meter's followers read (no hits: the kick shows as its follower)."""
+        return pulse._energy(meter.f_break.value, meter.f_kick.value, meter.f_bass.value, meter.f_lead.value,
+                             meter.f_pad.value, intensity)
+
+    def settle(intensity: float, chaos: float, blocks: int = 200):
+        for _ in range(blocks):
+            tel = meter.update(quiet, levels, [], bar(intensity, chaos), 0.0, 0)
+        return tel
+
+    meter.spec.update = lambda mono: None          # the flux stays where it is put
+    meter.spec.flux = 0.0
+    tel = settle(0.3, 0.5)
+    whole = copied_energy(0.3)
+    assert 0.3 < whole < 0.9 and abs(tel.energy - whole) < 1e-9, f"the Meter's energy {tel.energy}, the copy's {whole}"
+    assert abs(tel.chaos - 0.5) < 1e-9, f"the chaos of a bar marked 0.5 with a break playing: {tel.chaos}"
+    for _ in range(4):                             # another section: both settle a block at a time
+        was = tel
+        tel = meter.update(quiet, levels, [], bar(0.9, 0.8), 0.0, 0)
+        energy = pulse._ENERGY_SETTLE * was.energy + (1.0 - pulse._ENERGY_SETTLE) * copied_energy(0.9)
+        chaos = pulse._CHAOS_SETTLE * was.chaos + (1.0 - pulse._CHAOS_SETTLE) * 0.8
+        assert abs(tel.energy - energy) < 1e-9 and abs(tel.chaos - chaos) < 1e-9, (tel.energy, energy, tel.chaos, chaos)
+    meter.spec.flux = 0.4
+    tel = settle(0.9, 0.5)
+    assert abs(tel.chaos - (0.5 + pulse._CHAOS_FLUX * 0.4)) < 1e-9, f"chaos with the flux at 0.4: {tel.chaos}"
+    meter.spec.flux = 0.0
+    levels[STEMS.index("breaks")] = 0.0
+    tel = settle(0.9, 0.5)
+    assert abs(tel.chaos - 0.5 * pulse._CHAOS_NO_BREAK) < 1e-9, f"a bar marked 0.5 without a break: chaos {tel.chaos}"
+    _ok(f"pulse in step with the Meter: drum gates, {len(pulse._PULSES)} onset pulses, energy {whole:.2f} from one "
+        f"set of stem levels, how energy and chaos settle and what goes into the chaos")
 
 
 # ----------------------------------------------------------------------------- live client
@@ -2469,10 +2891,13 @@ def main() -> int:
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
         timed(test_part_writing)
+        timed(test_crackle_and_drone)
         timed(test_levels)
         timed(test_bus_edges)
         timed(test_drum_pulses)
+        timed(test_pulse_in_step)
         timed(test_engine_faults)
+        timed(test_engine_lookahead)
         timed(test_live_client)
         timed(test_client_recovery)
     finally:

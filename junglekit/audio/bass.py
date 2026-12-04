@@ -56,9 +56,9 @@ A line is one voice, as on a sampler in mono mode: a new note cuts the old one.
 
 Patches
 -------
-``sub``     Sine with a fixed waveshape: h2 = -40 + 20 * tone dB (cosine phase, asymmetric) and
-            h3 = -30 + 15 * tone dB (peak flattening), +-8 dB per unit of velocity around 0.8
-            (default: -30.0 / -22.5 dB). Attack: raised cosine over 1.5 periods of the note
+``sub``     Sine with a fixed waveshape: h2 = -40 + 20 * tone + 10 * warmth dB (cosine phase,
+            asymmetric) and h3 = -30 + 15 * tone dB (peak flattening), +-8 dB per unit of velocity
+            around 0.8 (default: -30.0 / -22.5 dB). Attack: raised cosine over 1.5 periods of the note
             (15 .. 32 ms: 27 ms at A1, 18 ms at E2), which starts a sine at phase 0 without a
             thump for the same reason as the choke; sustain decays
             ``24 * (0.9 / 24) ** decay`` dB/s (4.65 dB/s at 0.5); release 50 ms. ``punch`` adds
@@ -171,6 +171,8 @@ motion  reese: filter / notch movement; upright: vibrato depth
 detune  reese: spread of the saws
 width   reese: stereo spread of the side saws (above 150 Hz only)
 air     upright: finger and slide noise
+warmth  sub: the 2nd harmonic up to 10 dB over what ``tone`` gives it (0 by default), for a long low note
+        whose pitch has to come through on small speakers, where the fundamental does not
 age     pristine .. old sampler / tape: a little asymmetric input-stage saturation (peak drive
         0.15 + 0.45 * age, level-compensated), the Gaussian low-pass of an old interpolating
         converter (-3 dB at 16 kHz for age 0.1 down to 3.5 kHz for age 1), 16 - 4 * age bit
@@ -196,7 +198,8 @@ PATCHES = ("sub", "sub808", "reese", "fm", "deep", "upright")
 INFO: dict[str, dict] = {
     "sub": {
         "range": [24, 50], "poly": False, "sustained": True,
-        "macros": {"tone": 0.5, "drive": 0.0, "punch": 0.0, "decay": 0.5, "glide": 0.5, "age": 0.0},
+        "macros": {"tone": 0.5, "drive": 0.0, "punch": 0.0, "decay": 0.5, "glide": 0.5, "age": 0.0,
+                   "warmth": 0.0},
         "desc": "pure sine sub with a touch of 2nd/3rd harmonic, soft attack",
     },
     "sub808": {
@@ -568,7 +571,7 @@ def _v_sub(groups, n_phrase, m, tune, rng, dur, seed):
     th = TAU * ph
     # fixed waveshape: 2nd harmonic in cosine phase (asymmetry), 3rd flattening the peaks
     hv = np.power(10.0, 0.4 * (pl.vel - 0.8))                     # 8 dB per unit of velocity
-    a2 = db2lin(-40.0 + 20.0 * m["tone"])
+    a2 = db2lin(-40.0 + 20.0 * m["tone"] + 10.0 * m["warmth"])
     a3 = db2lin(-30.0 + 15.0 * m["tone"])
     y = np.sin(th) + hv * (a3 * np.sin(3.0 * th) - a2 * np.cos(2.0 * th))
     y *= pl.amp

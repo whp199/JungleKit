@@ -44,7 +44,8 @@ Requirements:
 The first seconds of a new track are composed while the previous one plays. On the very first
 start the opening is beatless so that music begins within about a second, while the first break is
 still being built. Built sounds are kept in `~/.cache/junglekit/bank` (up to 1 GB, least recently
-used files are removed first), so later starts are quicker.
+used files are removed first), so later starts are quicker. After an update, the sounds whose code
+changed are built again the same way.
 
 A few ways to start it:
 
@@ -63,7 +64,8 @@ junglekit --list                            # scenes, styles, moods, companions,
 
 A style decides the sound of the set: its tempo range, its harmony, which instruments and breaks
 the composer reaches for. Change it with `g` / `G`; the next track is written in the new style and
-mixed in over the next half minute, without stopping the music.
+mixed in without stopping the music. A track that is already on its way in plays first, so the new
+style can take up to about a minute to arrive; pressing again does not delay it.
 
 | Style | Key | Home tempo | Character |
 |---|---|---|---|
@@ -98,7 +100,7 @@ turntables.
 | `/` | release the held tempo: the set follows its tracks again |
 | `space` | drop: one bar of build, then the crash |
 | `f` | drum fill on the next bar |
-| `n` | mix in the next track now |
+| `n` | mix in the next track (within 32 bars, also during a hand-over) |
 | `m` | stem mixer |
 | `r` | ASCII or hi-res half-block rendering |
 | `[` `]` | dim / brighten the screen |
@@ -169,7 +171,8 @@ hand on the master fader brings the fullest sections of every track to about -13
 drops of a set land at the same loudness; lighter grooves, builds, bridges and breakdowns sit a
 little to a few dB under them, and a lighter section whose drums come out quieter than it was
 arranged gets up to 2 dB of make-up. Neither works against a fader you have pulled down. True
-peaks stay below -1 dBTP, and the sub (everything below about 70 Hz) is mono.
+peaks stay below -1 dBTP, and the stereo image narrows below about 75 Hz (the sub sources
+themselves are mono).
 
 Audio runs in its own process at 48 kHz, so the picture can never make the sound stutter. Sounds
 are built by background workers a few bars before they are needed.

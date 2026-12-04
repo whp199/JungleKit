@@ -915,9 +915,11 @@ def _drone(ctx: Ctx) -> None:
         return
     dur = bars * ctx.bar_s
     midi = H.sub_slot(_bass_root(harm, i), tr.sub_low)
-    # as in the bass line: the lowest roots need their harmonics to be heard
+    # as in the bass line, the lowest roots need their harmonics to be heard, and a note held alone for bars
+    # more so: its 2nd and 3rd about 17.5 dB under the root carry its pitch on speakers that drop the root
+    low = {"tone": 0.95, "warmth": 0.5} if midi <= 31 else {"tone": 0.4}
     sp = spec("bass:line", patch="sub", notes=[[0.0, round(dur, 4), midi, 0.6]], dur=round(dur, 4),
-              seed=tr.seed % 97, macro={"tone": 0.75 if midi <= 31 else 0.4, "decay": 1.0, "glide": 0.3})
+              seed=tr.seed % 97, macro={**low, "decay": 1.0, "glide": 0.3})
     lvl = G["drone"] * tr.drone * (1.0 if sec.on["pad"] >= 1.0 else 0.6) * _breath(ctx)
     if resume:
         ctx.add("bass", 0.0, sp, lvl, offset=bic * ctx.bar_s, fade_in=_RESUME_S)
@@ -1653,6 +1655,9 @@ def track_buses(ctx: Ctx, irs: dict) -> dict:
         blp = (v, v)
     mult = _BASS_OPEN.get(patch, 1.0)
     blp = (max(blp[0] * mult, 110.0), max(blp[1] * mult, 110.0))
+    if sec.on["bass"] <= 0.0 and "bass_lp" not in sec.auto:
+        # the bus holds the drone alone: let its 2nd and 3rd harmonics through, they carry its root on small speakers
+        blp = (max(blp[0], 300.0), max(blp[1], 300.0))
     out["bass"] = Bus(gain=lgain, lp=blp if min(blp) < 6000.0 else None, q=0.7, duck=0.25, mute=lmute)
 
     # music

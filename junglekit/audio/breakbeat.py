@@ -73,10 +73,14 @@ The studio
     times 0.7 + 0.6 * room, 90 Hz - 11 kHz, bright, width 0.6, -13 .. -7 dB at ``room`` = 0.5
     and proportional to ``room``: a small live room that is heard between the hits).  The
     pair's left and right are independent noise, and at the kick's and the snare's body that
-    noise leans 1-3 dB to one side in some draws and not in others, on every hit of the break:
-    of seven draws the break takes the one whose kick, snare and loop sit nearest the middle
-    once the master desk has had them (``_room_draw``), the session's own unless another one is
-    clearly better.  Mic voicings: kick mic +2.5 dB at 75 Hz, -4.5 dB at 380 Hz, low-pass 9 kHz; snare mic high-pass
+    noise leans 1-3 dB to one side in some draws and not in others, on every hit of the break.
+    The break is recorded with the session's draw or with one of six versions of it whose side
+    lags its mid by 1-6 ms (``_shifted``): they have the room's width and colour and differ only
+    in where a single hit leans.  It takes the one whose kick, snare and loop come out nearest
+    the middle after the master desk, by an estimate from up to three hits of each drum played
+    at 168 BPM (``_room_draw``), the session's own unless another one is better by
+    ``_DRAW_KEEP``.  The tempo the break is played at does not change the choice.  Mic
+    voicings: kick mic +2.5 dB at 75 Hz, -4.5 dB at 380 Hz, low-pass 9 kHz; snare mic high-pass
     95 Hz, +2 dB at 200 Hz, +2.5 dB at 700 Hz, +1.5 dB at 5.2 kHz; overheads high-pass 110 Hz
     and a shelf of -3 .. +2 dB above 8 kHz (``bright``).  The long bright tail of a break snare
     is the kit's own: its wires and its ringing head, pitched up.  Here the wires only buzz
@@ -115,7 +119,7 @@ The sampler and the producer
     brightest), mono below 67 Hz (the overheads and the room come in over the octave up to
     134 Hz, as on a record that was cut with a mono sub and nothing else narrowed).  Above that
     the low mids are as wide as the break and its room make them: in the full sections of a set
-    the side sits 14-30 dB under the mid at 100 Hz and 8-20 dB under it at 160 Hz, from one
+    the side sits 14-30 dB under the mid at 100 Hz and about 7-20 dB under it at 160 Hz, from one
     track to the next.  At 166 BPM and c = 0.5 this gives -13.5 .. -12.4 LUFS and a crest factor
     of 13.8-15.4 dB; between the hits the 6-15 kHz band sits 8-13 dB (median) and 16-26 dB
     (10th percentile) below the snare's own peak in that band, except in pocket_change
@@ -133,7 +137,7 @@ Geometry
 CPU
     A break costs 1.3-2.3 s on one core (2-9 ms per hi-hat stroke, 13-26 ms per open hat, 35-50 ms
     per ride or crash stroke, 2-12 ms per drum stroke, about 1.2 s for the recording chain, of
-    which about 0.1 s goes to choosing the room pair's draw, 0.3 s per pass of the mastering
+    which about 0.05 s goes to choosing the room pair's version, 0.3 s per pass of the mastering
     servo, at most three passes).
     Should the cymbals of a break ever cost more than ``_METAL_MS`` the softest-to-loudest
     neighbours share renders (``_pool``); with the present kit that never happens.
@@ -147,12 +151,18 @@ import numpy as np
 from . import core, filt, fx
 from .core import SR
 
-VERSION = 5
+VERSION = 6
 BARS = 4
 SLOTS = 16 * BARS
 PRE = 96                      # samples between a slice point and its hit (the renderer's choke crossfade)
-_DRAWS = 7                    # noise draws of the room pair a break chooses from
-_DRAW_KEEP = 0.15             # dB by which another draw has to sit closer to the middle than the session's own
+_DRAWS = 7                    # versions of the room pair a break chooses from: its own and six with a later side
+_SHIFT = 0.001                # s by which the side of each further version lags its mid more than the one before
+# dB by which another version has to sit closer to the middle than the session's own: the estimate in _room_draw
+# follows the measured lean of a hit after the desk to about 0.14 dB rms for a kick and 0.17 dB for a snare (which
+# it puts 0.1 dB further out than it is), and the score of a version, the largest of three such terms, to about
+# 0.18 dB, so a version that promises less than 0.2 dB is about as likely to sit further out as nearer in
+_DRAW_KEEP = 0.2
+_REF_BPM = 168.0              # the tempo at which the versions are judged, whatever the break is played at
 _TAU = 2.0 * math.pi
 
 # ----------------------------------------------------------------------------------------------
@@ -363,7 +373,7 @@ _EQ_SNARE = [("hp", 95.0, 0.7), ("peak", 200.0, 2.0, 0.9), ("peak", 700.0, 2.5, 
              ("lp", 13000.0, 0.7)]
 # What the master desk (render.Desk) does to everything on its way out: an EQ, and on the side alone a
 # shelf at 3 kHz and a high-pass at 75 Hz, whose phase turns the side against the mid in the low mids.
-# A break's room draw is chosen by how its kick and snare sit after these (see _room_draw).
+# A break's version of its room is chosen by how its kick, its snare and its loop sit after these (see _room_draw).
 _MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("hs", 11000.0, 3.5)]
 _MASTER_SIDE = [("hs", 3000.0, -1.5), ("hp", 75.0, 0.7071)]
 # overhead reflections: (ms after the direct sound, dB, left gain, right gain)
@@ -992,58 +1002,74 @@ def _record(bus: np.ndarray, used: list, st: dict) -> np.ndarray:
     return out
 
 
-def _probes(voices: list, onset: list) -> list:
-    """The strongest kick that sounds without a snare and the strongest snare (or rim, or stick) that
-    sounds without a kick: ``[(slot, bus, weight)]``, ``weight`` = all the strokes of that drum in the
-    break, counted in strokes of that strength (by energy)."""
+def _shifted(ir: np.ndarray) -> list:
+    """The room pair ``ir`` (2, n) and ``_DRAWS`` - 1 versions of it whose side lags its mid by ``_SHIFT``,
+    twice that, and so on: the mid and the side keep their energy in every band, so every version has the room's
+    width and colour, and only how the side lines up with the mid, which sets where a single hit leans, differs
+    from one version to the next."""
+    mid, side = 0.5 * (ir[0] + ir[1]), 0.5 * (ir[0] - ir[1])
+    out = [ir]
+    for j in range(1, _DRAWS):
+        d = int(round(j * _SHIFT * SR))
+        late = np.concatenate([np.zeros(d), side[:len(side) - d]])
+        out.append(np.stack([mid + late, mid - late]))
+    return out
+
+
+def _probes(voices: list, onset: list, most: int = 3) -> list:
+    """The strongest kicks that sound without a snare and the strongest snares (or rims, or sticks) that
+    sound without a kick, at most ``most`` of each: ``[(slot, bus, weight)]``, ``weight`` = all the strokes
+    of that drum in the break, counted in strokes of the strength of its strongest one (by energy) and
+    shared out among its probes."""
     kick = [[vel for v, vel in vs if v == "kick"] for vs in voices]
     snare = [[vel for v, vel in vs if v == "ghost" or v in _SNARES] for vs in voices]
     out = []
     for b, mine, other in ((0, kick, snare), (1, snare, kick)):
         top = [max(x, default=0.0) for x in mine]
         alone = [k for k in range(SLOTS) if onset[k] is not None and top[k] >= 0.6 and max(other[k], default=0.0) < 0.3]
+        alone = sorted(alone, key=lambda q: (-top[q], q))[:most]
         if alone:
-            k = max(alone, key=lambda q: (top[q], -q))
-            out.append((k, b, sum((vel / top[k]) ** 2 for x in mine for vel in x)))
+            w = sum((vel / top[alone[0]]) ** 2 for x in mine for vel in x) / len(alone)
+            out += [(k, b, w) for k in alone]
     return out
 
 
-def _room_draw(bus: np.ndarray, n_loop: int, used: list, st: dict, irs: list, speed: float, crush: float,
-               probes: list) -> int:
-    """Which of the room pair's noise draws ``irs`` the break is recorded with (index; 0 = the session's own).
+def _room_draw(bus: np.ndarray, n_loop: int, used: list, st: dict, irs: list, speed: float, probes: list,
+               chain: dict) -> int:
+    """Which of the room pair's versions ``irs`` (see _shifted) the break is recorded with (index; 0 = the
+    session's own).
 
     The room pair's left and right are independent noise, so at the kick's and the snare's
-    fundamentals every draw leans a little to one side, and the same on every hit.  Each probe hit
-    (``probes``: onset in ``bus``, bus, weight) is recorded under every draw from a short excerpt of the
+    fundamentals every version leans a little to one side, and the same on every hit.  Each probe hit
+    (``probes``: onset in ``bus``, bus, weight) is recorded under every version from a short excerpt of the
     dry buses (what rings into it from before and what sounds with it included) and measured the way the
-    finished break is heard: pitched up, through the producer's EQ, mono below 95 Hz, and through the
-    master desk, whose high-pass on the side alone turns the side against the mid in the low mids.
-    Lean: L-R level of the hit (100 ms of a kick, 60 ms of a snare) between 100 Hz and 10 kHz.  Balance:
-    L-R level of the excerpts as the break leaves this module, each probe weighted by how much of its drum
-    the break holds.  The draw with the smallest of |kick lean|, |snare lean| and |balance| wins, but the
-    session keeps its own draw unless another one is better by ``_DRAW_KEEP``: smaller differences are
-    within what this estimate can tell."""
+    finished break is heard: through the record's EQ at the native pitch, pitched up by ``speed``, through
+    the producer's EQs (``chain``: "record", "desk", "last"), mono below 95 Hz, and through the master desk,
+    whose high-pass on the side alone turns the side against the mid in the low mids.  The producer's
+    compressor (``chain["comp"]``) holds the first milliseconds of every hit down and lets the room come up
+    behind them, so each sample of a hit counts with the gain it gets from that compressor, worked out from
+    the own version's excerpts as the break's peak would set it.  Lean: L-R level of the hit (100 ms of a
+    kick, 60 ms of a snare) between 100 Hz and 10 kHz, averaged over the probes of each drum.  Balance:
+    L-R level of the excerpts in that band after the desk, each probe weighted by how much of its drum the
+    break holds.  The version with the smallest of |kick lean|, |snare lean| and |balance| wins, but the
+    session keeps its own unless another one is better by ``_DRAW_KEEP``."""
     if len(irs) < 2 or not probes:
         return 0
     back = int(0.3 * SR)                    # what still rings into the hit
     after = int(math.ceil(0.3 * speed * SR))
     span = back + after
     m = core.fast_len(2 * span + 4096)
-    fo = np.fft.rfftfreq(m, 1.0 / SR) * speed       # where each frequency lands once the break is pitched up
-    eq = np.abs(filt.response(fo, [("hp", 50.0 + 20.0 * crush, 0.75), ("peak", 105.0, 1.5 + 3.0 * crush, 0.9),
-                                   ("peak", 480.0, -1.0 - 2.5 * crush, 1.3), ("peak", 3600.0, 1.0 + 2.5 * crush, 0.8),
-                                   ("hs", 11000.0, 0.5 + 3.0 * crush)]))
+    fn = np.fft.rfftfreq(m, 1.0 / SR)
+    fo = fn * speed                         # where each frequency lands once the break is pitched up
+    eq = np.abs(filt.response(fn, chain["record"]) * filt.response(fo, chain["desk"]))     # into the compressor
     u = np.clip(np.log2(np.maximum(fo, 1e-3) / 95.0) + 0.5, 0.0, 1.0)
-    side = eq * (0.5 - 0.5 * np.cos(np.pi * u))     # what fx.mono_below(o, 95.0) leaves of the side
-    band = np.abs(filt.response(fo, [("hp", 100.0, 0.7), ("lp", 10000.0, 0.7)]))
-    master = band * np.abs(filt.response(fo, _MASTER_EQ))
-    heard = (eq * master, side * master * filt.response(fo, _MASTER_SIDE))
+    band = eq * np.abs(filt.response(fo, chain["last"] + [("hp", 100.0, 0.7), ("lp", 10000.0, 0.7)] + _MASTER_EQ))
+    heard = (band, band * (0.5 - 0.5 * np.cos(np.pi * u)) * filt.response(fo, _MASTER_SIDE))
     rooms = [(np.fft.rfft(ir[0][:span], m) * st["room_gain"], np.fft.rfft(ir[1][:span], m) * st["room_gain"])
              for ir in irs]
-    lean = np.zeros((len(probes), len(irs)))
-    energy = np.zeros((len(irs), 2))
     fade = 0.5 - 0.5 * np.cos(np.pi * (np.arange(64) + 0.5) / 64)
-    for p, (o, b, w) in enumerate(probes):
+    cuts = []
+    for o, b, w in probes:
         t = np.arange(o - back, o + after) % n_loop        # the loop as it repeats
         cut = bus[:, t]
         for k in range(1, bus.shape[1] // n_loop + 1):
@@ -1052,18 +1078,30 @@ def _room_draw(bus: np.ndarray, n_loop: int, used: list, st: dict, irs: list, sp
             cut[:, ok] += bus[:, tk[ok]]
         cut[:, :64] *= fade
         direct, room = _mics(cut, used, st, m)
+        own = np.fft.irfft(np.stack([direct[0] + room * rooms[0][0], direct[1] + room * rooms[0][1]]) * eq, m)
+        cuts.append((direct, room, own[:, :span]))
+    peak = max(float(np.max(np.abs(c[2]))) for c in cuts) + 1e-30
+    comp = {**chain["comp"], "attack_ms": chain["comp"]["attack_ms"] * speed,
+            "release_ms": chain["comp"]["release_ms"] * speed}
+    lean = np.zeros((len(probes), len(irs)))
+    energy = np.zeros((len(irs), 2))
+    for p, ((o, b, w), (direct, room, own)) in enumerate(zip(probes, cuts)):
         n_hit = int(round((0.100 if b == 0 else 0.060) * speed * SR))
+        g2 = fx.Compressor(channels=1, **comp).process(np.ones(n_hit + back), sidechain=own[:, :n_hit + back] / peak)
+        g2 = g2[back:] ** 2
         for j, (hl, hr) in enumerate(rooms):
             l, r = direct[0] + room * hl, direct[1] + room * hr
             mid, sd = 0.5 * (l + r), 0.5 * (l - r)
-            e = [float(np.sum(np.fft.irfft(mid * heard[0] + sg * sd * heard[1], m)[back:back + n_hit] ** 2))
-                 for sg in (1.0, -1.0)]
-            lean[p, j] = 10.0 * math.log10((e[0] + 1e-30) / (e[1] + 1e-30))
+            e = []
             for c, sg in ((0, 1.0), (1, -1.0)):
-                y = np.fft.irfft((mid * eq + sg * sd * side) * band, m)[back:span]
+                y = np.fft.irfft(mid * heard[0] + sg * sd * heard[1], m)[back:span]
+                e.append(float(np.sum(g2 * y[:n_hit] ** 2)))
                 energy[j, c] += w * float(np.sum(y * y))
-    balance = 10.0 * np.log10((energy[:, 0] + 1e-30) / (energy[:, 1] + 1e-30))
-    score = np.max(np.abs(np.vstack([lean, balance[None, :]])), axis=0)
+            lean[p, j] = 10.0 * math.log10((e[0] + 1e-30) / (e[1] + 1e-30))
+    terms = [np.mean(lean[[p for p, q in enumerate(probes) if q[1] == b]], axis=0)
+             for b in (0, 1) if any(q[1] == b for q in probes)]
+    terms.append(10.0 * np.log10((energy[:, 0] + 1e-30) / (energy[:, 1] + 1e-30)))
+    score = np.max(np.abs(np.vstack(terms)), axis=0)
     best = int(np.argmin(score))
     return best if score[best] < score[0] - _DRAW_KEEP else 0
 
@@ -1285,11 +1323,25 @@ def _render(name, bpm, seed, take, color, crush, room):
         "eq_oh": [("hp", 110.0, 0.7), ("hs", 8000.0, -3.0 + 5.0 * float(entry["bright"])), ("lp", 16000.0, 0.7)],
         "room_gain": core.db2lin(room_db) * (room / 0.5),
     }
-    # the room pair's noise draws: the session's own first, the others only when the room microphones are up
-    irs = [np.asarray(fx.reverb_ir(t60=rt60 * (0.7 + 0.6 * room), predelay=0.006, bright=0.65, bass_mult=1.3,
-                                   er_level_db=-3.0, er_span=0.03, er_count=10, build=0.012, lo_cut=90.0,
-                                   hi_cut=11000.0, width=0.6, seed=1 + (seed + j) % _DRAWS), dtype=np.float64)
-           for j in range(_DRAWS if st["room_gain"] > 0.0 else 1)]
+    # what comes after the studio and is linear (the record's EQ at the native pitch, the producer's desk EQ and
+    # his last touches) or holds the hits down (his compressor): the room's versions are judged through it as well
+    bright = float(entry["bright"])
+    chain = {
+        "record": [("peak", 68.0, 1.8, 1.0), ("peak", 30.0, -2.5, 1.2), ("hp", 34.0, 0.7), ("hs", 10000.0, -1.5),
+                   ("lp", (14500.0 + 4000.0 * bright) * native / 168.0, 0.6),
+                   ("tilt", float(srng.uniform(-0.25, 0.25)))],
+        "desk": [("hp", 50.0 + 20.0 * crush, 0.75), ("peak", 105.0, 1.5 + 3.0 * crush, 0.9),
+                 ("peak", 480.0, -1.0 - 2.5 * crush, 1.3), ("peak", 3600.0, 1.0 + 2.5 * crush, 0.8),
+                 ("hs", 11000.0, 0.5 + 3.0 * crush)],
+        "comp": {"thresh_db": -(6.0 + 6.0 * crush) * 4.0 / 3.0, "ratio": 4.0, "attack_ms": 1.5,
+                 "release_ms": 95.0 - 50.0 * crush, "knee_db": 4.0, "detector": "peak"},
+        "last": [("peak", 2450.0, -3.5, 1.5), ("peak", 10000.0, float(g.get("air", 0.0)), 1.2), ("lp", 13500.0, 0.9)],
+    }
+    # the room pair: the session's own and, only when the room microphones are up, its versions with a later side
+    ir = np.asarray(fx.reverb_ir(t60=rt60 * (0.7 + 0.6 * room), predelay=0.006, bright=0.65, bass_mult=1.3,
+                                 er_level_db=-3.0, er_span=0.03, er_count=10, build=0.012, lo_cut=90.0,
+                                 hi_cut=11000.0, width=0.6, seed=1 + seed % 7), dtype=np.float64)
+    irs = _shifted(ir) if st["room_gain"] > 0.0 else [ir]
     ring = max(n_nat - n_loop, min(end - n_loop, int(3.5 * SR)) + irs[0].shape[1])
     ring = int(min(n_loop, max(ring, 0)))
     nb = n_loop + ring
@@ -1304,7 +1356,7 @@ def _render(name, bpm, seed, take, color, crush, room):
         bus[1] += _buzz(bus, core.rng_for("breakbeat.buzz", name, seed), float(g.get("buzz", 0.05)))
         used[1] = True
     probes = [(int(round(lead + onset[k] * SR)), b, w) for k, b, w in _probes(voices, onset)]
-    draw = _room_draw(bus, n_loop, used, st, irs, speed, crush, probes)
+    draw = _room_draw(bus, n_loop, used, st, irs, _REF_BPM / native, probes, chain)
     st["ir"] = irs[draw]
     mix = _record(bus, used, st)
     del bus
@@ -1317,10 +1369,7 @@ def _render(name, bpm, seed, take, color, crush, room):
     # ---- tape and vinyl ----
     ref = float(np.max(np.abs(y))) + 1e-12
     y = fx.saturate(y * (0.7 / ref), float(g.get("tape", 6.0)), "tape")
-    bright = float(entry["bright"])
-    y = filt.eq(y, [("peak", 68.0, 1.8, 1.0), ("peak", 30.0, -2.5, 1.2), ("hp", 34.0, 0.7), ("hs", 10000.0, -1.5),
-                    ("lp", (14500.0 + 4000.0 * bright) * native / 168.0, 0.6),
-                    ("tilt", float(srng.uniform(-0.25, 0.25)))], tail=0.1)
+    y = filt.eq(y, chain["record"], tail=0.1)
     y *= 0.9 / (float(np.max(np.abs(y))) + 1e-12)
     y += fx.vinyl_noise(y.shape[1], seed=seed, crackle_per_s=2.5, crackle_db=-40.0, dust_db=-60.0, rumble_db=-58.0)
 
@@ -1330,31 +1379,26 @@ def _render(name, bpm, seed, take, color, crush, room):
     del y
 
     # ---- the producer: desk EQ, compressor, clip ----
-    w = filt.eq(w, [("hp", 50.0 + 20.0 * crush, 0.75), ("peak", 105.0, 1.5 + 3.0 * crush, 0.9),
-                    ("peak", 480.0, -1.0 - 2.5 * crush, 1.3), ("peak", 3600.0, 1.0 + 2.5 * crush, 0.8),
-                    ("hs", 11000.0, 0.5 + 3.0 * crush)], tail=0.1)
+    w = filt.eq(w, chain["desk"], tail=0.1)
     if w.shape[1] < m_pre + n_out:
         w = np.concatenate([w, np.zeros((2, m_pre + n_out - w.shape[1]))], axis=1)
     w *= 1.0 / (float(np.max(np.abs(w[:, m_pre:m_pre + n_bars]))) + 1e-12)
     dry = w
     # 4:1 with 6 + 6 c dB of gain reduction on the loudest hit; the attack lets 1-2 ms of crack through,
     # the release brings the room, the wires and the cymbals up between the hits
-    w = fx.compress(w, thresh_db=-(6.0 + 6.0 * crush) * 4.0 / 3.0, ratio=4.0, attack_ms=1.5,
-                    release_ms=95.0 - 50.0 * crush, knee_db=4.0, detector="peak")
+    w = fx.compress(w, **chain["comp"])
     loud = np.abs(dry[0]) > 0.05
     gr_max = float(-20.0 * np.log10(np.min(np.abs(w[0][loud]) / np.abs(dry[0][loud])))) if np.any(loud) else 0.0
     del dry
     w = w[:, m_pre:m_pre + n_out]
     w *= 1.0 / (float(np.max(np.abs(w))) + 1e-12)
 
-    air = float(g.get("air", 0.0))
-
     def master(top_db: float, os: int) -> np.ndarray:
         # clip, then the top octaves are soft-clipped on their own (the dense "air" of a sampled record)
         o = fx.air_sat(_clip(w, top_db, os), fc=4000.0, thresh=1.3, os=os)
         # the saturator makes its own harmonics above 12 kHz on every hit: the sampler's output filter
         # (12 dB/octave at 13.5 kHz) and the producer's last touch at 10 kHz come after it
-        o = filt.eq(o, [("peak", 2450.0, -3.5, 1.5), ("peak", 10000.0, air, 1.2), ("lp", 13500.0, 0.9)], tail=0.02)
+        o = filt.eq(o, chain["last"], tail=0.02)
         o = fx.mono_below(o, 95.0)
         o -= np.mean(o[:, :n_bars], axis=1, keepdims=True)
         o *= core.db2lin(-1.0) / (float(np.max(np.abs(o))) + 1e-12)
@@ -1422,7 +1466,7 @@ def _render(name, bpm, seed, take, color, crush, room):
     }
     info = {"hits": hits, "clip_db": top, "lift_db": lift, "lufs_first": lk0, "gr_max": gr_max, "onset": onset,
             "t16": t16, "rendered": sum(1 for h in hits if plan.get(id(h), h) is h), "color": color,
-            "room_draw": 1 + (seed + draw) % _DRAWS}
+            "room_draw": draw}
     return res, info
 
 

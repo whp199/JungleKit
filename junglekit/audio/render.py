@@ -924,7 +924,8 @@ class Desk:
         self.eq = StreamFIR(np.stack([mid, side]), 2)
         self.comp = Compressor(channels=2, **self.GLUE)
         self.ceiling = float(10.0 ** (self.CEILING_DB / 20.0))
-        # a short release (50 ms to recover by 1/e): a kick the limiter catches does not hold the mix down after it
+        # a short release: what the limiter takes off a kick it catches falls by 1/e every 50 ms, to a sixth of it a
+        # sixteenth later and a thirtieth an eighth later (at 170 BPM), so the dip is over before the next beat
         self.lim = Limiter(self.CEILING_DB + self.CLIP_REACH_DB, 3.0, 50.0, 2)
         self.tp = TruePeak(self.TRUE_PEAK_DB, 2)
         self.latency = self.lim.latency + self.tp.latency
@@ -1225,7 +1226,7 @@ class Meter:
         # Drum hits follow the stems that carry them (the break the snares, the break or the tops the
         # hats, the kick layer or the break's own kick the kicks): none on a shut fader, none while that
         # stem is silent (a bar the plan drops out), and smaller while it has been playing quieter than
-        # a drop does (a fader pulled down, a mix that fades the drums out); a drop flashes as it always has.
+        # a drop does (a fader pulled down, a mix that fades the drums out); a drop flashes whole.
         hb, hk, hg = self.held = np.maximum((brk, kck, grt), self.held * self.DRUM_HOLD)
         op = self.open
         now, full = self.DRUM_NOW, self.DRUM_FULL

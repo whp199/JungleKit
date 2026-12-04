@@ -20,6 +20,8 @@ does can stall the sound:
 The render thread never waits for a sound longer than the audio that is already rendered lasts: a
 sound that is not ready by then is left out of the bar and joins a later one, a hit with its next
 turn and a sustained sound in mid-course as soon as it is there (see ``Bank.deadline``, ``_Late``).
+A break that is not ready when its bar is planned is left out of the bar with every note chopped from
+it (``Composer.missed``); that is counted and logged as well.
 
 If rendering ever falls behind, the output fades to silence and back instead of stuttering. Such a
 gap is counted and logged, and when one lasts the UI is told that there is no sound, and told again
@@ -41,7 +43,7 @@ import threading
 import time
 import traceback
 import wave
-from collections import deque
+from collections import Counter, deque
 from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
@@ -89,6 +91,7 @@ STALL_SECS = 5.0               # a player that takes no audio for this long is r
 HEALTHY_SECS = 60.0            # a player that ran this long before it failed has not let us down
 PLAYER_TRIES = 3               # early exits or stalls after which a player is not started again
 FIRST_WAIT_SECS = 6.0          # the first bar may wait this long for its sounds: nothing plays yet
+BREAK_FIRST_WORKERS = 3        # with this many workers, one builds the first break while the rest build the first bar
 LATE_BARS = 16                 # a sustained sound that was not ready when it was due may come in this much later
 LATE_MIN = 0.4                 # ... if at least this many seconds of it are left to play
 LATE_FADE = {"pad": 0.6, "fx": 0.6, "lead": 0.25, "bass": 0.05}    # seconds over which it comes in then, by stem
@@ -228,7 +231,10 @@ class JungleEngine:
         self.dither = Dither()
         self.bars = 0
         self.underruns = 0          # times the feed ran dry in mid-set
+        self.not_ready = 0          # sounds a bar was planned without, bar by bar: they were not ready in time
         self.bad_blocks = 0         # blocks that did not come out of the desk as numbers
+        self._unready: dict[str, int] = {}      # key -> bar of the sounds named in the log as not ready
+        self._peeked = False                    # the next two bars were read from the composer's own table
         self.render_times: deque[float] = deque(maxlen=16)    # work per bar, s (without waiting for sounds)
         self._marks: Marks | None = None                      # of the bar rendered last
         self._bpm = 0.0                                       # its tempo
@@ -303,9 +309,16 @@ class JungleEngine:
         waited = self.bank.waited
         c = self.composer
         specs = c.upcoming()
-        self.bank.request(self._next_two(), soon=True)      # what plays next goes before the warm-up for later
+        soon = self._next_two()
+        if self.bars == 0:
+            try:
+                soon = self._opening() + soon
+            except Exception:
+                pass                    # a composer that cannot say: the bars' own order
+        self.bank.request(soon, soon=True)                  # what plays next goes before the warm-up for later
         self.bank.request(specs)
         plan = c.plan()
+        self._planned_without(plan.bar, getattr(c, "missed", ()))
         self._trying = float(plan.bpm)
         late, pos = self._late, self.renderer.pos
         if late is not None:
@@ -318,9 +331,28 @@ class JungleEngine:
         self.render_times.append(time.perf_counter() - t0 - (self.bank.waited - waited))
         return pack
 
+    def _opening(self) -> list:
+        """What the set's first bar asks for before anything else, nothing being built yet: the beds the
+        set opens on, then the break its first drums are chopped from, which takes the longest to
+        build. The first bar waits for its own sounds, though, and behind the break they would wait
+        about as long as the break takes: with too few workers to spare one for it, they go before it."""
+        c = self.composer
+        *beds, brk = [sp for sp in c.opening() if isinstance(sp, Spec)]
+        if self.bank.n_workers >= BREAK_FIRST_WORKERS:
+            return [*beds, brk]
+        return [*beds, *c.upcoming(bars=1), brk]
+
     def _next_two(self) -> list:
         """The sounds of the next two bars, nearest first, as the composer's look-ahead has them."""
         c = self.composer
+        try:
+            return [sp for sp in c.upcoming(bars=2) if isinstance(sp, Spec)]
+        except Exception:
+            pass
+        # a composer that cannot name them by itself: its own look-ahead table is read instead
+        if not self._peeked:
+            self._peeked = True
+            _log("the composer does not name the sounds of the next two bars: reading its look-ahead table")
         out: list = []
         try:
             for g in (c.bar, c.bar + 1):
@@ -330,6 +362,28 @@ class JungleEngine:
         except Exception:
             return []           # a composer that keeps no such list: everything is asked for in one order
         return out
+
+    def _planned_without(self, bar: int, specs) -> None:
+        """Count the sounds that bar ``bar`` was planned without because they were not ready yet, and
+        name them in the log. Each is named once, in the first bar it is missing; while it stays
+        missing it is only counted, and once it has arrived it is named again should it ever be late
+        again. A sound that failed to build is the bank's to report, and is not counted here."""
+        bank = self.bank
+        for key in [k for k in self._unready if k in bank.mem]:
+            del self._unready[key]
+        fresh: list[str] = []
+        for sp in specs:
+            if not isinstance(sp, Spec) or sp.key in bank.failed:
+                continue
+            self.not_ready += 1
+            if sp.key not in self._unready:
+                self._unready[sp.key] = bar
+                fresh.append(sp.fn)
+        while len(self._unready) > 256:
+            del self._unready[next(iter(self._unready))]
+        if fresh:
+            names = ", ".join(fn if k == 1 else f"{fn} x{k}" for fn, k in Counter(fresh).items())
+            _log(f"bar {bar}: {len(fresh)} sound{'s' if len(fresh) > 1 else ''} not ready when planned ({names})")
 
     def _sound(self, pack: Pack) -> Pack:
         """See that a rendered bar holds numbers only. One sample that is not a number would stay in

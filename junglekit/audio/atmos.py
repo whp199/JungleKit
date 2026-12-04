@@ -115,14 +115,17 @@ vinyl       White groove noise through the RIAA playback curve (3180 / 318 / 75 
             exponential flanks, the cartridge reads its velocity and the RIAA curve integrates
             that again above 2.1 kHz, so a click is roughly the bump itself and its length sets
             its top end (flat to 8 kHz for 40 us, to 800 Hz for 400 us) - small defects tick, big
-            ones pop. Levels are peaks over the surface-noise RMS, none over 14 dB, so that the
-            surface stays a texture under a quiet passage. Dust ticks 10/s: log-normal,
-            14.5 +- 5 dB, folded back at 14 dB; length 40 us x 2^(0.7 per 6 dB of level, +-0.6),
-            12-320 us, so the louder ticks are the longer, duller ones; 35 % of them in short
-            "frying" clusters, 4 dB lower and finer. A pop about every 11 s (a 0.25-0.9 ms bump
-            with an abrupt edge, 11.5-14 dB), one or two scratches locked to the rotation (period
-            = dur / round(dur / 1.8 s): the same 45-130 us gouge with its raised rim every turn,
-            16 dB folded back to 12). Every click has its own direction of stylus motion: lateral
+            ones pop. Levels are peaks over the RMS of the surface noise around them (they ride its
+            breathing), none over 8.5 dB: the loudest then stand no higher over the 20 ms around
+            them than the noise's own crests do (about 14 dB in 5 ms windows), so that the surface
+            stays a texture under a quiet passage. Dust ticks 25/s: log-normal, 4 +- 1.5 dB,
+            folded back at 8.5 dB, so most are 4-6 dB under the loudest and about 10 a second
+            stand out of the top end of the surface; length 40 us x 2^(0.7 per 1.8 dB of level,
+            +-0.6), 12-320 us, so the louder ticks are the longer, duller ones; 35 % of them in
+            short "frying" clusters, 2 dB lower and finer. A pop about every 11 s (a 0.25-0.9 ms
+            bump with an abrupt edge, 6-8.5 dB), one or two scratches locked to the rotation
+            (period = dur / round(dur / 1.8 s): the same 45-130 us gouge with its raised rim every
+            turn, 4.5 dB). Every click has its own direction of stylus motion: lateral
             (both channels alike), one groove wall, or vertical (out of phase). Faint 110-240 Hz
             rumble 12 dB under the surface noise, turning with the platter.
 hiss        Tape hiss: white up to 2.27 kHz (70 us), +6 dB/oct up to 6.8 kHz, 2-pole low-pass at
@@ -1361,8 +1364,10 @@ def _riaa(f: np.ndarray) -> np.ndarray:
 
 
 _VINYL_HP = 135.0               # high-pass of the bed, Hz
-_VINYL_TICK_DB = 14.5           # median peak of a dust tick over the surface-noise RMS, dB
-_VINYL_TOP_DB = 14.0            # loudest click: any louder and it jumps out of a quiet passage instead of crackling
+_VINYL_TICK_DB = 4.0            # median of the drawn peak level of a dust tick over the surface-noise RMS around it,
+                                # before the fold under _VINYL_TOP_DB, dB
+_VINYL_TOP_DB = 8.5             # loudest click: any louder and it stands over the crests of the surface noise itself
+                                # and jumps out of a quiet passage instead of crackling
 _VINYL_TICK_S = 40e-6           # median length of the bump a grain of dust makes (10-20 um at 0.35 m/s), s
 _VINYL_SCAN_S = 8e-6            # scanning loss of the stylus tip (Gaussian sigma), s
 _CLICK_N, _CLICK_LEAD = 2048, 256    # samples per click, samples before the top of its bump
@@ -1371,7 +1376,7 @@ _CLICK_N, _CLICK_LEAD = 2048, 256    # samples per click, samples before the top
 def _folded(a_db) -> np.ndarray:
     """Click levels under the loudest one: a level over it is folded back below it, so that the loud ones do
     not pile up at the top."""
-    return np.clip(_VINYL_TOP_DB - np.abs(_VINYL_TOP_DB - np.asarray(a_db, dtype=np.float64)), 3.0, None)
+    return _VINYL_TOP_DB - np.abs(_VINYL_TOP_DB - np.asarray(a_db, dtype=np.float64))
 
 
 def _clicks(buf: np.ndarray, play, post, t, a_db, tau, lean, lip, theta, sign) -> None:
@@ -1444,7 +1449,10 @@ def _vinyl(c: _Ctx) -> np.ndarray:
     # the tone tilt and a narrow image change the level of the surface noise under the clicks: keep
     # their peaks where they are over it (and off the safety knee)
     trim = -1.3 * (2.0 * c.tone - 1.0) + 10.0 * math.log10(0.65 + 0.35 * min(1.0, 2.0 * c.width) ** 2)
-    share = _geo3(c.density, 0.04, 0.2, 1.0)                  # of 50 ticks per second: 2 .. 10 .. 50
+    # the stylus rides the same warp for the clicks as for the noise: a click stands as high over the
+    # surface around it in the soft part of a turn as in the loud one
+    ride = lambda tt: 20.0 * np.log10(np.interp(tt, tc, breath, period=dur))
+    share = _geo3(c.density, 0.1, 0.5, 1.0)                   # of 50 ticks per second: 5 .. 25 .. 50
     t1, on1 = _thinned(r, dur, 0.65 * 50.0, share)
     k1 = len(t1)
     parts, live = [t1], [on1]
@@ -1454,16 +1462,19 @@ def _vinyl(c: _Ctx) -> np.ndarray:
         live.append(np.full(kk, on0))
     t, on = np.concatenate(parts), np.concatenate(live)
     k = len(t)
-    a_db = r.normal(_VINYL_TICK_DB, 5.0, k)                   # log-normal levels, sigma 5 dB
-    a_db[k1:] -= 4.0
-    # a bigger grain of dust is a taller and a longer bump: +0.7 octave of length per 6 dB, +-0.6 octave
-    size = 0.7 * (a_db - _VINYL_TICK_DB) / 6.0 + 0.6 * r.standard_normal(k)
+    # log-normal levels, sigma 1.5 dB, folded at the top 3 sigma over the median: many faint ticks, fewer
+    # and fewer louder ones, about 10 a second that stand out of the top end of the surface
+    a_db = r.normal(_VINYL_TICK_DB, 1.5, k)
+    a_db[k1:] -= 2.0
+    # a bigger grain of dust is a taller and a longer bump: +0.7 octave of length per 1.8 dB, +-0.6 octave
+    size = 0.7 * (a_db - _VINYL_TICK_DB) / 1.8 + 0.6 * r.standard_normal(k)
     size[k1:] -= 0.5
     tau = np.clip(_VINYL_TICK_S * 2.0 ** size, 12e-6, 320e-6)
     a_db = _folded(a_db)
     lean, lip = r.uniform(0.04, 0.96, k), np.maximum(r.uniform(-0.8, 0.8, k), 0.0)
     theta, sign = r.normal(math.pi / 4.0, 0.9, k), r.choice((-1.0, 1.0), k)
-    _clicks(crack, play, post, t[on], a_db[on] + trim, tau[on], lean[on], lip[on], theta[on], sign[on])
+    _clicks(crack, play, post, t[on], a_db[on] + trim + ride(t[on]), tau[on], lean[on], lip[on], theta[on],
+            sign[on])
     c.note("ticks", t[on])
     # scratches locked to the rotation: the same gouge passes once per turn
     nrev = int(round(dur / rev))
@@ -1471,8 +1482,10 @@ def _vinyl(c: _Ctx) -> np.ndarray:
     for _ in range(int(r.integers(1, 3)) if wear > 0.05 else 0):
         ang = r.uniform(0.0, rev)
         tt = (ang + np.arange(nrev) * rev + r.normal(0.0, 0.0003, nrev)) % dur
-        lv = 11.0 + 10.0 * wear + r.uniform(-2.0, 2.0) + r.normal(0.0, 1.5, nrev)
-        _clicks(crack, play, post, tt, _folded(lv) + trim, one * r.uniform(45e-6, 130e-6),
+        # 4 dB under the loudest click at a middling wear: it comes back on every turn, so it must not be
+        # among the loudest
+        lv = _VINYL_TOP_DB - 9.0 + 10.0 * wear + r.uniform(-2.0, 2.0) + r.normal(0.0, 1.5, nrev)
+        _clicks(crack, play, post, tt, _folded(lv) + trim + ride(tt), one * r.uniform(45e-6, 130e-6),
                 one * r.uniform(0.2, 0.8), one * r.uniform(0.3, 0.9), one * r.normal(math.pi / 4.0, 0.6),
                 one * r.choice((-1.0, 1.0)))
         c.note("scratch_%d" % int(1000 * ang), tt)
@@ -1484,7 +1497,7 @@ def _vinyl(c: _Ctx) -> np.ndarray:
     tau = np.exp(r.uniform(math.log(250e-6), math.log(900e-6), kp))
     lean, lip = r.uniform(0.03, 0.4, kp), r.uniform(0.0, 0.5, kp)
     theta, sign = np.clip(r.normal(math.pi / 4.0, 0.45, kp), 0.0, math.pi / 2.0), r.choice((-1.0, 1.0), kp)
-    _clicks(crack, play, post, tp[on], lv[on] + trim, tau[on], lean[on], lip[on], theta[on], sign[on])
+    _clicks(crack, play, post, tp[on], lv[on] + trim + ride(tp[on]), tau[on], lean[on], lip[on], theta[on], sign[on])
     # 3. the faint low-mid rumble that is left above the high-pass, turning with the platter
     r = c.rng("rumble")
     rum = _unit(_ring_filter(_white(r, n, 1), [("lp", 240.0, 0.7), ("hp", 110.0, 0.7)]))[0]
