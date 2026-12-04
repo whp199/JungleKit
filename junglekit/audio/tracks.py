@@ -543,18 +543,21 @@ def _kick_for(rng, style: Style, tonic: int) -> dict:
     else:
         name = wchoice(rng, ["glide_fast", "twostep", "glide_slow"], [0.3 + style.amen, 0.6 - 0.4 * style.amen + 0.3, 0.25])
     kw = dict(KICK_SHEETS[name])
-    # land the tail on the key note or its fifth, whichever is nearest inside 48..74 Hz
+    # land the tail on the key note or its fifth, whichever is nearest the sheet's own tail inside F1..B1 (43.7 to
+    # 61.7 Hz: every key has one of the two there). A higher tail sits on the body of the break's own kick
+    # (95-135 Hz), where the master's glue listens (from 100 Hz up): the two reach it as one hot hit and the whole
+    # mix ducks on every kick. Lower down the layer is the weight under the break's kick, as it is meant to be.
     best, best_d = 0.0, 99.0
     for pc in (tonic % 12, (tonic + 7) % 12):
         for m in range(24, 48):
             if m % 12 != pc:
                 continue
             hz = H.midi_hz(m)
-            if 48.0 <= hz <= 74.0:
+            if 43.5 <= hz <= 63.0:
                 st = 12.0 * math.log2(hz / kw["f1"])
                 if abs(st) < best_d:
                     best, best_d = st, abs(st)
-    kw["tune"] = round(best, 2) if best_d < 6.0 else 0.0
+    kw["tune"] = round(best, 2)
     kw["sheet"] = name
     return kw
 

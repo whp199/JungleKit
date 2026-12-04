@@ -4,8 +4,8 @@
     phrase(patch, notes, dur, tune, seed, macro) -> float32 (2, n)
 
 Seven polyphonic, percussive patches: ``vibes`` ``marimba`` ``kalimba`` ``musicbox`` (struck and
-plucked bars, modelled mode by mode), ``bell`` ``crystal`` (the D-50 / DX bell and the pure triangle
-arpeggio tone of the reference mix) and ``pluck`` (a soft subtractive synth pluck).
+plucked bars, modelled mode by mode), ``bell`` ``crystal`` (the D-50 / DX bell and a pure triangle
+tone for arpeggios) and ``pluck`` (a soft subtractive synth pluck).
 
 How a note is made
 ------------------
@@ -66,34 +66,33 @@ musicbox  Comb teeth, clamped-free: 1 : 6.27 : 17.55, T60 2.3 s at C6, overtone 
           dB with a 25 ms rise. Pin release fh 6.5 kHz, a mechanical tick 20 dB down (0.7 ms of
           5 .. 13 kHz noise and a 2 ms clack), three bedplate modes.
 bell      Fantasia / crystal / tubular family. A hum of slightly stretched harmonics 1 .. 8 at
-          0 -12 -19 -21.5 -23 -24 -25 -26 dB (the long bells of the reference), the first three as
-          detuned pairs that beat at 0.9, 1.4 and 1.7 Hz (C5); the quiet twin of each pair sits on
-          the other side, so the beat is deeper on one channel than on the other and the shimmer
-          wanders (``motion`` = its depth, 2 .. 8 dB in mono). Every note turns that picture the
-          other way round: a single note leans 1 dB to one side, a phrase stays in the middle.
+          0 -12 -19 -21.5 -23 -24 -25 -26 dB, the first three as detuned pairs that beat at 0.9,
+          1.4 and 1.7 Hz (C5); the quiet twin of each pair sits on the other side, so the beat is
+          deeper on one channel than on the other and the shimmer wanders (``motion`` = its depth,
+          2 .. 8 dB in mono). Every note turns that picture the other way round: a single note
+          leans 1 dB to one side, a phrase stays in the middle.
           T60 3.4 s at C5 (``decay`` 2.2 .. 5.4 s) for the fundamental, down to 0.13 of that for
           partial 8; 13 ms rise (``attack`` 6 .. 36 ms). On top a strike of free-bar partials 2.76
           5.40 8.93 13.3 18.6 at -5 -4 -8 -13 -19 dB that start in 2.6 ms and last 0.8 .. 0.15 s:
-          bright for 200 ms, then mellow, and 15 dB down after 0.4 .. 0.5 s like the reference
-          bell. ``attack`` is the beater as well: 0 strikes in 1 ms, 1 in 35 ms and 9 dB softer.
+          bright for 200 ms, then mellow, and 15 dB down after 0.4 .. 0.5 s. ``attack`` is the
+          beater as well: 0 strikes in 1 ms, 1 in 35 ms and 9 dB softer.
           Releasing the key shortens every partial to 0.7 of its ring.
-crystal   The arpeggio tone. A triangle (harmonics 1 3 5 7 9 at 1/k^1.8, no even harmonics) with
+crystal   An arpeggio tone. A triangle (harmonics 1 3 5 7 9 at 1/k^1.8, no even harmonics) with
           two quiet copies one hertz either side for a slow shimmer (measured h3 -18 .. -25 dB
           from note to note, h5 -30 dB), an octave partial at -42 dB and a twelfth at -30 dB that
           outlast the rest. The envelope is that of a digital synth: 40 % of the level is there
-          within 0.3 ms (the tick with which every note of the reference arpeggio speaks, there
-          the whole level arrives in under 0.6 ms), the rest follows with a 3.3 ms time constant:
-          5 ms from 10 to 90 % at velocity 0.8 (4 ms at 1.0, 8 ms at 0.3). While the key is held
-          the level only sags (2 .. 3 dB over a 0.14 s gate: T60 4.7 s and the slow beat), then
-          T60 0.58 s (``decay`` 0.40 .. 0.85 s). ``attack`` 0 = all tick, 1 = a soft 36 ms bell.
+          within 0.3 ms (the tick with which every note of an arpeggio speaks), the rest follows
+          with a 3.3 ms time constant: 5 ms from 10 to 90 % at velocity 0.8 (4 ms at 1.0, 8 ms at
+          0.3). While the key is held the level only sags (2 .. 3 dB over a 0.14 s gate: T60 4.7 s
+          and the slow beat), then T60 0.58 s (``decay`` 0.40 .. 0.85 s). ``attack`` 0 = all tick,
+          1 = a soft 36 ms bell.
           Voiced for 84 .. 116: -1.5 dB per octave above C5, a gentle tilt above 9 kHz, nothing
           at all above 20 kHz.
 pluck     Saw + 42 % pulse at half its level (second harmonic 6 .. 14 dB under the fundamental at
-          the onset, 8 to 9 on average; the reference pluck has it at -7), 2.2 cents apart
-          (``detune`` 0 .. 8; each note starts anywhere in the cycle and the two oscillators
-          within 40 degrees of each other, so no two notes have quite the same colour), through a
-          four-pole ladder low-pass with a little resonance whose cutoff falls from 12 f to 1.4 f
-          with a 30 ms time constant.
+          the onset, 8 to 9 on average), 2.2 cents apart (``detune`` 0 .. 8; each note starts
+          anywhere in the cycle and the two oscillators within 40 degrees of each other, so no
+          two notes have quite the same colour), through a four-pole ladder low-pass with a
+          little resonance whose cutoff falls from 12 f to 1.4 f with a 30 ms time constant.
           Amplifier: 15 ms rise (14 .. 20 ms with velocity), then 15 dB down within 40 ms to a
           tail 25 dB below the peak that rings out with T60 0.86 s: peak to -60 dB in 0.52 s for
           a 16th note. ``decay`` moves all of it: 0 = 15 dB down in 28 ms, tail at -31 dB, gone

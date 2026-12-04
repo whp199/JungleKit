@@ -6,8 +6,8 @@
 ``n = round((dur + release) * SR)``: the chord is held for ``dur`` seconds and then released, so
 that consecutive chords overlap-add into an unbroken bed.
 
-What the reference pads measure like (research sheet 04, sections 2 and 8)
---------------------------------------------------------------------------
+What the pads are built to
+--------------------------
 * Every partial is a *cluster* of lines: power-weighted width sigma 13-22 cents for the dreamy
   pads (5-13 cents for the cleaner ROMpler type), the same in cents at every frequency, and every
   partial fades (p95 / p5 of its envelope 15-25 dB) at 0.2-8 Hz with no single LFO rate. That is
@@ -105,13 +105,13 @@ Patches (defaults at vel 0.8)
              note, which the three hit together; +-5 cents of drift, an onset scoop of 15-45 cents,
              vibrato of 5-6.3 Hz and 10-24 cents that sets in after 0.25-0.9 s), 40 % of the note,
              in front of a diffuse section (sigma 18 cents).
-             Both go through the vocal-tract model of research 09 C.4 (cascade F1 * F2 + parallel
-             F3-F5, tenor below and alto above middle C, formant bandwidths widened by 8 %, upper
-             formants trimmed 24 / 14 dB, low-pass 5 kHz), so vibrato moves the harmonics under
-             fixed formants. The vowel sits between "oh" and "aah", opens during the first 0.2 s
-             and drifts along ooh-oh-aah; every note keeps its loudness whatever the vowel does to
-             its harmonics. The band above 1.6 kHz follows the singers' effort (+-3 dB). Breath
-             noise at -26 dB with a burst that leads the voices. A 0.28 s, R 1.5 s.
+             Both go through a vocal-tract model (cascade F1 * F2 + parallel F3-F5, tenor below
+             and alto above middle C, formant bandwidths widened by 8 %, upper formants trimmed
+             24 / 14 dB, low-pass 5 kHz), so vibrato moves the harmonics under fixed formants. The
+             vowel sits between "oh" and "aah", opens during the first 0.2 s and drifts along
+             ooh-oh-aah; every note keeps its loudness whatever the vowel does to its harmonics.
+             The band above 1.6 kHz follows the singers' effort (+-3 dB). Breath noise at -26 dB
+             with a burst that leads the voices. A 0.28 s, R 1.5 s.
 ``glass``    D-50 / JD-800 digital pad. Hollow partial table (h1 0 dB, h2 -16, h3 -10, h5 -14,
              h7 -12, h9 -17, h11 -20, h14 -22, h16 -24, h21 -28 over a 0.03 / n floor) played by
              eight stable oscillators per note: on each side an outer pair at +-8 cents and an
@@ -1041,7 +1041,7 @@ def _vowel(f: np.ndarray, voice: str, vowel: str, tilt: float, f_ref: float, tri
 
     Cascade of F1 and F2 (two-pole resonators, unity at DC) for a full-bodied fundamental, plus F3-F5
     in parallel at their tabulated levels, high-passed at 1.5 kHz; bandwidths widened by an 8 %
-    scatter of formant frequencies between singers (research sheet 09, C.4).
+    scatter of formant frequencies between singers.
     """
     rows = gen.formant_table(vowel, voice)
     f = np.maximum(np.asarray(f, dtype=np.float64), 1.0)

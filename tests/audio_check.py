@@ -1362,8 +1362,11 @@ def _job_mix_draw(sheets: dict) -> dict:
 def _job_mix_marks(sheets: dict) -> dict:
     """The pads of two tracks in keys a note apart in a hand-over without a beat, and the marks of the bars in
     which a hand-over holds the drums out."""
-    washes = held_out = breakdowns = drummed = 0
+    washes = held_out = breakdowns = drummed = own = late = 0
     low = 0.0                       # the summed pad level of such a wash against the one its recipe has for the two
+    least = 2.0                     # the least summed pad or lead bus of a late breakdown swap's two decks
+    step = 0.0                      # the largest jump (dB) of their summed pads across a bar line up to the hand-over
+    ended = None                    # their summed pads at the end of the bar before
     irs = {"wash": None, "freeze": None, "long": None}
 
     def pad_gain(comp, pl, g):
@@ -1372,19 +1375,21 @@ def _job_mix_marks(sheets: dict) -> dict:
         comp._overlay(pl, g, buses, None, irs)
         return buses["pad"].gain
 
-    def drums_up(comp, plan, g):
-        """Does a deck play drums in bar g with its drum buses up?"""
+    def drums_up(comp, plan, g, front):
+        """Does the deck that is not in front play drums in bar g with its drum buses up?"""
         for pl in comp._active(g):
             on, d = pl.tr.sec_at(pl.local(g))[0].on, pl.tr.index % 2
-            if (on["breaks"] > 0.0 or on["kick"] > 0.0) \
+            if d != front and (on["breaks"] > 0.0 or on["kick"] > 0.0) \
                     and max(plan.buses[(d, "breaks")].gain + plan.buses[(d, "kick")].gain) >= 0.25:
                 return True
         return False
 
     # focus sets with washes a note apart; a rave and a cruise set whose hand-overs hold the front deck's drums
-    # out while the new track's play (a quick blend's last bar before the swap, a breakdown swap's build)
+    # out while the new track's play (a quick blend's last bar before the swap, a breakdown swap's build); a focus
+    # set whose breakdown swap builds the new track's drums under a breakdown of the old track's own; a cruise set
+    # whose breakdown swap a note apart brings the new track in only at its ninth bar
     sets = [(genre, 0, seed, 320) for genre in STYLE_ORDER for seed in (6, 26)] \
-        + [("jungle", 2, 4, 121), ("atmospheric", 1, 3, 185)]
+        + [("jungle", 2, 4, 121), ("atmospheric", 1, 3, 185), ("atmospheric", 0, 1037, 330), ("liquid", 1, 44, 105)]
     for genre, variant, seed, bars in sets:
         comp = Composer(seed=seed, genre=genre, variant=variant, start=None, bank=_StubBank(sheets))
         done = False
@@ -1392,18 +1397,46 @@ def _job_mix_marks(sheets: dict) -> dict:
             plan = comp.plan()
             m, g = plan.marks, plan.bar
             front = m.track_index % 2
+            if m.mix_title and drums_up(comp, plan, g, front):
+                # the other track's drums play: the mix is a groove or a build, not a breakdown, even where the
+                # front track is in a breakdown of its own
+                fr = comp._front(g)
+                sec = fr.tr.sec_at(fr.local(g))[0]
+                own += sec.kind in ("ambient", "rollout") or sec.role == "breakdown"
+                assert not m.is_breakdown, \
+                    f"{genre}/{variant} seed {seed} bar {g}: BREAKDOWN while the other deck's drums play"
             if m.mix_title and max(plan.buses[(front, "breaks")].gain + plan.buses[(front, "kick")].gain) < 0.25:
                 held_out += 1
                 assert not m.is_drop, f"{genre} seed {seed} bar {g}: a drop while a mix holds out the drums"
                 breakdowns += m.is_breakdown
-                if drums_up(comp, plan, g):
-                    # the other track's drums play: the mix is a groove or a build, not a breakdown
-                    fr = comp._front(g)
-                    sec = fr.tr.sec_at(fr.local(g))[0]
-                    drummed += 1
-                    assert not m.is_breakdown or sec.kind in ("ambient", "rollout") or sec.role == "breakdown", \
-                        f"{genre}/{variant} seed {seed} bar {g}: BREAKDOWN while the other deck's drums play"
+                drummed += drums_up(comp, plan, g, front)
             t = comp._trans_at(g)
+            if t is not None and t.rec["id"] == "breakdown_swap_16" and t.dist > 0:
+                # the new track comes in after the bar over which the pads would change hands: the old pad and lead
+                # hold on until the new ones are there, so that the two decks never leave a bar line without either
+                new = next(p for p in comp.places if p.tin is t)
+                old = next(p for p in comp.places if p.tout is t)
+                i, where = g - t.g0, f"{genre}/{variant} seed {seed}, breakdown swap at bar {t.g0}"
+                if new.g0 - t.g0 > composer_mod._pads_change(t.rec):
+                    late += i == 0
+                    ended = None if i == 0 else ended
+                    plays = [p.g0 <= g and p.tr.sec_at(p.local(g))[0].on["pad"] > 0.0 for p in (old, new)]
+                    for k in (0, 1):
+                        if 0 < i + k < t.bars:
+                            pads = math.hypot(*(plan.buses[(p.tr.index % 2, "pad")].gain[k] * on
+                                                for p, on in zip((old, new), plays)))
+                            leads = math.hypot(*(plan.buses[(p.tr.index % 2, "lead")].gain[k] for p in (old, new)))
+                            least = min(least, leads, pads if any(plays) else 2.0)
+                            assert pads >= 0.05 or not any(plays), f"{where}: no pad at bar line {i + k} ({pads:.2f})"
+                            assert leads >= 0.05, f"{where}: both lead buses shut at bar line {i + k} ({leads:.2f})"
+                            # up to the bar of the hand-over the pads glide on: a track that is not in yet counts
+                            # with the section it comes in on, so its lift does not step the old pad up
+                            if k == 0 and ended is not None and i <= new.g0 - t.g0 + 1 and min(pads, ended) > 0.05:
+                                jump = 20.0 * math.log10(pads / ended)
+                                step = max(step, abs(jump))
+                                assert abs(jump) < 0.5, f"{where}: the pads jump {jump:+.2f} dB at bar line {i}"
+                            if k == 1:
+                                ended = pads
             if t is None or t.rec["id"] != "ambient_wash_16" or t.dist == 0 or variant:
                 continue
             new = next(p for p in comp.places if p.tin is t)
@@ -1426,8 +1459,10 @@ def _job_mix_marks(sheets: dict) -> dict:
                 db = 20.0 * math.log10(max(1e-9, math.hypot(got_in[k], got_out[k])) / math.hypot(*both))
                 low = min(low, db)
                 assert db > -1.5, f"{where}: the pads are {db:.1f} dB under the level the wash has for the two"
-    assert washes > 0 and held_out > 0 and breakdowns > 0 and drummed > 0, (washes, held_out, breakdowns, drummed)
-    return {"washes": washes, "held_out": held_out, "breakdowns": breakdowns, "drummed": drummed, "low": low}
+    assert washes > 0 and held_out > 0 and breakdowns > 0 and drummed > 0 and own > 0 and late > 0, \
+        (washes, held_out, breakdowns, drummed, own, late)
+    return {"washes": washes, "held_out": held_out, "breakdowns": breakdowns, "drummed": drummed, "low": low,
+            "own": own, "late": late, "least": least, "step": step}
 
 
 def test_dj_model() -> None:
@@ -1441,9 +1476,12 @@ def test_dj_model() -> None:
     _ok(f"mix draw: recipes by their best option, holes as a last resort, an out bar past the window only where the "
         f"recipe has none in it, each option once in {draw['picks']} picks, look-ahead of the next two bars")
     _ok(f"mix marks: {marks['washes']} washes a note apart hand their pads over in the bar before the swap, at "
-        f"most {max(0.0, -marks['low']):.1f} dB under the two pads' level at a bar line; no drop in "
-        f"{marks['held_out']} mixed bars without drums, {marks['breakdowns']} shown as a breakdown, none of the "
-        f"{marks['drummed']} in which the other deck's drums play")
+        f"most {max(0.0, -marks['low']):.1f} dB under the two pads' level at a bar line; {marks['late']} breakdown "
+        f"swap a note apart whose new track comes in late keeps a pad and a lead bus up at every bar line (least "
+        f"{marks['least']:.2f}, its pads jump at most {marks['step']:.2f} dB at a bar line up to the hand-over); no "
+        f"drop in {marks['held_out']} mixed bars without drums, {marks['breakdowns']} shown "
+        f"as a breakdown, none of the {marks['drummed']} in which the other deck's drums play, nor any of "
+        f"{marks['own']} mixed bars in which they play under a breakdown of the front track's own")
 
 
 def _job_break_centre(cases: tuple) -> dict:
@@ -1507,6 +1545,105 @@ def test_break_centre() -> None:
             assert abs(lean[drum]) < bound, f"the {drum} hits of {name} lean {lean[drum]:+.2f} dB to one side"
     _ok("break centre: kick / snare hits " + ", ".join(f"{name} {lean['kick']:+.2f} / {lean['snare']:+.2f} dB"
                                                        for name, lean in leans.items()))
+
+
+class _RoomChosen(Exception):
+    """Stops the build of a break once the version of its room is chosen."""
+
+
+def _job_break_room(kind: str, kw: dict, tempos: tuple = ()) -> object:
+    """One part of test_break_room.  It changes breakbeat's globals while it runs and puts them back, because
+    without a fork it runs in the test's own process.  "choice": the version of its room the break takes at each
+    of ``tempos`` (the build stops there); "own": whether the break with its own room forced is the break with no
+    other version to choose from; "low": the version the break takes, and per third octave from 100 to 250 Hz how
+    much more side (dB) it has after the desk than with its own room forced."""
+    choose, draws = breakbeat._room_draw, breakbeat._DRAWS
+    try:
+        return _break_room(kind, kw, tempos, choose)
+    finally:
+        breakbeat._room_draw, breakbeat._DRAWS = choose, draws
+
+
+def _break_room(kind: str, kw: dict, tempos: tuple, choose) -> object:
+    from junglekit.audio import filt
+    if kind == "choice":
+        picks = []
+
+        def chosen(*args, **kwargs):
+            picks.append(choose(*args, **kwargs))
+            raise _RoomChosen
+
+        breakbeat._room_draw = chosen
+        for bpm in tempos:
+            try:
+                breakbeat._render(**kw, bpm=bpm)
+            except _RoomChosen:
+                pass
+        return picks
+    breakbeat._room_draw = lambda *args, **kwargs: 0
+    forced = breakbeat._render(**kw)[0]
+    breakbeat._room_draw = choose
+    if kind == "own":
+        breakbeat._DRAWS = 1
+        alone = breakbeat._render(**kw)[0]
+        return forced["audio"].shape == alone["audio"].shape and bool(np.array_equal(forced["audio"], alone["audio"]))
+    built, info = breakbeat._render(**kw)
+    desk = [e for e in Desk.EQ if e[0] != "blp"] + list(Desk.SIDE_EQ) + [("hp", Desk.SIDE_HP, 0.7071)]
+    sides = []
+    for sound in (built, forced):
+        n = int(round(960.0 / sound["bpm"] * SR))
+        m = 1 << int(math.ceil(math.log2(n + 8192)))
+        f = np.fft.rfftfreq(m, 1.0 / SR)
+        xs = np.fft.rfft(np.asarray(sound["audio"], dtype=np.float64)[:, :n], m)
+        side = np.abs(0.5 * (xs[0] - xs[1]) * filt.response(f, desk)) ** 2
+        sides.append([10.0 * math.log10(float(np.sum(side[(f >= fc * 2.0 ** (-1 / 6)) & (f < fc * 2.0 ** (1 / 6))])))
+                      for fc in 100.0 * 2.0 ** (np.arange(5) / 3.0)])
+    return info["room_draw"], [a - b for a, b in zip(*sides)]
+
+
+def test_break_room() -> None:
+    # the versions of a break's room pair (its side 0-6 ms behind its mid) keep the room's mid and the spectrum of
+    # its side, so that choosing one moves where a hit leans and not how wide or how bright the room is
+    from junglekit.audio import fx
+    ir = np.asarray(fx.reverb_ir(t60=0.4, predelay=0.006, bright=0.65, bass_mult=1.3, er_level_db=-3.0, er_span=0.03,
+                                 er_count=10, build=0.012, lo_cut=90.0, hi_cut=11000.0, width=0.6, seed=3),
+                    dtype=np.float64)
+    versions = getattr(breakbeat, "_shifted", lambda x: [x])(ir)
+    assert versions[0] is ir and len(versions) > 1, "a break's room pair has no versions to choose from"
+    m = 1 << int(math.ceil(math.log2(ir.shape[1] + SR // 50)))
+    f = np.fft.rfftfreq(m, 1.0 / SR)
+    side = np.abs(np.fft.rfft(ir[0] - ir[1], m))
+    heard = (f > 20.0) & (f < 20000.0) & (side > 1e-6 * np.max(side))
+    for v in versions[1:]:
+        assert np.max(np.abs((v[0] + v[1]) - (ir[0] + ir[1]))) < 1e-12, "a version of the room pair moves its mid"
+        lag = np.abs(20.0 * np.log10(np.abs(np.fft.rfft(v[0] - v[1], m))[heard] / side[heard]))
+        assert np.max(lag) < 0.01, f"a version of the room pair changes its side's spectrum by {np.max(lag):.3f} dB"
+    # the version is chosen on the dry buses as they are laid out at one tempo, so that a near tie between two
+    # versions cannot tip with the tempo the break is played at (double_dutch and crescent_street sit within
+    # 0.01 dB of one); forcing the own version leaves the break as it is without the choice; and no version may
+    # widen a break's low mids (the best-scoring version of pocket_change at 163 BPM puts 1.3-1.9 dB more side
+    # at 125-160 Hz)
+    cases = (("cold_shoulder", dict(seed=1, color="s950", crush=0.3, room=0.7), (150.0, 172.0)),
+             ("double_dutch", dict(seed=1, color="s1000", crush=0.6, room=0.6), (150.0, 171.0, 180.0)),
+             ("crescent_street", dict(seed=1, color="mpc60", crush=0.3, room=0.7), (150.0, 171.0, 180.0)))
+    jobs = [(f"room of {name}", _job_break_room, ("choice", dict(name=name, take=0, **kw), tempos))
+            for name, kw, tempos in cases]
+    jobs.append(("own room forced", _job_break_room,
+                 ("own", dict(name="stairwell_stomp", bpm=150.0, seed=1, take=0, color="s950", crush=0.5, room=0.5))))
+    jobs.append(("low mids of a version", _job_break_room,
+                 ("low", dict(name="pocket_change", bpm=163.0, seed=1, take=0, color="s950", crush=0.6, room=0.7))))
+    *picks, same, (draw, low) = _farm(jobs, len(jobs), 240.0)
+    for (name, _, tempos), got in zip(cases, picks):
+        assert len(got) == len(tempos) and len(set(got)) == 1, \
+            f"{name} takes versions {got} of its room at {', '.join(f'{t:.0f}' for t in tempos)} BPM"
+    assert same, "a break with its own room forced is not the break without the other versions of its room"
+    assert max(abs(x) for x in low) < 1.0, \
+        f"pocket_change at 163 BPM takes version {draw} of its room, whose side at 100-250 Hz is " + \
+        " / ".join(f"{x:+.2f}" for x in low) + " dB against its own room's"
+    _ok("break room: the versions keep the room's mid and side spectrum; cold_shoulder, double_dutch and "
+        f"crescent_street keep versions {', '.join(str(p[0]) for p in picks)} at 150-180 BPM; the own version "
+        f"forced is the break without the choice; pocket_change 163 takes version {draw}, its side at 100-250 Hz "
+        + " / ".join(f"{x:+.2f}" for x in low) + " dB against its own room")
 
 
 # ----------------------------------------------------------------------------- offline engine
@@ -1974,18 +2111,34 @@ def _crest_scan(x: np.ndarray) -> np.ndarray:
 
 
 def _job_crackle_and_drone() -> dict:
-    """The crest scan of the five vinyl takes, full band and over 3 kHz; the drone that the first track of a Focus
-    set whose sub sits deep holds under its beatless lead-in (planned with a stand-in break), rendered with the
-    line it held before beside it -> harmonics re its root, RMS of both."""
+    """The crest scan of the five vinyl takes, full band and over 3 kHz, and the 5 ms windows of their top end that
+    stand 6 dB or more over the same take built without clicks; the drone that the first track of a Focus set whose
+    sub sits deep holds under its beatless lead-in (planned with a stand-in break), rendered with the line it held
+    before beside it -> harmonics re its root, RMS of both."""
     from junglekit.audio import atmos, bass
     from junglekit.audio import harmony as H
-    takes = []
+
+    def top_of(x):
+        sp = np.fft.rfft(x, axis=-1)
+        sp[:, np.fft.rfftfreq(x.shape[1], 1.0 / SR) < 3000.0] = 0.0
+        return np.fft.irfft(sp, x.shape[1], axis=-1)
+
+    def peaks(x):
+        m, w = np.abs(x).max(axis=0), int(0.005 * SR)
+        return m[:len(m) // w * w].reshape(-1, w).max(axis=1)
+
+    takes, clicks = [], atmos._clicks
     for take in range(5):
         x = atmos.bed("vinyl", 16.0, seed=take).astype(np.float64)
-        top = np.fft.rfft(x, axis=-1)
-        top[:, np.fft.rfftfreq(x.shape[1], 1.0 / SR) < 3000.0] = 0.0
-        full, top = _crest_scan(x), _crest_scan(np.fft.irfft(top, x.shape[1], axis=-1))
-        takes.append((float(full.max()), float(top.max()), int((top > 12.0).sum())))
+        atmos._clicks = lambda *a, **k: None
+        try:
+            bare = atmos.bed("vinyl", 16.0, seed=take).astype(np.float64)
+        finally:
+            atmos._clicks = clicks
+        top = top_of(x)
+        full, scan = _crest_scan(x), _crest_scan(top)
+        out6 = int((20.0 * np.log10(peaks(top) / np.maximum(peaks(top_of(bare)), 1e-12)) >= 6.0).sum())
+        takes.append((float(full.max()), float(scan.max()), int((scan > 12.0).sum()), out6))
     lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
     sheet = {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
              "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
@@ -2016,20 +2169,94 @@ def _job_crackle_and_drone() -> dict:
 
 def test_crackle_and_drone() -> None:
     (res,) = _farm([("crackle and drone", _job_crackle_and_drone, ())], 1, 120.0)
-    for take, (full, top, ticks) in enumerate(res["takes"]):
+    for take, (full, top, ticks, _) in enumerate(res["takes"]):
         # the surface noise alone reaches about 13-14 dB in this scan: no click may stand much over it
         assert full <= 14.5, f"vinyl take {take}: a click {full:.1f} dB over the 20 ms around it"
         assert top <= 19.5, f"vinyl take {take}: a click {top:.1f} dB over the 20 ms around it, over 3 kHz"
         assert ticks >= 200, f"vinyl take {take}: only {ticks} windows of ticks stand out of the top end"
+    # ... but the crackle must still be heard: about 3 ticks a second stand 6 dB out of the surface's top end
+    rate6 = sum(t[3] for t in res["takes"]) / 80.0
+    assert 2.2 <= rate6 <= 4.5, f"vinyl: {rate6:.2f} ticks a second stand 6 dB or more out of the surface's top end"
     h2, h3, level = res["drone"]
     assert -20.0 <= h2 <= -15.0 and -20.0 <= h3 <= -15.0, \
         f"the drone on midi {res['midi']}: 2nd {h2:.1f} dB, 3rd {h3:.1f} dB re its root"
     assert abs(level - res["before"][2]) <= 0.5, f"the drone's level moved {level - res['before'][2]:+.2f} dB"
     _ok(f"vinyl crackle: the loudest clicks {min(t[0] for t in res['takes']):.1f}-{max(t[0] for t in res['takes']):.1f} "
         f"dB over the 20 ms around them ({max(t[1] for t in res['takes']):.1f} over 3 kHz), "
-        f"{min(t[2] for t in res['takes'])}+ ticks standing out per take; the drone on midi {res['midi']}: 2nd "
+        f"{min(t[2] for t in res['takes'])}+ ticks standing out per take, {rate6:.1f} a second by 6 dB or more; the "
+        f"drone on midi {res['midi']}: 2nd "
         f"{h2:.1f}, 3rd {h3:.1f} dB re its root (were {res['before'][0]:.1f}, {res['before'][1]:.1f}), level "
         f"{level - res['before'][2]:+.2f} dB")
+
+
+def _job_drone_bus() -> list:
+    """The drone under the lead-in of the first track of a Focus set whose sub sits deep (planned with a stand-in
+    break), and the same bar with the sub's octave back at G1, which puts the drone on D2 -> [(the drone's note, the
+    bass bus's low-pass in that bar)]."""
+    lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
+    sheet = {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
+             "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
+    out = []
+    for low in (None, 31):
+        comp = Composer(seed=101, genre="atmospheric", variant=0, bank=_StubBank({"any": sheet}))
+        if low is not None:
+            comp.places[0].tr.sub_low = low
+        plan = comp.plan()
+        ev = next(e for e in plan.events if e.src.fn == "bass:line" and e.src.kwargs()["macro"].get("decay") == 1.0)
+        out.append((ev.src.kwargs()["notes"][0][2], plan.buses[(ev.deck, "bass")].lp))
+    return out
+
+
+def _job_kick_tails() -> dict:
+    """The layer kicks the song book draws for 20 tracks of every style and mood (seed 102): where the tail lands,
+    and against the same kick on A1 (55 Hz) how loud its tail (15-150 ms, under the break's own kick) is through
+    the glue's side-chain filter, and its crest factor; the same for the kick of track 5 of atmospheric / cruise."""
+    from junglekit.audio import machines, tracks
+    from junglekit.audio.filt import ir_from_spec
+    hp = ir_from_spec([("hp", Desk.GLUE["sc_hp"])], 2048)
+
+    def measure(kw):
+        x = machines.kick(**{k: v for k, v in kw.items() if k != "sheet"}, vel=1.0)
+        return (_db(_rms(np.convolve(x, hp)[int(0.015 * SR):int(0.15 * SR)])),
+                _db(np.abs(x).max()) - _db(_rms(x[:int(0.15 * SR)])))
+
+    drawn, arcade = {}, None
+    for key in STYLE_ORDER:
+        for v in range(3):
+            style, mood = get_style(key, v)
+            hist, prev = {}, None
+            for i in range(20):
+                prev = tracks.design(i, 102, style, mood, prev, hist)
+                drawn[(prev.kick["sheet"], prev.kick["tune"])] = prev.kick
+                if (key, v, i) == ("atmospheric", 1, 5):
+                    arcade = prev.kick
+    out = {}
+    for name, kw in sorted(drawn.items()) + [(("arcade", 0.0), arcade)]:
+        sheet = tracks.KICK_SHEETS[kw["sheet"]]
+        ref = measure(dict(sheet, tune=12.0 * math.log2(55.0 / sheet["f1"])))
+        got = measure(kw)
+        out[name] = (kw["sheet"], sheet["f1"] * 2.0 ** (kw["tune"] / 12.0), got[0] - ref[0], got[1] - ref[1])
+    return out
+
+
+def test_drone_bus_and_kick_tails() -> None:
+    bus, tails = _farm([("drone bus", _job_drone_bus, ()), ("kick tails", _job_kick_tails, ())], 2, 120.0)
+    (deep, deep_lp), (high, high_lp) = bus
+    assert deep <= 31 and deep_lp is not None and min(deep_lp) >= 300.0, \
+        f"the drone on midi {deep}: the bass bus's low-pass {deep_lp} holds back the harmonics that carry its root"
+    assert high > 31 and high_lp is not None and max(high_lp) < 300.0, \
+        f"the drone on midi {high}: the bass bus is open to {high_lp} Hz over a root that is heard itself"
+    arcade = tails.pop(("arcade", 0.0))
+    for sheet, hz, glue, crest in [arcade, *tails.values()]:
+        # a tail over about 63 Hz sits on the break kick's body, where the master's glue listens
+        assert 43.5 <= hz <= 63.0, f"a {sheet} kick lands its tail on {hz:.1f} Hz"
+        assert glue <= 1.5, f"a {sheet} kick on {hz:.1f} Hz: its tail {glue:+.1f} dB through the glue's filter"
+        assert abs(crest) <= 1.0, f"a {sheet} kick on {hz:.1f} Hz: crest factor {crest:+.1f} dB re the same on A1"
+    _ok(f"drone bus: open to {min(deep_lp):.0f} Hz over the drone on midi {deep}, {max(high_lp):.0f} Hz over midi "
+        f"{high}; layer kicks: {len(tails)} tails at {min(t[1] for t in tails.values()):.1f}-"
+        f"{max(t[1] for t in tails.values()):.1f} Hz, through the glue's filter {max(t[2] for t in tails.values()):+.1f}"
+        f" dB at most re the same kick on A1, crest within {max(abs(t[3]) for t in tails.values()):.1f} dB; "
+        f"the kick that pumped ({arcade[0]}) on {arcade[1]:.1f} Hz, {arcade[2]:+.1f} dB")
 
 
 # ----------------------------------------------------------------------------- the live engine in trouble
@@ -2887,11 +3114,13 @@ def main() -> int:
         timed(test_client_surface)
         timed(test_planning)
         timed(test_break_centre)
+        timed(test_break_room)
         timed(test_dj_model)
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
         timed(test_part_writing)
         timed(test_crackle_and_drone)
+        timed(test_drone_bus_and_kick_tails)
         timed(test_levels)
         timed(test_bus_edges)
         timed(test_drum_pulses)

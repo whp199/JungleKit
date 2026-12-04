@@ -43,7 +43,9 @@ Requirements:
 
 The first seconds of a new track are composed while the previous one plays. On the very first
 start the opening is beatless so that music begins within about a second, while the first break is
-still being built. Built sounds are kept in `~/.cache/junglekit/bank` (up to 1 GB, least recently
+still being built. A sound that is not ready when its bar comes up is left out of that bar rather
+than waited for, and `~/.cache/junglekit/audio.log` says which. Built sounds are kept in
+`~/.cache/junglekit/bank` (up to 1 GB, least recently
 used files are removed first), so later starts are quicker. After an update, the sounds whose code
 changed are built again the same way.
 

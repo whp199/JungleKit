@@ -87,7 +87,7 @@ ch oh cr rd  6-bit PCM. The original is a recording of real cymbals, so the sour
     full scale: 8192 samples closed hat (0.20 s), 24576 open hat (0.61 s), 32768 crash and ride
     (0.82 s). Clock: a two-gate CMOS oscillator, 1 / (2.2 x 12 k x 470 pF) = 80.6 kHz, halved by a
     flip-flop: 40 kHz x 2^(tune/12); the machine has TUNE on crash and ride only (6.8 k + 10 k pot:
-    29 .. 71 kHz), the research sheet's "30 kHz" is `tune` = -5. Playback is exact: a zero-order hold
+    29 .. 71 kHz), and a 30 kHz clock is `tune` = -5. Playback is exact: a zero-order hold
     at the clock rate computed in the frequency domain, so the images above 20 kHz and the sinc droop
     are there, then the 4-pole 26 / 27.7 kHz reconstruction filter; only the hats have a 723 Hz
     high-pass (10 nF, 22 k). The DAC (5 k .. 160 k into 22 ohm: +-21.5 mV) sits on the collector

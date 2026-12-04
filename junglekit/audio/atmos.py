@@ -116,16 +116,16 @@ vinyl       White groove noise through the RIAA playback curve (3180 / 318 / 75 
             that again above 2.1 kHz, so a click is roughly the bump itself and its length sets
             its top end (flat to 8 kHz for 40 us, to 800 Hz for 400 us) - small defects tick, big
             ones pop. Levels are peaks over the RMS of the surface noise around them (they ride its
-            breathing), none over 8.5 dB: the loudest then stand no higher over the 20 ms around
-            them than the noise's own crests do (about 14 dB in 5 ms windows), so that the surface
-            stays a texture under a quiet passage. Dust ticks 25/s: log-normal, 4 +- 1.5 dB,
-            folded back at 8.5 dB, so most are 4-6 dB under the loudest and about 10 a second
-            stand out of the top end of the surface; length 40 us x 2^(0.7 per 1.8 dB of level,
-            +-0.6), 12-320 us, so the louder ticks are the longer, duller ones; 35 % of them in
-            short "frying" clusters, 2 dB lower and finer. A pop about every 11 s (a 0.25-0.9 ms
-            bump with an abrupt edge, 6-8.5 dB), one or two scratches locked to the rotation
-            (period = dur / round(dur / 1.8 s): the same 45-130 us gouge with its raised rim every
-            turn, 4.5 dB). Every click has its own direction of stylus motion: lateral
+            breathing), none over 9.5 dB: the loudest then stand about as high over the 20 ms
+            around them as the noise's own crests do (about 14 dB in 5 ms windows), so that the
+            surface stays a texture under a quiet passage. Dust ticks 25/s: log-normal, 5 +- 1.5 dB,
+            folded back at 9.5 dB, so most are 3-7 dB under the loudest; about 13 a second stand
+            out of the top end of the surface, 3 of them by 6 dB or more; length 40 us x 2^(0.7 per
+            1.8 dB of level, +-0.6), 12-320 us, so the louder ticks are the longer, duller ones;
+            35 % of them in short "frying" clusters, 2 dB lower and finer. A pop about every 11 s
+            (a 0.25-0.9 ms bump with an abrupt edge, 7-9.5 dB), one or two scratches locked to the
+            rotation (period = dur / round(dur / 1.8 s): the same 45-130 us gouge with its raised
+            rim every turn, 5.5 dB). Every click has its own direction of stylus motion: lateral
             (both channels alike), one groove wall, or vertical (out of phase). Faint 110-240 Hz
             rumble 12 dB under the surface noise, turning with the platter.
 hiss        Tape hiss: white up to 2.27 kHz (70 us), +6 dB/oct up to 6.8 kHz, 2-pole low-pass at
@@ -1364,9 +1364,9 @@ def _riaa(f: np.ndarray) -> np.ndarray:
 
 
 _VINYL_HP = 135.0               # high-pass of the bed, Hz
-_VINYL_TICK_DB = 4.0            # median of the drawn peak level of a dust tick over the surface-noise RMS around it,
+_VINYL_TICK_DB = 5.0            # median of the drawn peak level of a dust tick over the surface-noise RMS around it,
                                 # before the fold under _VINYL_TOP_DB, dB
-_VINYL_TOP_DB = 8.5             # loudest click: any louder and it stands over the crests of the surface noise itself
+_VINYL_TOP_DB = 9.5             # loudest click: any louder and it stands over the crests of the surface noise itself
                                 # and jumps out of a quiet passage instead of crackling
 _VINYL_TICK_S = 40e-6           # median length of the bump a grain of dust makes (10-20 um at 0.35 m/s), s
 _VINYL_SCAN_S = 8e-6            # scanning loss of the stylus tip (Gaussian sigma), s
@@ -1463,7 +1463,7 @@ def _vinyl(c: _Ctx) -> np.ndarray:
     t, on = np.concatenate(parts), np.concatenate(live)
     k = len(t)
     # log-normal levels, sigma 1.5 dB, folded at the top 3 sigma over the median: many faint ticks, fewer
-    # and fewer louder ones, about 10 a second that stand out of the top end of the surface
+    # and fewer louder ones, about 13 a second that stand out of the top end of the surface
     a_db = r.normal(_VINYL_TICK_DB, 1.5, k)
     a_db[k1:] -= 2.0
     # a bigger grain of dust is a taller and a longer bump: +0.7 octave of length per 1.8 dB, +-0.6 octave

@@ -26,7 +26,7 @@ line. `dur` is honoured from 0.05 to 32 s (whoosh: 8 s); the other shots clamp i
 
 riser       White noise through a 2-pole band-pass whose centre runs 2 -> 12 kHz (2.6 octaves,
             along u^2.6: most of it in the last 40 %; Q 0.9 -> 1.4). The fader is then solved so
-            that the band above 11 kHz follows the curve measured on the reference riser: 33 dB
+            that the band above 11 kHz follows a fixed build-up curve: 33 dB
             in all, 14 dB of it in the last min(0.9 s, 0.3 dur) and 19 dB before (9 dB/s for a
             2.9 s riser, 7 dB/s for 3.6 s), soft knee; the whole signal gains 17 dB. Build-ups
             longer than 3.6 s start 8 dB lower per doubling (the fader travels 23 dB over 4 bars
@@ -39,7 +39,7 @@ riser       White noise through a 2-pole band-pass whose centre runs 2 -> 12 kHz
             removes the tone, 0 makes it 12 dB louder. `motion` adds a tremolo that accelerates
             from 4 to 26 strokes/s, up to 9 dB deep, its last crest on the climax, the two
             channels out of step until then.
-tone_riser  The modest pitched rise of the reference: a near-sine from the tonic (A4..G#5:
+tone_riser  A modest pitched rise: a near-sine from the tonic (A4..G#5:
             C5 = 523 Hz) up 5 .. 9 semitones (`motion`; 7 = the fifth at 0.5), linear in Hz, with
             +-3 cents of drift, a late 5.2 Hz vibrato, two quiet unison voices +-4 cents
             (`detune`) at the sides, a trace of breath noise riding on the pitch (`air`) and a
@@ -57,8 +57,8 @@ revcym      A crash cymbal played backwards. The crash is built privately from i
             each with a 1-9 ms bloom, a two-stage decay (the splash, 40 % of the amplitude at the
             bottom and 58 % at the top, goes five times faster than the ring) and a slow random
             shimmer (`motion`), every mode with its own pan and inter-channel phase (`width`).
-            Ring times: 3.9 s at 1 kHz, 3.15 s at 8-10 kHz, 1.9 s at 16 kHz; measured the way the
-            reference was (level lost in the first 2 s), the 8 kHz octave has a T60 of 2.8 s and
+            Ring times: 3.9 s at 1 kHz, 3.15 s at 8-10 kHz, 1.9 s at 16 kHz; measured by the
+            level lost in the first 2 s, the 8 kHz octave has a T60 of 2.8 s and
             the top above 14 kHz 2.1 s, so the reversed sound brightens as it swells. The size of
             the cymbal follows the gap so that the swell is what an arrangement wants: 28 dB over
             one bar at 164 BPM, 7 dB more per doubling (35 dB over two bars, 14 dB over one beat;
@@ -138,11 +138,11 @@ noisefill   A snare-roll-like run of noise strokes for fills of 1/4 to 1 beat: t
             moving with the key within a tritone), with a crescendo of 4 + 14 motion dB. The last
             stroke is the loudest and rings 0.1 s past dur.
 
-Reference numbers used: 04-ref-tonal (riser +34 dB above 11 kHz, 7-8 dB/s then 14 dB in 0.9 s; tone
-riser 650 -> 910 Hz in 2.4 s, linear in Hz; sweep 0.4 -> 16 kHz in 2.2-2.4 s; crash T60 2.7-2.9 s),
-07-breaks-arrangement (risers of 4 and 8 bars gain 24 and 32 dB; reverse cymbal of one or two bars
-swelling 28 and 35 dB; sub drop 110 -> 36 Hz fading 18 dB over one bar; impact = low boom + bright
-burst; 32nd-note rolls of 46 ms at 164 BPM).
+What the shots aim at: a riser gains 34 dB above 11 kHz, 7-8 dB/s at first and 14 dB in its last
+0.9 s, and 24 and 32 dB over 4 and 8 bars; a tone riser runs 650 -> 910 Hz in 2.4 s, linear in Hz; a
+sweep runs 0.4 -> 16 kHz in 2.2-2.4 s; a crash rings with a T60 of 2.7-2.9 s, and a reverse cymbal of
+one or two bars swells 28 and 35 dB; a sub drop falls 110 -> 36 Hz, fading 18 dB over one bar; an
+impact is a low boom and a bright burst; a roll is 32nd notes, 46 ms apart at 164 BPM.
 """
 from __future__ import annotations
 
@@ -361,7 +361,7 @@ def _age(y: np.ndarray, amount: float, seed: int) -> np.ndarray:
 # ----------------------------------------------------------------------------- build-up curves
 
 def _long_db(dur: float) -> float:
-    """Extra depth (dB) of a build-up that is longer than the 3.6 s of the reference riser:
+    """Extra depth (dB) of a build-up that is longer than 3.6 s, the riser the curve is drawn for:
     8 dB per doubling (5.6 dB for 4 bars, 13.6 dB for 8 bars at 164 BPM), at most 20 dB."""
     return 8.0 * min(2.5, max(0.0, math.log2(dur / 3.6)))
 
@@ -369,9 +369,9 @@ def _long_db(dur: float) -> float:
 def _build_db(tau: np.ndarray, dur: float) -> np.ndarray:
     """Gain of the band above 11 kHz, in dB re the climax, ``tau`` seconds before it.
 
-    Measured on the reference riser (3.6 s): 34 dB in all, 7-8 dB/s at first and 14 dB in the last
-    0.9 s. Here: 14 dB over the last ``min(0.9 s, 0.3 dur)`` and 19 dB over everything before,
-    joined by a soft knee. Build-ups longer than the reference start lower, by 8 dB per doubling
+    The aim for a riser of 3.6 s: 34 dB in all, 7-8 dB/s at first and 14 dB in the last 0.9 s.
+    Here: 14 dB over the last ``min(0.9 s, 0.3 dur)`` and 19 dB over everything before,
+    joined by a soft knee. Build-ups longer than 3.6 s start lower, by 8 dB per doubling
     of ``dur`` (4 bars: 24 dB of fader in all, 8 bars: 32 dB), so that a long one creeps in.
     """
     t_f = min(0.9, 0.3 * dur)
@@ -433,7 +433,7 @@ def _noise_build(n: int, n_d: int, dur: float, rng: np.random.Generator, tone: f
     g = u ** 2.6
     fc = f0 * (f1 / f0) ** g
     q = 0.9 + 0.5 * u
-    # amplitude from the reference curve minus what the moving skirt already does (control rate)
+    # amplitude from the target curve (_build_db) minus what the moving skirt already does (control rate)
     kk = np.linspace(0.0, 1.0, 257)
     s_db = _bp_band_db(f0 * (f1 / f0) ** (kk ** 2.6), 0.9 + 0.5 * kk)
     a_db = _build_db((1.0 - kk) * dur, dur) - (s_db - s_db[-1])
@@ -486,10 +486,10 @@ def _riser(dur: float, seed: int, mc: dict, st: float) -> np.ndarray:
     noise_rms = math.sqrt(float(np.mean(y[:, max(0, n_d - 2400):n_d + 1] ** 2))) + 1e-12
     k_tone = 0.16 * (2.0 * (1.0 - mc["air"])) ** 2 * (2.0 * mc["tone"]) ** 1.5
     if k_tone > 1e-4:
-        # faint low tone that lands on the tonic (A3 .. G#4, in or next to the 250 Hz octave where
-        # the reference has it), linear in Hz: from the dominant a fourth below, or through a
-        # whole octave when the build-up is long. It gains 8 dB (a long build-up: as much more as
-        # the noise does) and ends 16 dB under the noise (at the default macros)
+        # faint low tone that lands on the tonic (A3 .. G#4, in or next to the 250 Hz octave),
+        # linear in Hz: from the dominant a fourth below, or through a whole octave when the
+        # build-up is long. It gains 8 dB (a long build-up: as much more as the noise does) and
+        # ends 16 dB under the noise (at the default macros)
         f_b = _key_hz(st, 57.0)
         f_a = f_b * 2.0 ** (-(5.0 if dur < 4.5 else 12.0) / 12.0)
         f = f_a + (f_b - f_a) * np.minimum(np.arange(n) / n_d, 1.0)
@@ -668,7 +668,7 @@ _CY_FAST = np.array([0.4, 0.4, 0.4, 0.4, 0.42, 0.46, 0.52, 0.56, 0.58, 0.58, 0.5
 _CY_DENSITY = 0.065            # modes per Hz of a 0.17 m2 bronze plate 1.2 mm thick: sqrt(3) S / (c_L h)
 _CY_T60_ALL = 3.45             # broadband level of that crash: falls _CY_DROP dB with the splash, then
 _CY_DROP = 5.0                 # 60 dB per _CY_T60_ALL seconds (measured on the synthesis, 1-3 s)
-_BAR = 240.0 / 164.0           # one bar at the reference tempo, seconds
+_BAR = 240.0 / 164.0           # one bar at 164 BPM, seconds
 
 
 def _crash(n: int, rng: np.random.Generator, decay: float = 1.0, tone: float = 0.5, shimmer: float = 0.5,
@@ -848,7 +848,7 @@ def _subdrop(dur: float, seed: int, mc: dict, st: float) -> np.ndarray:
     a = 0.2 + 0.7 * mc["drive"]                                    # drive 0.5: 3rd harmonic near -32 dB
     y = np.tanh(a * y) / math.tanh(a)
     # soft start, then fading as the note falls: 2.3 dB down after a quarter, 6.4 dB half-way,
-    # 18 dB at `dur` (the arrangement sheet fades a sub drop from -6 to -24 dB over its bar)
+    # 18 dB at `dur` (a sub drop in an arrangement fades from -6 to -24 dB over its bar)
     env = _fade_in(n, min(0.04, 0.15 * dur)) * db2lin(-18.0 * u ** 1.5)
     env[n_d:] *= _rcos(rel, rise=False)
     y = y * env

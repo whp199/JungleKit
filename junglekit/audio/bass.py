@@ -64,18 +64,18 @@ Patches
             ``24 * (0.9 / 24) ** decay`` dB/s (4.65 dB/s at 0.5); release 50 ms. ``punch`` adds
             an 808-style pitch drop (7 st * punch, 7 ms) and 2 dB of overshoot; ``drive`` adds
             tanh (gain 0.3 + 1.7 * drive, bias 0.12).
-``sub808``  The long TR-808 kick played as a note, as measured on the reference (sustained 808:
+``sub808``  The long TR-808 kick played as a note (an 808 held long:
             87 Hz settling to 62 Hz in 20-30 ms, 6.5 dB/s, release 87 ms). Pitch at note-on
             ``A * (D1 * exp(-t / tau1) + D2 * exp(-t / 30 ms))`` semitones, accent
             A = 0.6 + 0.5 * vel: punch 0 -> D1 = 1.2 st, 0.5 -> 10 st with tau1 = 8 ms, 1 -> 17 st
             with 18 ms (the "kick-bass"), D2 = 0.15 + 0.5 * punch (the slow sigh; under 3 cents
-            after 100 ms). Read like the reference (band 40-200 Hz, 10 ms smoothing) a note at
+            after 100 ms). Read on the band 40-200 Hz with 10 ms smoothing, a note at
             punch 0.5 stands +5.9 .. +7.1 st high after 3 ms, +0.7 .. +1.6 st after 20 ms and
-            +0.2 .. +0.6 st after 30 ms (reference: +5 .. +7 st, settled in 20-30 ms); at punch 1
-            +11 .. +13 st, +1 st after 60 ms (reference kick-bass: +14 st, 143 Hz -> 64 Hz in
+            +0.2 .. +0.6 st after 30 ms (an 808 held long: +5 .. +7 st, settled in 20-30 ms); at
+            punch 1 +11 .. +13 st, +1 st after 60 ms (a kick-bass: +14 st, 143 Hz -> 64 Hz in
             60-70 ms). The method reads about +4 st at 3 ms on any abrupt onset, also without a
-            drop (punch 0), so the true drop of the reference is known less well than its
-            reading. Attack 5-11 ms from phase 0, overshoot 3 dB * punch (60 ms), sustain
+            drop (punch 0), so the true drop is known less well than its reading.
+            Attack 5-11 ms from phase 0, overshoot 3 dB * punch (60 ms), sustain
             ``32 * (1.85 / 32) ** decay`` dB/s (7.7 dB/s at 0.5, which reads 6.5 dB/s behind
             the output stage), release 70 ms (-20 dB 167 ms after the note end).
             The trigger pulse is a 1.5 ms Hann pulse through a 2-pole low-pass at

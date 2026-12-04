@@ -106,7 +106,7 @@ CHOP_PATTERNS = [
    "ev": [(0,0,4,0,0,1.0,1), (4,4,4,0,0,1.0,1), (8,8,4,0,0,1.0,1), (12,12,4,0,0,1.0,1), (16,16,4,0,0,1.0,1), (20,20,4,0,0,1.0,1), (24,24,4,0,0,1.0,1),
          (28,28,4,0,0,1.0,1)],
    "result": "K-K-S-HgHgKKS-Hs" "K-K-S-HgHgK-H-S-",
-   "desc": "The 2-bar source as played (bar B has the delayed snare): the reference A/B phrase."},
+   "desc": "The 2-bar source as played (bar B has the delayed snare): the canonical A/B phrase."},
  {"id": "b10_front_then_full", "bars": 2, "tags": ["basic"], "slots": ["pair"], "energy": (0.4, 1.0), "src_bars": 1,
    "ev": [(0,0,4,0,0,1.0,1), (4,4,4,0,0,1.0,1), (8,0,4,0,0,1.0,1), (12,4,4,0,0,1.0,1), (16,0,4,0,0,1.0,1), (20,4,4,0,0,1.0,1), (24,8,4,0,0,1.0,1),
          (28,12,4,0,0,1.0,1)],
@@ -482,7 +482,7 @@ LAYERS = [
    "width": 0.25,
    "reverb_send_db": -18,
    "active_energy": (0.18, 1.0),
-   "notes": "Reference layer. With an 808/909 sub-kick layered, high-pass at 90-120 Hz so the break gives knock (100-200 Hz) and click, not sub. A "
+   "notes": "Level reference. With an 808/909 sub-kick layered, high-pass at 90-120 Hz so the break gives knock (100-200 Hz) and click, not sub. A "
            "pitched-up funk kick has its body at roughly 85-135 Hz (estimate: 70-90 Hz fundamental x 1.19-1.50 for +3 to +7 st), so there is little "
            "real sub to lose."},
  {"id": "top_break", "role": "second break for hats / ghosts / air (Think-, Hot-Pants- or Funky-Drummer-style)",

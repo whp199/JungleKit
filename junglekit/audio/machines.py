@@ -6,8 +6,7 @@
 
 ``kick`` is the kick that sits *under* a breakbeat. A sped-up funk break has a short, high kick
 with no sub (body 95-135 Hz, gone after 60 ms); the weight on the records comes from a second,
-synthetic layer. Two families were measured on the reference mix and both are covered by one
-model with five numbers:
+synthetic layer. Two families of that layer are covered by one model with five numbers:
 
     gliding sine kick   pitch 250-420 Hz -> 55-90 Hz, time constant 5-13 ms (fast) or 27-32 ms
                         (slow); level -20 dB after 100-240 ms; click 1-11 dB under the body with a

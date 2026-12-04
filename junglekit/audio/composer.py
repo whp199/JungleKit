@@ -591,8 +591,9 @@ class Composer:
             def pads_up(p: Place | None, amount: float) -> tuple[float, float]:
                 # A recipe that shuts the drums and the bass of both tracks leaves their pads to carry the set. A pad
                 # that was arranged to sit under a groove comes up there, to about the level it has in a breakdown
-                # of its own, and goes back under the drums as they return.
-                sec = p.tr.sec_at(p.local(g))[0] if p is not None else None
+                # of its own, and goes back under the drums as they return. A track that has not come in yet counts
+                # with the section it comes in on.
+                sec = p.tr.sec_at(p.local(max(g, p.g0)))[0] if p is not None else None
                 if sec is None or amount <= 0.0 or sec.on["breaks"] <= 0.0:
                     return 1.0, 1.0
                 tab = SB.ENERGY_MODEL["stem_trim_db"]["pad"]
@@ -634,10 +635,10 @@ class Composer:
 
             # Two pitched parts share the air only for as long as their keys allow; past that they change hands over
             # the bar before the swap. Where the recipe has shut both tracks' drums under their music, keys a note
-            # apart already rub: there the pads, and the leads with them, change hands in one bar, where the new
-            # track's music overtakes the old one's. The pad that plays carries the power of both pads as the recipe
-            # has them, so the hand-over keeps the level the two would have had together, and the new track's pad,
-            # left to carry the set alone, comes up as the recipe's pads would where it holds out the drums.
+            # apart already rub: there the pads, and the leads with them, change hands in one bar, the bar before the
+            # new track's music overtakes the old one's. The pad that plays carries the power of both pads as the
+            # recipe has them, so the hand-over keeps the level the two would have had together, and the new track's
+            # pad, left to carry the set alone, comes up as the recipe's pads would where it holds out the drums.
             rule = H.BLEND_RULES[min(6, t.dist)]
             alone = t.dist > 0 and _bare_pads(rec)
 
@@ -662,6 +663,12 @@ class Composer:
                 ou0, ou1 = pads_up(other, lift(o_side))
                 both = (math.hypot(m0 * up0, o0 * ou0), math.hypot(m1 * up1, o1 * ou1))
                 change = float(_pads_change(rec))
+                # A new track whose lead-in is cut short can come in only at that bar or after it. The old pad and
+                # lead then hold on through the new track's first bar, in which the new pad swells in under its shut
+                # bus, and hand over in the bar after it, so that they never fade into a bar without the new ones.
+                inc = pl if role == "B" else other
+                if inc is not None:
+                    change = max(change, min(n - 1.0, float(inc.g0 - t.g0 + 1)))
             for stem, bus in buses.items():
                 grp = _GROUP[stem]
                 v0, v1, cut = gains[grp]
@@ -683,7 +690,7 @@ class Composer:
                         v1 *= min(1.0, max(0.0, hi_x - i - 1))
                 bus.gain = (bus.gain[0] * v0, bus.gain[1] * v1)
                 if stem == "pad":
-                    # a pad that comes up for two stops where any bus does, at twice its level
+                    # a pad that comes up for two is held to 2.0, the most a plan's bus may carry
                     bus.gain = (min(2.0, bus.gain[0]), min(2.0, bus.gain[1]))
                 if cut:
                     bus.mute = tuple(bus.mute) + ((3.9, 4.0),)
@@ -834,20 +841,24 @@ class Composer:
             m.under = float(under)
             m.lift = float(min(2.0, 1.5 * under))
         # No drop is shown while the drums of the front deck are shut, nor while a mixing recipe holds their buses 12 dB
-        # or more down. The bars a recipe takes the drums out of read as a breakdown made of both tracks, unless the
-        # other track's drums play there: then the mix is a groove, or a build into the new track.
+        # or more down: such a bar of a mix reads as a breakdown made of both tracks. A mixed bar in which the other
+        # track's drums play is no breakdown, even where the front track is in a breakdown of its own: the mix is a
+        # groove there, or a build into the new track.
         mixing = any(x is not None and x.g0 <= g < x.g0 + x.bars for x in (front.tin, front.tout))
 
         def held(deck: int) -> bool:
             return max(buses[(deck, "breaks")].gain + buses[(deck, "kick")].gain) < 0.25
 
-        if m.is_drop:
-            if (mixing and held(fdeck)) or ("breaks" not in m.layers and "kick" not in m.layers):
-                m.is_drop = False
-                if mixing and not m.is_breakdown:
-                    other = next((p for p in active if p.tr.index % 2 != fdeck), None)
-                    o_on = other.tr.sec_at(other.local(g))[0].on if other is not None else None
-                    m.is_breakdown = o_on is None or held(1 - fdeck) or (o_on["breaks"] <= 0.0 and o_on["kick"] <= 0.0)
+        def other_drums() -> bool:
+            other = next((p for p in active if p.tr.index % 2 != fdeck), None)
+            o_on = other.tr.sec_at(other.local(g))[0].on if other is not None else None
+            return o_on is not None and not held(1 - fdeck) and (o_on["breaks"] > 0.0 or o_on["kick"] > 0.0)
+
+        if m.is_drop and ((mixing and held(fdeck)) or ("breaks" not in m.layers and "kick" not in m.layers)):
+            m.is_drop = False
+            m.is_breakdown = m.is_breakdown or mixing
+        if m.is_breakdown and mixing and other_drums():
+            m.is_breakdown = False
         text = f"{tr.title}  ·  {tr.key_name}  ·  {bpm:.0f} BPM  ·  {m.section}"
         t = self._trans_at(g)
         if t is not None and len(active) > 1:

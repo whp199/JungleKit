@@ -885,12 +885,19 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
 
 
 _RESUME_S = 0.01     # fade-in of a held sound that goes on after a cut at the bar line: no click on a low note
+_DEEP_ROOT = 31      # G1, 49 Hz: a root at or below it is heard through its 2nd and 3rd harmonics on small speakers
 
 
 def _bass_root(harm, i: int) -> int:
     """Pitch class of the bass under chord ``i``."""
     r = harm.bass_roots[i]
     return (harm.key_pc + (harm.written[i][0] if r is None else r)) % 12
+
+
+def _drone_midi(ctx: Ctx, sb: int) -> int:
+    """MIDI note of the drone under bar ``sb`` of the section (one long note per chord)."""
+    harm = ctx.tr.harm(ctx.sec.role, ctx.cap)
+    return H.sub_slot(_bass_root(harm, harm.at(sb)[0]), ctx.tr.sub_low)
 
 
 def _breath(ctx: Ctx) -> float:
@@ -905,7 +912,7 @@ def _drone(ctx: Ctx) -> None:
     if sec.on["breaks"] > 0.0 or sec.on["pad"] <= 0.0:
         return
     harm = tr.harm(sec.role, ctx.cap)
-    i, bic, cb = harm.at(ctx.sb)
+    _, bic, cb = harm.at(ctx.sb)
     # after a cut at the bar line the chord's note goes on from where the cut left it
     resume = bic != 0 and ctx.cut and not ctx.entry
     if bic != 0 and not (ctx.entry or resume):
@@ -914,10 +921,10 @@ def _drone(ctx: Ctx) -> None:
     if bars <= 0:
         return
     dur = bars * ctx.bar_s
-    midi = H.sub_slot(_bass_root(harm, i), tr.sub_low)
+    midi = _drone_midi(ctx, ctx.sb)
     # as in the bass line, the lowest roots need their harmonics to be heard, and a note held alone for bars
     # more so: its 2nd and 3rd about 17.5 dB under the root carry its pitch on speakers that drop the root
-    low = {"tone": 0.95, "warmth": 0.5} if midi <= 31 else {"tone": 0.4}
+    low = {"tone": 0.95, "warmth": 0.5} if midi <= _DEEP_ROOT else {"tone": 0.4}
     sp = spec("bass:line", patch="sub", notes=[[0.0, round(dur, 4), midi, 0.6]], dur=round(dur, 4),
               seed=tr.seed % 97, macro={**low, "decay": 1.0, "glide": 0.3})
     lvl = G["drone"] * tr.drone * (1.0 if sec.on["pad"] >= 1.0 else 0.6) * _breath(ctx)
@@ -969,7 +976,7 @@ def write_bass(ctx: Ctx) -> None:
             row.append(1)
         seq.append(row)
     macro = {"glide": glide}
-    if patch in ("sub", "deep") and min(n[2] for n in notes) <= 31:
+    if patch in ("sub", "deep") and min(n[2] for n in notes) <= _DEEP_ROOT:
         macro["tone"] = 0.75                     # the lowest roots need their harmonics to be heard
     sp = spec("bass:line", patch=patch, notes=seq, dur=round(nb * ctx.bar_s, 5), seed=tr.seed % 97, macro=macro)
     lvl = G["bass"] * db(_BASS_DB.get(patch, 0.0)) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
@@ -1656,8 +1663,12 @@ def track_buses(ctx: Ctx, irs: dict) -> dict:
     mult = _BASS_OPEN.get(patch, 1.0)
     blp = (max(blp[0] * mult, 110.0), max(blp[1] * mult, 110.0))
     if sec.on["bass"] <= 0.0 and "bass_lp" not in sec.auto:
-        # the bus holds the drone alone: let its 2nd and 3rd harmonics through, they carry its root on small speakers
-        blp = (max(blp[0], 300.0), max(blp[1], 300.0))
+        # the bus holds the drone alone. Under a root at or below G1 it lets the 2nd and 3rd harmonics through, which
+        # carry that root on small speakers; a higher root is heard itself and keeps the floor, which holds its
+        # harmonics down. Where the next chord changes that, the filter moves over the chord's first bar, under
+        # the new note's fade-in, rather than at the bar line.
+        deep = [_drone_midi(ctx, b) <= _DEEP_ROOT for b in (max(0, ctx.sb - 1), ctx.sb)]
+        blp = tuple(max(f, 300.0) if d else f for f, d in zip(blp, deep))
     out["bass"] = Bus(gain=lgain, lp=blp if min(blp) < 6000.0 else None, q=0.7, duck=0.25, mute=lmute)
 
     # music

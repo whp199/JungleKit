@@ -122,7 +122,7 @@ Ride (20 in; 22 in jazz and rock70) and its bell
 Crash (16-18 in): edge blow, explosive bloom (the band above 6 kHz is 8 dB down in the first
     2 ms, within 3 dB of its maximum after 10 ms, within 1 dB after 15-20 ms, and peaks at
     30-40 ms), full band at the peak.  Measured T60 of the funk crash: 3.6 s at 500 Hz, 3.05 s at
-    4 kHz, 2.8 s at 8 kHz, 2.6 s at 16 kHz (2.7-2.9 s at 8-16 kHz was measured on the reference;
+    4 kHz, 2.8 s at 8 kHz, 2.6 s at 16 kHz (the aim is 2.7-2.9 s at 8-16 kHz;
     the thin jazz crash has 2.3 s, soul and rock70 2.8 s).  A soft crash is a dark gong: 0.75 dB
     less above 8 kHz for every dB of level, and no bloom below vel 0.4.
 Tambourine: 6-16 pairs of jingles, each jingle a little dished bell of nine partials on a

@@ -60,7 +60,7 @@ SUB_ROOT = {  # pitch class -> (MIDI, Hz): the ONE sub-bass slot of a chord root
     0: (36, 65.41), 1: (37, 69.30), 2: (38, 73.42), 3: (39, 77.78), 4: (40, 82.41), 5: (41, 87.31),
     6: (42, 92.50), 7: (31, 49.00), 8: (32, 51.91), 9: (33, 55.00), 10: (34, 58.27), 11: (35, 61.74),
 }
-TONIC_WEIGHTS = {   # pitch class of the track tonic -> prior; mild preference for sub roots at 55..73 Hz (measured reference register)
+TONIC_WEIGHTS = {   # pitch class of the track tonic -> prior; mild preference for sub roots at 55..73 Hz
     9: 0.10, 10: 0.10, 11: 0.10, 0: 0.10, 1: 0.10, 7: 0.09, 2: 0.09, 8: 0.08, 5: 0.07, 4: 0.06, 6: 0.06, 3: 0.05,
 }
 
@@ -1061,9 +1061,9 @@ SECTION_FORMS = {   # (section, bars, energy); all boundaries are multiples of 1
 }
 FORM_WEIGHTS = {"brief_80": 0.303, "short_96": 0.300, "medium_128": 0.276, "long_176": 0.121}
 
-OPEN_PAD_RULES = {   # third-less pads: more than half of the measured bass-rooted sonorities of the reference show no strong third
+OPEN_PAD_RULES = {   # third-less pads: in this music more than half of the bass-rooted sonorities show no strong third
     "intro_outro_colour_1_p": 0.50,   # per track: intro and outro pads at colour 1 (sus2 / sus4) instead of colour 2
-    "third_less_track_p": 0.05,       # per track: every section at colour <= 1 (1 of the 19 reference tracks is built that way)
+    "third_less_track_p": 0.05,       # per track: every section at colour <= 1 (about one track in twenty)
 }
 # Bridge to an arrangement engine that uses a scalar section energy e in 0..1 and its own section types:
 ENERGY_SCALAR_STEPS = (0.18, 0.45, 0.62, 0.82)   # e below the first value -> level 0, ... at or above the last -> level 4
@@ -1142,8 +1142,8 @@ KEY_RULES = {"identical_key_weight": 0.35, "identical_key_run_max": 2, "jump_dis
              "sub_overlap_bars": 0, "tempo_step_max_pct": 3.0, "varispeed_cents_max": 15}
 
 
-# Reference realisation helpers (pure Python 3, no imports).  They assume every corpus block above is in scope.
-# All of them were executed by the validator against every item of the corpus, in all 12 keys.
+# Realisation helpers (pure Python 3, no imports).  They assume every corpus block above is in scope.
+# All of them were run against every item of the corpus, in all 12 keys.
 
 def midi_hz(m):
     return A4_HZ * 2.0 ** ((m - A4_MIDI) / 12.0)

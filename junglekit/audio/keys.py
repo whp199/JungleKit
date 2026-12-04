@@ -55,7 +55,7 @@ phrase.
 dx_ep  (macros: tone, motion, detune, air, width)
 -------------------------------------------------
 The DX7 factory patch "E.PIANO 1" (ROM1A-11, algorithm 5) rebuilt from its parameters with the
-instrument's own unit laws (research sheet 09 A.1), not from an ADSR approximation: three
+instrument's own unit laws, not from an ADSR approximation: three
 modulator -> carrier stacks, summed / 3. Operator levels: 0.75 dB per output-level step, a
 full-level modulator = 13.12 rad of index. Envelopes (``_dx_eg``): attack "jump to -50 dB, then
 towards full level" (0.6 to 1 ms), two decay segments and a release that are straight lines in
@@ -90,12 +90,12 @@ every partial is within 0.1 cents. With ``tone`` and ``detune`` at 1 the mirrore
 body stack 2 (2 f_mod - f_carrier, 21 steps up) pulls the fundamental band of a hard low note 12
 cents sharp (18 in the first half second): that is the patch. ``tone`` trims the index of both
 body stacks by 12 (tone - 1) dB: 1.0 is the factory patch, the default 0.5 has half the index
-(the soft electric piano of the reference mixes: h2 -11 dB re h1 at vel 0.6, -1 dB at vel 0.8, +3
+(the soft electric piano of 90s jungle: h2 -11 dB re h1 at vel 0.6, -1 dB at vel 0.8, +3
 dB at 1.0); ``air`` scales the tine modulator by 12 (air - 0.5) dB. With tone = detune = 1, air =
 0.5, motion = 0, width = 0 and without the pitch offset a note is the factory patch (same
-harmonic levels as the research reference renderer within 0.1 dB in every time window of sheet 09
-A.4; sample-wise residual -53 to -68 dB wherever the tine stack is plain FM: every velocity up to
-G4, velocity 100 up to C#5). Alias control: the index of the body stacks is capped at 20 kHz / f0
+harmonic levels as a separate DX7 renderer within 0.1 dB in every time window; sample-wise
+residual -53 to -68 dB wherever the tine stack is plain FM: every velocity up to G4, velocity 100
+up to C#5). Alias control: the index of the body stacks is capped at 20 kHz / f0
 - 3 rad. The tine stack is plain FM as long as the first side-band order that passes 24 kHz is 74
 dB under its carrier; otherwise (from D5 up at the default macros, from C#4 for the hardest hits
 with ``air`` at 1) it is written out as carrier + side bands with Bessel-series weights and
@@ -125,7 +125,7 @@ down, 3.2 times longer, mistuned by 1.2 cents rms (``detune``), random phase and
 double decay with slow beats. Hammer knock: 36 fixed soundboard modes 75 Hz..6.5 kHz (T60
 6..220 ms), -25 dB at C4 rising 11 dB per two octaves (``air``). Onset ramp 1 ms (4.5 ms for the
 softest hits). "ROM compression": the note's own power envelope is flattened above -20 dB with
-ratio 1 + 3 * drive (2.5:1). Sample loop (research sheet 09 E.4 / E.5): the ROM keeps only the
+ratio 1 + 3 * drive (2.5:1). Sample loop: the ROM keeps only the
 first 0.25 s * age^-1.5 * 2^(-(key - C4) / 24) of a zone (0.7 s at C4 and age 0.5, 1.4 s at C2,
 0.25 s at age 1, no loop at age 0) and then repeats a loop of round(f1 * (4 + 40 (1 - age)) ms)
 periods: every string component is frozen at the complex amplitude it has at the loop point and
@@ -615,7 +615,7 @@ def _render_rhodes(evs, n_dur, dur_s, tune_c, seed, mac):
 
 # ----------------------------------------------------------------------------- dx_ep
 
-# DX7 unit laws (research sheet 09 A.1): 256 EG counts = one doubling, a full-level modulator
+# DX7 unit laws: 256 EG counts = one doubling, a full-level modulator
 # gives 13.12 rad, velocity acts through this table on the operator level
 _DX_VEL = (0, 70, 86, 97, 106, 114, 121, 126, 132, 138, 142, 148, 152, 156, 160, 163, 166, 170, 173, 174, 178, 181,
            184, 186, 189, 190, 194, 196, 198, 200, 202, 205, 206, 209, 211, 214, 216, 218, 220, 222, 224, 225, 227,
@@ -729,8 +729,8 @@ def _dx_voice(midi: float, vel127: float, n: int, gate: int, tr: float = 1.0, id
     operator) defaults to the value that puts the power-weighted mean of the three carriers on the
     nominal pitch: the factory patch sits 2.9 cents flat at C4 and more for soft notes, because the
     carrier without velocity sensitivity is the one detuned by -7.
-    With idx_db = tine_db = centre = 0 and det = 1 this is the factory patch (checked against the
-    research reference renderer: same harmonic levels within 0.1 dB, residual below -53 dB up to F5).
+    With idx_db = tine_db = centre = 0 and det = 1 this is the factory patch (checked against a
+    separate DX7 renderer: same harmonic levels within 0.1 dB, residual below -53 dB up to F5).
     """
     key = min(127, max(0, int(math.floor(midi + 0.5))))
     f0 = core.midi_to_hz(midi) * tr
