@@ -201,6 +201,7 @@ class HighwayScene(Scene):
         self._hero_vx: float = 0.0
         self._cam_x: float = _LANES[1] * 0.70
         self._weave_cd: float = 0.0
+        self._energy_bar: float = 0.0   # energy averaged over about a bar: drop-like passages, not single kicks
         self._near_miss: float = 0.0
         self._exhaust_pop: float = 0.0
         self._cowbell_flash: float = 0.0
@@ -384,7 +385,8 @@ class HighwayScene(Scene):
             default=120.0,
         )
         need_evade = ahead_in_lane < 26.0
-        want_style = self._weave_cd <= 0.0 and (is_drop or energy > 0.60)
+        self._energy_bar += (energy - self._energy_bar) * min(1.0, dt / 1.4)
+        want_style = self._weave_cd <= 0.0 and (is_drop or self._energy_bar > 0.60)
         if need_evade or want_style:
             new_lane = self._pick_weave_lane(hero_z, aggressive=not need_evade)
             if new_lane != self._hero_lane:

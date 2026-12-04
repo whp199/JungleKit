@@ -72,6 +72,7 @@ class Ctx:
     cap: int | None = None   # pad colour limit while two tracks blend
     quiet: bool = False      # outgoing track after the swap: no boundary devices of its own
     fill: str = ""           # performer's request for this bar: "fill" | "drop" | "build"
+    cut: bool = False        # the drum and low buses were muted up to this bar line, which ended all they held
     ev: list = field(default_factory=list)
     duck: list = field(default_factory=list)
     marks: Marks | None = None
@@ -883,6 +884,9 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
     return _memo(tr, ("bass", sec.index, start_sb, ctx.cap), make)
 
 
+_RESUME_S = 0.01     # fade-in of a held sound that goes on after a cut at the bar line: no click on a low note
+
+
 def _bass_root(harm, i: int) -> int:
     """Pitch class of the bass under chord ``i``."""
     r = harm.bass_roots[i]
@@ -902,17 +906,23 @@ def _drone(ctx: Ctx) -> None:
         return
     harm = tr.harm(sec.role, ctx.cap)
     i, bic, cb = harm.at(ctx.sb)
-    if bic != 0 and not ctx.entry:
+    # after a cut at the bar line the chord's note goes on from where the cut left it
+    resume = bic != 0 and ctx.cut and not ctx.entry
+    if bic != 0 and not (ctx.entry or resume):
         return
-    bars = min(cb - bic, sec.bars - ctx.sb)
+    bars = min(cb - bic, sec.bars - ctx.sb) if not resume else min(cb, sec.bars - ctx.sb + bic)
     if bars <= 0:
         return
     dur = bars * ctx.bar_s
     midi = H.sub_slot(_bass_root(harm, i), tr.sub_low)
+    # as in the bass line: the lowest roots need their harmonics to be heard
     sp = spec("bass:line", patch="sub", notes=[[0.0, round(dur, 4), midi, 0.6]], dur=round(dur, 4),
-              seed=tr.seed % 97, macro={"tone": 0.4, "decay": 1.0, "glide": 0.3})
-    ctx.add("bass", 0.0, sp, G["drone"] * tr.drone * (1.0 if sec.on["pad"] >= 1.0 else 0.6) * _breath(ctx),
-            fade_in=min(0.4 * dur, 1.8 if not ctx.entry else 3.0))
+              seed=tr.seed % 97, macro={"tone": 0.75 if midi <= 31 else 0.4, "decay": 1.0, "glide": 0.3})
+    lvl = G["drone"] * tr.drone * (1.0 if sec.on["pad"] >= 1.0 else 0.6) * _breath(ctx)
+    if resume:
+        ctx.add("bass", 0.0, sp, lvl, offset=bic * ctx.bar_s, fade_in=_RESUME_S)
+    else:
+        ctx.add("bass", 0.0, sp, lvl, fade_in=min(0.4 * dur, 1.8 if not ctx.entry else 3.0))
 
 
 # Trim of the bass patches (dB).  All of them are calibrated to the same level for one held note; a line that
@@ -943,7 +953,9 @@ def write_bass(ctx: Ctx) -> None:
         for s0, ln, midi, slide, vel in notes:
             if off <= s0 < off + 16:
                 ctx.marks.bass.append(((s0 - off) / 4.0, H.midi_hz(midi), vel))
-    if not is_start or not notes:
+    # a tile cut off with the bar before at the bar line goes on here as it was written
+    resume = not is_start and ctx.cut
+    if not (is_start or resume) or not notes:
         return
     tag = pat["tags"][0]
     glide = {"808-drop": 0.62, "dubby": 0.55, "half-time": 0.5, "rolling": 0.38}.get(tag, 0.45)
@@ -961,16 +973,21 @@ def write_bass(ctx: Ctx) -> None:
     lvl = G["bass"] * db(_BASS_DB.get(patch, 0.0)) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
     if sec.role == "breakdown":
         lvl *= 0.5
-    ctx.add("bass", 0.0, sp, lvl)
+    if resume:
+        ctx.add("bass", 0.0, sp, lvl, offset=(ctx.sb - start) * ctx.bar_s, fade_in=_RESUME_S)
+    else:
+        ctx.add("bass", 0.0, sp, lvl)
 
 
 # ----------------------------------------------------------------------------- pads
 
 _PAD_VOICES = (4, 5, 5, 6, 6)        # most notes of a pad chord per energy level
 _PAD_WIDTH_ALONE = (0.30, 0.20)      # stereo width of a pad with no bass line under it: beatless, with drums
-#                                      (the patches' own is 0.5, which is side as loud as mid; 0.28 is 6.6 dB under)
+#                                      (the patches' own is 0.5, which is side as loud as mid; 0.30 is about 6 dB
+#                                      under, 0.20 about 9)
 _PAD_WIDTH_FULL = 0.42               # ... and under drums and bass in the calmer sections, where the pad is loud
-#                                      (side 1.5 dB down): the centre stays the drums'
+#                                      (side 1.5 dB down): the centre stays the drums'. Such a section is meant to be
+#                                      about as wide as a beatless one (side 6 to 9 dB under the mid)
 
 
 def _pad_floor(patch: str) -> int:
@@ -1204,8 +1221,9 @@ def _stab_key(tr: Track, harm, i: int) -> tuple | None:
 
 def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.0, strum: float = 0.0,
                  seed: int | None = None, width: float = 0.65) -> Spec | None:
-    """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums are dry and in the
-    middle, so the width of a mix is its chords, its arpeggios and, a little less, its melodies."""
+    """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums keep their punch in the
+    middle and bring the room of the low mids; above that the width of a mix is its chords, its arpeggios and,
+    a little less, its melodies."""
     if not notes:
         return None
     step_s = ctx.step_s
@@ -1434,13 +1452,21 @@ _SURFACE = {"rain": 0.25, "surf": 0.33, "vinyl": 0.35, "hiss": 0.13}
 def _long_low_note(ctx: Ctx) -> bool:
     """Does the bass line open this bar with a long low note? (A sub drop on top of it would swell the
     first beat and beat against the note where the glide crosses its pitch.)"""
-    tile = _bass_tile(ctx, ctx.tr.harm(ctx.sec.role, ctx.cap), ctx.sb)
-    if not tile or not tile[0]:
+    harm = ctx.tr.harm(ctx.sec.role, ctx.cap)
+    if harm.at(ctx.sb)[1] % 2 and not ctx.entry:
+        # the second bar of the tile begun in the bar before, with what it holds over the bar line
+        tile = _bass_tile(ctx, harm, ctx.sb - 1)
+        notes = [(max(0, s0 - 16), s0 + ln - max(s0, 16), m) for s0, ln, m, *_ in (tile[0] if tile else ())
+                 if s0 + ln > 16]
+    else:
+        tile = _bass_tile(ctx, harm, ctx.sb)
+        notes = [n[:3] for n in tile[0]] if tile else []
+    if not notes:
         return False
-    s0, end, midi = tile[0][0][:3]
+    s0, end, midi = notes[0]
     if s0 != 0 or H.midi_hz(midi) >= 100.0:
         return False
-    for st, ln, m in (n[:3] for n in tile[0][1:]):
+    for st, ln, m in notes[1:]:
         if m != midi or st > end:
             break
         end = st + ln                # the same low note struck again without a gap
@@ -1465,14 +1491,17 @@ def write_fx(ctx: Ctx) -> None:
             kind = tr.bed if tr.bed in _SURFACE else "vinyl"
             beds[kind] = max(beds.get(kind, 0.0), G["surface"] * _SURFACE[kind])
         fade = 2.5
-        k = (ctx.local // 8) % 3
         dur = min(15.8, bars * bar_s + fade)
+        # the five takes one after another, each time from another point of the loop, and every track of the set
+        # (they share its seed) between the points of the one before: no pop of the surface comes back on the
+        # same beat, in this track or in the next
+        take = (tr.seed + 2 * tr.index + ctx.local // 8) % 5
+        off = (16.0 - dur) * ((0.618 * (ctx.local // 40) + 0.045 * tr.index) % 1.0)
         for kind, lvl in beds.items():
             if bars <= 0:
                 break
-            sp = spec("atmos:bed", _persist=True, kind=kind, dur=16.0, seed=(tr.seed + k) % 5)
-            ctx.add("fx", 0.0, sp, lvl, dur=dur, fade_in=min(fade, 0.4 * dur), fade_out=fade,
-                    offset=0.0 if dur > 12.0 else float((ctx.local * 1.37) % 3.0))
+            sp = spec("atmos:bed", _persist=True, kind=kind, dur=16.0, seed=take)
+            ctx.add("fx", 0.0, sp, lvl, dur=dur, fade_in=min(fade, 0.4 * dur), fade_out=fade, offset=round(off, 4))
         # small sounds of the place, in the quiet sections
     if on > 0.0 and sec.level <= 1 and ctx.sb % 4 == 2:
         r = ctx.rng("nature", ctx.local)

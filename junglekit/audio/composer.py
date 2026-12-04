@@ -73,6 +73,30 @@ def _lin(db: float) -> float:
     return 0.0 if db <= -90.0 else 10.0 ** (db / 20.0)
 
 
+def _beatless(rec: dict) -> bool:
+    """A hand-over without a beat: the new track comes in under the old one with its drums and bass shut, while the
+    old track's drums and bass are gone by the swap bar. Nothing but the two tracks' music is left up in it."""
+    if int(rec["b_start"]) > int(rec.get("a_len", rec["bars"])):
+        return False                       # the new track only comes in after the old one has gone
+    swap = int(rec["swap_bar"]) - 1
+    return all(max(rec["B"].get(grp) or [0.0]) <= -90.0 and max((rec["A"].get(grp) or [0.0])[swap:] or [0.0]) <= -90.0
+               for grp in ("drums", "low"))
+
+
+def _pick(rng, options: list) -> tuple:
+    """The DJ's choice among (weight, recipe, out bar, cue, penalty factor) options: first the recipe, then where it
+    happens. Each recipe enters with the best of its options, so that a recipe that accepts many cues is not picked
+    more often than its mood weight says, while one whose options all come at a bad time stays unlikely. An option
+    that leaves a hole in the set (penalty factor under 1) is the last resort."""
+    options = [o for o in options if o[4] >= 1.0] or options
+    best: dict[str, float] = {}
+    for o in options:
+        best[o[1]["id"]] = max(best.get(o[1]["id"], 0.0), o[0])
+    rid = wchoice(rng, list(best), list(best.values()))
+    mine = [o for o in options if o[1]["id"] == rid]
+    return wchoice(rng, mine, [o[0] for o in mine])
+
+
 @dataclass(slots=True)
 class Trans:
     rec: dict
@@ -300,7 +324,7 @@ class Composer:
         lo, hi = SB.STREAM_RULES["pacing"]["dj_mix"]["window_bars"][mk]
         want = int(rng.integers(lo, hi + 1))
         cue_w = {"start": 0.6, "bassless": 0.15, "drop": 0.3}
-        options = []                                       # (weight, recipe, local out bar, B cue)
+        options = []                                       # (weight, recipe, local out bar, B cue, penalty factor)
         front0 = a.local(a.front_from())                   # from here on the listener follows this track
 
         def b_cues(rec):
@@ -328,7 +352,7 @@ class Composer:
             # recipes that bring the new track in only after the old one has gone
             gap = int(rec["b_start"]) > int(rec.get("a_len", rec["bars"]))
             swap = int(rec["swap_bar"]) - 1
-            beatless = max(rec["B"].get("drums") or [0.0]) <= -90.0          # the new track's drums stay shut
+            beatless = _beatless(rec)                      # the two tracks meet with no beat under them
             first = A.sec_at(max(0, l_out - swap))[0]                        # where the old track is as the mix begins
             fading = A.sec_at(max(0, min(A.bars, l_out) - 1))[0].on["breaks"] < 1.0
             for c, k in b_cues(rec):
@@ -345,7 +369,7 @@ class Composer:
                     # tail that is drums only, or has thinned out already, it is one long lull
                     if beatless and (fading or first.on["breaks"] < 1.0 or first.on["pad"] <= 0.0):
                         hole *= 0.02
-                    options.append((w * cue_w.get(k, 0.3) * room * hole, rec, l_out, c))
+                    options.append((w * cue_w.get(k, 0.3) * room * hole, rec, l_out, c, hole))
 
         for strict in (True, False):
             if options:
@@ -370,6 +394,8 @@ class Composer:
                     # not the swap: nothing of the track is left to play after its last bar
                     tail = int(rec.get("a_len", rec["bars"])) - (int(rec["swap_bar"]) - 1)
                     outs = [(l - tail if k == "end" else l, k) for l, k in A.cue_out]
+                    # moved back like this, the end can land on another cue: each out bar is offered once
+                    outs = list({o[0]: o for o in outs}.values())
                     outs = [o for o in outs if o[0] - front0 >= lo] or [o for o in outs if o[0] - front0 >= min_w] \
                         or [outs[-1]]
                     for l_out, _k in outs:
@@ -381,8 +407,8 @@ class Composer:
             s = int(rec["swap_bar"]) - 1
             l_first = a.local(g_min + s)
             sec, sb = A.sec_at(l_first)
-            options.append((1.0, rec, l_first + (-sb) % (4 if soon else 8), B.cue_in[0][0]))
-        _w, rec, l_out, cue = wchoice(rng, options, [o[0] for o in options])
+            options.append((1.0, rec, l_first + (-sb) % (4 if soon else 8), B.cue_in[0][0], 1.0))
+        _w, rec, l_out, cue, _hole = _pick(rng, options)
         swap = int(rec["swap_bar"]) - 1
         bstart = int(rec["b_start"]) - 1
         g0 = a.glob(l_out) - swap
@@ -405,16 +431,22 @@ class Composer:
                 tr.brk_top, tr.top_pending = tr.top_pending, None
         last = self.places[-1]
         if self._retarget:
-            running = self._trans_at(g) is not None or self._trans_at(g + 2) is not None
-            # (counted to the hand-over: a long blend that starts soon may still hand over late)
-            near = last.tin is not None and last.tin.g0 > g and last.tin.g0 + last.tin.swap <= g + 21
-            if self._retarget == "next" and (running or near):
-                # the next track is on its way in, or will be sooner than a new mix could start
+            t = self._trans_at(g)
+            # A track whose hand-over begins with the next bar or has begun is being prepared or heard: it is never
+            # thrown away, and the request waits for the track after it.
+            begun = last.tin is not None and last.tin.g0 <= g + 1
+            if self._retarget == "next":
+                # The next track is on its way in, or will be sooner than a new mix could start (counted to the
+                # hand-over: a long blend that starts soon may still hand over late). From the swap bar on, the
+                # track a hand-over brings in is the one on screen, and "next" asks for the one after it.
+                due = last.tin is not None and last.tin.g0 > g \
+                    and (last.tin.g0 <= g + 2 or last.tin.g0 + last.tin.swap <= g + 21)
+                if due or (t is not None and g < t.g0 + t.swap):
+                    self._retarget = ""
+            if self._retarget and not begun:
                 self._retarget = ""
-            elif not running:
-                self._retarget = ""
-                if last.tin is not None and last.g0 > g + 1 and len(self.places) >= 2:
-                    # the next track was designed for the old style and has not been heard yet
+                if last.tin is not None and len(self.places) >= 2:
+                    # the next track was designed for the old style, or is the one to skip, and has not been heard
                     gone = self.places.pop().tr
                     drop = [P.break_spec(d) for d in (gone.brk, gone.brk_top, gone.brk_pending, gone.top_pending)
                             if d and d.get("name")]
@@ -508,8 +540,10 @@ class Composer:
                 land |= {"crash", "sub_drop", "impact"}
             else:
                 fill = f
+        # the drop shuts the last beat of its bar on the drum and low buses of the deck in front, up to the bar line
+        cut = self._fills.get(g - 1) == "drop" and self._front(g - 1) is pl
         ctx = P.Ctx(tr, tr.index % 2, local, sec, sb, bpm, tr.mood.key, self.bank, wait=real, live=self.live,
-                    entry=(g == pl.g0), devs=devs, land=frozenset(land), cap=cap, quiet=quiet, fill=fill)
+                    entry=(g == pl.g0), devs=devs, land=frozenset(land), cap=cap, quiet=quiet, fill=fill, cut=cut)
         return ctx
 
     def _overlay(self, pl: Place, g: int, buses: dict, events: list | None, irs: dict) -> None:
@@ -583,7 +617,9 @@ class Composer:
                     # two pitched parts share the air only for as long as their keys allow; past
                     # that they change hands over the bar before the swap
                     rule = H.BLEND_RULES[min(6, t.dist)]
-                    if rule["lead"] == "any" if stem == "lead" else rule["two_pads"]:
+                    # with nothing under them, two pads in keys that differ by a note rub wherever their chords do
+                    share = rule["two_pads"] and not (t.dist > 0 and _beatless(rec))
+                    if rule["lead"] == "any" if stem == "lead" else share:
                         half = 0.5 * float(rule["overlap_bars"][1])
                         lo_x, hi_x = t.swap - half, t.swap + half
                     else:
@@ -745,9 +781,14 @@ class Composer:
         if under > 0.31 and sec.on["breaks"] > 0.0:
             m.under = float(under)
             m.lift = float(min(2.0, 1.5 * under))
-        # no drop is shown while the drums of the front deck are shut
-        if m.is_drop and "breaks" not in m.layers and "kick" not in m.layers:
-            m.is_drop = False
+        # No drop is shown while the drums of the front deck are shut, nor while a mixing recipe holds them 12 dB or
+        # more under the music. The bars a recipe takes the drums out of read as a breakdown made of both tracks.
+        mixing = any(x is not None and x.g0 <= g < x.g0 + x.bars for x in (front.tin, front.tout))
+        if m.is_drop:
+            low = mixing and max(buses[(fdeck, "breaks")].gain + buses[(fdeck, "kick")].gain) < 0.25
+            if low or ("breaks" not in m.layers and "kick" not in m.layers):
+                m.is_drop = False
+                m.is_breakdown = m.is_breakdown or mixing
         text = f"{tr.title}  ·  {tr.key_name}  ·  {bpm:.0f} BPM  ·  {m.section}"
         t = self._trans_at(g)
         if t is not None and len(active) > 1:
@@ -794,8 +835,11 @@ class Composer:
         self._ahead.pop(g, None)
         return plan
 
-    def upcoming(self) -> list[Spec]:
-        """Sounds the next few bars will need, nearest first (nothing here blocks or changes state)."""
+    def upcoming(self, bars: int | None = None) -> list[Spec]:
+        """Sounds the next few bars will need, nearest first (nothing here blocks or changes state).
+
+        With ``bars``, only the sounds of the next ``bars`` bars as the look-ahead already has them: nothing is
+        planned for it, so a bar that has not been looked at yet adds nothing."""
         out: list[Spec] = []
         seen: set[str] = set()
 
@@ -804,6 +848,13 @@ class Composer:
                 seen.add(sp.key)
                 out.append(sp)
 
+        if bars is not None:
+            for g in range(self.bar, self.bar + max(0, int(bars))):
+                c = self._ahead.get(g)
+                if c is not None and c[0] == self._ver:
+                    for sp in c[1]:
+                        add(sp)
+            return out
         for k in range(self.LOOKAHEAD):
             g = self.bar + k
             c = self._ahead.get(g)

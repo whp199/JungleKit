@@ -49,7 +49,7 @@ import numpy as np
 from ..telemetry import Telemetry
 from .bank import Bank, Spec
 from .core import BLOCK, SR
-from .render import NSTEMS, STEM_INDEX, STEMS, BarPlan, Desk, Dither, Feed, Marks, Meter, Pack, Renderer
+from .render import NSTEMS, STEMS, BarPlan, Desk, Dither, Feed, Marks, Meter, Pack, Renderer
 
 BACKENDS = [
     ("aaudio", None),
@@ -400,9 +400,8 @@ class JungleEngine:
         stems, hits, pack, phase = r
         marks = pack.marks if pack is not None else None
         desk = self.desk
-        # drum hits are not shown while both drum faders are shut
-        self.meter.drums_open = bool(max(desk.gain[_BREAKS], desk.target[_BREAKS],
-                                         desk.gain[_KICK], desk.target[_KICK]) > 1e-3)
+        # a drum hit is not shown while the faders of the stems that carry it are shut (see Meter)
+        self.meter.open = np.maximum(desk.gain, desk.target) > 1e-3
         mix, out = desk.process(stems, full=bool(marks is not None and marks.full),
                                 lift=float(marks.lift) if marks is not None else 0.0,
                                 under=float(marks.under) if marks is not None else 0.0)
@@ -558,9 +557,6 @@ class JungleEngine:
             self.bank.close()
         except Exception:
             pass
-
-
-_BREAKS, _KICK = STEM_INDEX["breaks"], STEM_INDEX["kick"]
 
 
 # ----------------------------------------------------------------------------- player sinks

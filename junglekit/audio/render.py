@@ -40,6 +40,9 @@ NSTEMS = len(STEMS)
 FADER_UNITY = 0.8          # fader position that plays a stem at the composer's level
 _XF = 96                   # choke cross-fade, samples (2 ms)
 _LONG_FADE = SR // 4       # fades from this length on keep the power level when two sounds cross
+_EDGE = 144                # a bus gain that jumps at a bar line moves this many samples (3 ms) ...
+_EDGE_STEP = 1e-3          # ... when it jumps by more than this
+_EDGE_FALL = (0.5 + 0.5 * np.cos(np.pi * np.arange(_EDGE) / _EDGE)).astype(np.float32)
 
 
 def _ramp(n: int) -> np.ndarray:
@@ -211,6 +214,14 @@ class Ring:
         if start + n > self.end:
             self.end = start + n
 
+    def head(self, n: int) -> np.ndarray:
+        """A copy of the next ``n`` samples as (2, n), left where they are."""
+        i = self.pos % self.cap
+        first = min(n, self.cap - i)
+        if first == n:
+            return self.buf[:, i:i + n].copy()
+        return np.concatenate([self.buf[:, i:], self.buf[:, :n - first]], axis=1)
+
     def take(self, n: int) -> np.ndarray:
         """Remove and return the next ``n`` samples as (2, n)."""
         i = self.pos % self.cap
@@ -242,9 +253,26 @@ class _Voice:
         self.done = 0           # samples of x already mixed
 
 
+class _Edge:
+    """The first 3 ms of what a bus already holds at a bar line where its gain jumps.
+
+    A deck that comes in on the one has been playing unheard (its bus at gain 0), and one that is
+    cut on the one still rings: at the new gain from the first sample, such sounds would start or
+    stop in mid-wave. They cross the line on a raised-cosine edge from the gain the bar before
+    ended on, while sounds that start in the new bar get its gain from their first sample: a hit
+    on the bar line keeps its attack, and one on a bus that is cut stays out."""
+    __slots__ = ("dry", "sp", "ec", "at", "gain", "voices")
+
+    def __init__(self, at: int, gain: float, voices: tuple):
+        self.dry, self.sp, self.ec = Ring(at, 256), Ring(at, 256), Ring(at, 256)
+        self.at = at                    # the bar line
+        self.gain = gain                # where the gain of the bar before ended
+        self.voices = voices            # held choke voices that began before the line
+
+
 class _BusState:
     __slots__ = ("dry", "sp", "ec", "fir_sp", "fir_ec", "key_sp", "key_ec", "live_sp", "live_ec",
-                 "voices", "cfg", "comp", "comp_cfg", "lp_state", "hp_state", "hp_last", "comp_live", "last")
+                 "voices", "cfg", "comp", "comp_cfg", "lp_state", "hp_state", "hp_last", "comp_live", "last", "edge")
 
     def __init__(self, pos: int):
         self.dry = Ring(pos)
@@ -265,6 +293,7 @@ class _BusState:
         self.hp_state: np.ndarray | None = None
         self.hp_last = 10.0     # cutoff the high-pass ended the last bar on
         self.last: np.ndarray | None = None      # the bus signal's last sample of the bar before (None: silence)
+        self.edge: _Edge | None = None           # set while a bar whose gain jumps at its line is rendered
 
 
 def _duck_shape() -> np.ndarray:
@@ -291,7 +320,8 @@ class Renderer:
         self._exact = 0.0               # same, before rounding (keeps long-run tempo exact)
         self.buses: dict[tuple[int, int], _BusState] = {}
         self._duck_carry: list[tuple[int, float]] = []   # (absolute sample, depth) of recent triggers
-        self.missing = 0                # events skipped because their sound failed to build
+        self.missing = 0                # events skipped: their sound failed to build or (live) was not ready in time
+        self.left_out: list | None = None   # the live engine's list of those events (None: not kept)
 
     # -- events
     def _segment(self, ev: Ev) -> np.ndarray | None:
@@ -304,9 +334,8 @@ class Renderer:
             # the live engine has given the renderer a list for what is left out, so that it can
             # bring a sustained sound in when it arrives.
             self.missing += 1
-            left_out = getattr(self, "left_out", None)
-            if left_out is not None:
-                left_out.append(ev)
+            if self.left_out is not None:
+                self.left_out.append(ev)
             return None
         total = a.shape[-1]
         i0 = int(round(ev.offset * SR)) if ev.offset > 0.0 else 0
@@ -399,7 +428,14 @@ class Renderer:
                 k = min(_XF, seg.shape[-1])
                 seg = np.array(seg, dtype=np.float32)
                 seg[..., seg.shape[-1] - k:] *= np.linspace(1.0, 0.0, k, dtype=np.float32)
-            self._mix(b, v.start + v.done, seg, v.gl, v.gr, v.space, v.echo)
+            at = v.start + v.done
+            self._mix(b, at, seg, v.gl, v.gr, v.space, v.echo)
+            e = b.edge
+            if e is not None and v in e.voices:
+                # a voice from before a bar line where the gain jumps crosses it with the edge too
+                lo, hi = max(at, e.at), min(at + seg.shape[-1], e.at + _EDGE)
+                if hi > lo:
+                    self._mix(e, lo, seg[..., lo - at:hi - at], v.gl, v.gr, v.space, v.echo)
             v.done = stop
         return cut or v.done >= n
 
@@ -412,6 +448,17 @@ class Renderer:
         n = self.bar_len(bpm)
         pos = self.pos
         spb = 60.0 / bpm
+        for (deck, si), b in self.buses.items():
+            # where the gain jumps at this bar line (a deck that comes in on the one, a bus cut on it),
+            # what the bus holds from before crosses the line on an edge (see _Edge)
+            b.edge = None
+            a = b.cfg.gain[1]
+            if abs(plan.buses.get((deck, STEMS[si]), b.cfg).gain[0] - a) > _EDGE_STEP:
+                rings = [(r, i) for i, r in enumerate((b.dry, b.sp, b.ec)) if r is not None and not r.silent()]
+                if rings or b.voices:
+                    e = b.edge = _Edge(pos, a, tuple(b.voices.values()))
+                    for r, i in rings:
+                        (e.dry, e.sp, e.ec)[i].add(pos, r.head(_EDGE), 1.0, 1.0)
         evs = sorted(plan.events, key=lambda e: e.beat * spb + e.nudge)
         for ev in evs:
             si = STEM_INDEX.get(ev.stem)
@@ -487,21 +534,11 @@ class Renderer:
                     b.fir_ec, b.key_ec = fir, ir_spec.key
         return fir
 
-    def _run_bus(self, b: _BusState, cfg: Bus, pos: int, n: int, dip: np.ndarray | None):
-        end = pos + n
-        has_dry = not b.dry.silent()
-        has_sp = b.sp is not None and not b.sp.silent()
-        has_ec = b.ec is not None and not b.ec.silent()
-        if not (has_dry or has_sp or has_ec or b.live_sp > pos or b.live_ec > pos or b.comp_live > pos):
-            b.dry.skip(n)
-            if b.sp is not None:
-                b.sp.skip(n)
-            if b.ec is not None:
-                b.ec.skip(n)
-            b.last = None
-            return None
+    @staticmethod
+    def _gain(cfg: Bus, g0: float, g1: float, n: int, dip: np.ndarray | None) -> tuple[np.ndarray | None, bool]:
+        """A bar's gain curve on a bus (None: unity throughout) from a gain ramp ``g0`` .. ``g1``, the
+        bus's ducking and its mutes, and whether a mute reaches the bar line."""
         g = None
-        g0, g1 = cfg.gain
         if g0 != 1.0 or g1 != 1.0:
             g = np.linspace(g0, g1, n, dtype=np.float32) if g0 != g1 else np.full(n, g0, dtype=np.float32)
         if cfg.duck > 0.0 and dip is not None:
@@ -524,6 +561,31 @@ class Renderer:
                     g[i1:i1 + k] *= edge[::-1]
                 elif i1 >= n:
                     cut_tails = True                             # muted to the bar line
+        return g, cut_tails
+
+    def _run_bus(self, b: _BusState, cfg: Bus, pos: int, n: int, dip: np.ndarray | None):
+        e, b.edge = b.edge, None
+        end = pos + n
+        has_dry = not b.dry.silent()
+        has_sp = b.sp is not None and not b.sp.silent()
+        has_ec = b.ec is not None and not b.ec.silent()
+        if not (has_dry or has_sp or has_ec or b.live_sp > pos or b.live_ec > pos or b.comp_live > pos):
+            b.dry.skip(n)
+            if b.sp is not None:
+                b.sp.skip(n)
+            if b.ec is not None:
+                b.ec.skip(n)
+            b.last = None
+            return None
+        g, cut_tails = self._gain(cfg, *cfg.gain, n, dip)
+        w = None
+        if e is not None and e.at == pos:
+            # what the bus held from before: from the gain the bar before ended on to this bar's, over
+            # the edge, with the same ducking and mutes (w is what that adds to the bar's own gain)
+            k = min(_EDGE, n)
+            ga = self._gain(cfg, e.gain, e.gain, n, dip)[0]
+            fall = _EDGE_FALL if k == _EDGE else (0.5 + 0.5 * np.cos(np.pi * np.arange(k) / k)).astype(np.float32)
+            w = ((1.0 if ga is None else ga[:k]) - (1.0 if g is None else g[:k])) * fall
         if has_dry:
             out = b.dry.take(n)
             if g is not None:
@@ -531,6 +593,8 @@ class Renderer:
         else:
             b.dry.skip(n)
             out = np.zeros((2, n), dtype=np.float32)
+        if w is not None:
+            out[:, :k] += e.dry.take(k) * w
         for which, ring, has, ir_spec in (("sp", b.sp, has_sp, cfg.space), ("ec", b.ec, has_ec, cfg.echo)):
             live = b.live_sp if which == "sp" else b.live_ec
             if ring is None:
@@ -546,6 +610,8 @@ class Renderer:
             else:
                 ring.skip(n)
                 x = np.zeros((2, n), dtype=np.float32)
+            if w is not None:
+                x[:, :k] += (e.sp if which == "sp" else e.ec).take(k) * w
             if fir is None:
                 continue
             out += fir.process(x)
@@ -822,7 +888,7 @@ class Desk:
 
     INPUT_DB = 3.5                 # composer level -> mastering level: the ride of an average track rests near zero
     EQ = (("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("hs", 11000.0, 3.5), ("blp", 18500.0, 3))
-    SIDE_HP = 75.0                 # below this the mix is mono
+    SIDE_HP = 75.0                 # the side falls 12 dB/octave below this; the sub is mono because its sources are
     SIDE_EQ = (("hs", 3000.0, -1.5),)   # the top of the image a little closer in: the punch of the drums is in the middle
     WIDTH = 1.0
     GLUE = dict(thresh_db=-16.0, ratio=2.0, attack_ms=30.0, release_ms=220.0, knee_db=8.0,
@@ -858,7 +924,8 @@ class Desk:
         self.eq = StreamFIR(np.stack([mid, side]), 2)
         self.comp = Compressor(channels=2, **self.GLUE)
         self.ceiling = float(10.0 ** (self.CEILING_DB / 20.0))
-        self.lim = Limiter(self.CEILING_DB + self.CLIP_REACH_DB, 3.0, 150.0, 2)
+        # a short release (50 ms to recover by 1/e): a kick the limiter catches does not hold the mix down after it
+        self.lim = Limiter(self.CEILING_DB + self.CLIP_REACH_DB, 3.0, 50.0, 2)
         self.tp = TruePeak(self.TRUE_PEAK_DB, 2)
         self.latency = self.lim.latency + self.tp.latency
         self.loud = _Loudness()
@@ -1098,7 +1165,11 @@ def _wave64(mono: np.ndarray, points: int = 64) -> np.ndarray:
 class Meter:
     """Builds one ``Telemetry`` per block from the mastered mix, stem levels and the bar's marks."""
 
-    ACCENT = 0.66           # onsets at or above this velocity count as hits
+    ACCENT = 0.66           # onsets at or above this velocity count as hits ...
+    DRUM_NOW = 0.05         # ... and a drum hit shows whole while the stem that carries it reads this much,
+    DRUM_FULL = 0.5         # ... and its peak of the last second or so this much (a drop: 0.55 .. 1)
+    DRUM_HOLD = 0.985       # (that peak falls by this per block: by half in about a second)
+    HIT_GATE = 0.25         # a hit that shows at less than this is not counted
 
     def __init__(self, analysis_trim_db: float = 0.0):
         from ..telemetry import Telemetry
@@ -1134,30 +1205,50 @@ class Meter:
         self.chaos = 0.0
         self.sub = 0.0
         self.span_hold = 0
-        self.drums_open = True      # set by the engine from the drum faders: hits on a shut fader are not counted
+        self.held = np.zeros(3)                     # peaks of the breaks, kick and tops followers (see DRUM_HOLD)
+        self.open = np.ones(NSTEMS, dtype=bool)     # set by the engine: the stems whose fader is not shut
 
     def update(self, mix: np.ndarray, levels: np.ndarray, hits: list, pack: Pack | None,
                phase: float, bars_done: int) -> Any:
         """``mix`` (2, n) mastered pre-volume block; ``levels`` (7, 2) per-stem (rms, peak)."""
         T = self._T
         m = pack.marks if pack is not None else Marks()
+        s = self._s
+        lv = levels
+        brk = self.f_break.update(float(lv[s["breaks"], 0]), float(lv[s["breaks"], 1]))
+        kck = self.f_kick.update(float(lv[s["kick"], 0]), float(lv[s["kick"], 1]))
+        bas = self.f_bass.update(float(lv[s["bass"], 0]), float(lv[s["bass"], 1]))
+        led = self.f_lead.update(float(lv[s["lead"], 0]), float(lv[s["lead"], 1]))
+        pad = self.f_pad.update(float(lv[s["pad"], 0]), float(lv[s["pad"], 1]))
+        fxe = self.f_fx.update(float(lv[s["fx"], 0]), float(lv[s["fx"], 1]))
+        grt = self.f_grit.update(float(lv[s["grit"], 0]), float(lv[s["grit"], 1]))
+        # Drum hits follow the stems that carry them (the break the snares, the break or the tops the
+        # hats, the kick layer or the break's own kick the kicks): none on a shut fader, none while that
+        # stem is silent (a bar the plan drops out), and smaller while it has been playing quieter than
+        # a drop does (a fader pulled down, a mix that fades the drums out); a drop flashes as it always has.
+        hb, hk, hg = self.held = np.maximum((brk, kck, grt), self.held * self.DRUM_HOLD)
+        op = self.open
+        now, full = self.DRUM_NOW, self.DRUM_FULL
+        on_k = min(1.0, max(kck, brk) / now) * min(1.0, max(hk, hb) / full) if op[s["breaks"]] or op[s["kick"]] else 0.0
+        on_s = min(1.0, brk / now) * min(1.0, hb / full) if op[s["breaks"]] else 0.0
+        on_h = min(1.0, max(brk, grt) / now) * min(1.0, max(hb, hg) / full) if op[s["breaks"]] or op[s["grit"]] else 0.0
         for _, kind, a, b, c in hits:
-            if kind in "ksh" and not self.drums_open:
-                continue
             if kind == "k":
                 if a >= self.ACCENT:
-                    self.kick_hits += 1
-                    self.p_kick.hit(min(1.0, 0.72 + 0.28 * a))
+                    if on_k >= self.HIT_GATE:
+                        self.kick_hits += 1
+                    self.p_kick.hit(min(1.0, 0.72 + 0.28 * a) * on_k)
                 else:
-                    self.p_kick.hit(0.6 * a)
+                    self.p_kick.hit(0.6 * a * on_k)
             elif kind == "s":
                 if a >= self.ACCENT:
-                    self.snare_hits += 1
-                    self.p_snare.hit(min(1.0, 0.72 + 0.28 * a))
+                    if on_s >= self.HIT_GATE:
+                        self.snare_hits += 1
+                    self.p_snare.hit(min(1.0, 0.72 + 0.28 * a) * on_s)
                 else:
-                    self.p_snare.hit(0.62 * a)
+                    self.p_snare.hit(0.62 * a * on_s)
             elif kind == "h":
-                self.p_hat.hit(min(0.95, 0.35 + 0.6 * a))
+                self.p_hat.hit(min(0.95, 0.35 + 0.6 * a) * on_h)
             elif kind == "x":
                 self.slice_idx = int(a)
                 self.slice_speed = float(b)
@@ -1183,29 +1274,21 @@ class Meter:
         se = float(np.mean(side * side))
         self.width = 0.65 * self.width + 0.35 * min(1.0, math.sqrt(se / me) * 1.35)
 
-        s = self._s
-        lv = levels
-        brk = self.f_break.update(float(lv[s["breaks"], 0]), float(lv[s["breaks"], 1]))
-        kck = self.f_kick.update(float(lv[s["kick"], 0]), float(lv[s["kick"], 1]))
-        bas = self.f_bass.update(float(lv[s["bass"], 0]), float(lv[s["bass"], 1]))
-        led = self.f_lead.update(float(lv[s["lead"], 0]), float(lv[s["lead"], 1]))
-        pad = self.f_pad.update(float(lv[s["pad"], 0]), float(lv[s["pad"], 1]))
-        fxe = self.f_fx.update(float(lv[s["fx"], 0]), float(lv[s["fx"], 1]))
-        grt = self.f_grit.update(float(lv[s["grit"], 0]), float(lv[s["grit"], 1]))
         pk, ps, ph = self.p_kick.step(), self.p_snare.step(), self.p_hat.step()
         pf, pl = self.p_fx.step(), self.p_lead.step()
-        # pulses follow the faders: a muted drum bus should not flash the room
-        drum_on = 1.0 if (brk > 0.02 or kck > 0.02) else 0.0
-        kick_env = max(kck, pk * drum_on)
-        snare_env = max(0.5 * brk, ps * drum_on)
-        hat_env = max(0.3 * brk, ph * drum_on, 0.5 * grt)
+        kick_env = max(kck, pk)
+        snare_env = max(0.5 * brk, ps)
+        hat_env = max(0.3 * brk, ph, 0.5 * grt)
         bands = self.spec.bands
         self.sub = 0.7 * self.sub + 0.3 * float(min(1.0, bands[0] * 0.55 + bands[1] * 0.55))
         sub_env = min(1.0, self.sub * (1.0 if bas > 0.02 or kck > 0.02 else 0.4))
         lead_env = max(led, pl * (1.0 if led > 0.02 else 0.0))
         fx_env = max(fxe, pf * (1.0 if fxe > 0.01 else 0.5))
-        # a drop sits around 0.7 (0.6 .. 0.9 with the mood), a breakdown around 0.35
-        e = min(1.0, (0.32 * brk + 0.25 * kick_env + 0.22 * bas + 0.14 * led + 0.10 * pad) / 0.62)
+        # the stems say how much is playing, the composer's intensity how hard the section is meant to go:
+        # a drop's median reads 0.6-0.7 in focus and cruise (tracks differ by as much as these two moods
+        # do) and about 0.75 in rave, swinging about 0.2 either way with the kicks; a breakdown about 0.3
+        e = min(1.0, (0.32 * brk + 0.25 * kick_env + 0.22 * bas + 0.14 * led + 0.10 * pad) / 0.62
+                * (0.88 + 0.22 * m.intensity))
         self.energy = 0.72 * self.energy + 0.28 * e
         ch = m.chaos * (1.0 if brk > 0.05 else 0.3) + 0.14 * self.spec.flux
         self.chaos = 0.80 * self.chaos + 0.20 * min(1.0, ch)

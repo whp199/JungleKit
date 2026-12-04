@@ -2,6 +2,7 @@
 """Audio-to-visual real-time telemetry contract and deterministic synthetic fallback."""
 
 from dataclasses import dataclass, field
+import functools
 import math
 
 import numpy as np
@@ -22,11 +23,46 @@ _SYNTH_MOOD_BPMS = (-2.0, 0.0, 2.0)
 
 _NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B")
 
-# A synthetic track lasts four 16-bar phrases, each with a drop of its own name; the next track is in
-# the mix during the last 8 bars.
+# A synthetic track lasts four 16-bar phrases, each with 12 full bars of its own name, a 3-bar breakdown (the
+# drums come back in its last bar) and a 1-bar build; the next track is in the mix during the last 8 bars.  In
+# Focus every other phrase is a groove rather than a drop: the composer marks fewer of that mood's full
+# sections as drops.
 _SYNTH_TRACK_BARS = 64
 _SYNTH_MIX_BARS = 8
 _SYNTH_DROP_NAMES = ("drop 1", "drop 1b", "drop 2", "drop 2b")
+_SYNTH_GROOVE_NAMES = ("drop 1", "groove 1", "drop 2", "groove 2")
+
+# What plays in each kind of bar: the break (1 = as loud as in a drop), whether its kicks play, bass, sub, the
+# lead (0 resting, 1 a line that rests every fourth bar, 2 held notes, 3 a line), pads and tops.  The
+# breakdown loses the drums and the bass, then a drone swells under the pads; the drums return without the bass.
+_SYNTH_PARTS = {
+    "drop": (1.0, True, 1.0, 1.0, 1, 0.38, 1.0),
+    "groove": (0.85, True, 0.85, 0.95, 0, 0.46, 1.0),
+    "breakdown": (0.0, False, 0.0, 0.0, 0, 0.58, 0.0),
+    "swell": (0.0, False, 0.14, 0.62, 2, 0.66, 0.0),
+    "return": (1.0, True, 0.0, 0.04, 2, 0.40, 0.6),
+    "build": (1.0, True, 0.0, 0.0, 3, 0.0, 0.8),
+}
+
+# Per mood: the composer's intensity of a drop, a groove, a breakdown and a build (Marks.intensity), the level
+# of the tops, the chance of an echo throw at the end of a drop's eighth bar, and the chaos marks of the bars
+# with breaks as (cumulative share of bars, mark): a plain bar carries 0.12 and a quarter of the mood's edit
+# amount, an edited bar more.
+_SYNTH_MOODS = (
+    ((0.50, 0.45, 0.20, 0.40), 0.30, 0.15, ((0.76, 0.18), (0.875, 0.34), (0.94, 0.62), (1.0, 0.92))),
+    ((0.70, 0.60, 0.25, 0.40), 0.44, 0.60, ((0.44, 0.23), (0.70, 0.40), (0.86, 0.70), (1.0, 0.98))),
+    ((0.90, 0.75, 0.30, 0.55), 0.48, 0.75, ((0.33, 0.31), (0.44, 0.45), (0.55, 0.51), (0.79, 0.78), (1.0, 1.0))),
+)
+
+# The engine's telemetry block (1024 samples at 48 kHz) and, in step with the Meter in junglekit.audio.render,
+# how its drum gates open and its energy and chaos settle per block, so that a scene gets the same shapes on
+# the same scale with or without sound.
+_BLOCK_S = 1024 / 48000.0
+_DRUM_NOW, _DRUM_FULL, _HIT_GATE = 0.05, 0.5, 0.25
+_ENERGY_SETTLE, _CHAOS_SETTLE = 0.72, 0.80
+_ENERGY_TAPS = tuple((1.0 - _ENERGY_SETTLE) * _ENERGY_SETTLE ** k for k in range(8))
+# Which of a mood's intensities each kind of bar takes (the drums return inside the breakdown)
+_SYNTH_INTENSITY_OF = {"drop": 0, "groove": 1, "breakdown": 2, "swell": 2, "return": 2, "build": 3}
 
 # Invented track titles per style, each with the pitch class of its minor key (A .. D).
 _SYNTH_TRACKS = {
@@ -106,14 +142,148 @@ def _midi_hz(note):
     return 440.0 * (2.0 ** ((note - 69.0) / 12.0))
 
 
-def _pulse_env(phase, hits, decay):
-    """Exponential envelope from the nearest preceding hit in [0, 1)."""
-    best = 99.0
+def _since(phase, hits):
+    """Distance (in loops) from the nearest preceding hit in [0, 1) to ``phase``; None without hits."""
+    best = None
     for h in hits:
         d = (phase - h) % 1.0
-        if d < best:
+        if best is None or d < best:
             best = d
-    return math.exp(-best / max(1e-4, decay))
+    return best
+
+
+def _onset(d, level, hold, fall):
+    """The Meter's onset pulse ``d`` seconds after a hit: ``level`` in the hit's block and ``hold`` more, then
+    ``fall`` per block."""
+    if d is None:
+        return 0.0
+    n = int(d / _BLOCK_S) - hold
+    return level if n <= 0 else level * fall ** n
+
+
+def _decay(d, tau):
+    """A follower ``d`` seconds after a hit, falling with time constant ``tau``."""
+    return 0.0 if d is None else math.exp(-d / tau)
+
+
+def _hash01(n, salt):
+    """A fixed value in [0, 1) for bar or phrase ``n``: where the pulse's edits and throws fall."""
+    x = (int(n) * 2654435761 + salt * 97531 + 12345) & 0xFFFFFFFF
+    x ^= x >> 15
+    x = (x * 2246822519) & 0xFFFFFFFF
+    x ^= x >> 13
+    return x / 4294967296.0
+
+
+def _synth_kind(bar_index, variant):
+    """Kind of a bar of the pulse's set: drop, groove, the three bars of the breakdown (breakdown, swell,
+    return) or build."""
+    phrase_bar = bar_index % 16
+    if phrase_bar < 12:
+        return "groove" if variant == 0 and (bar_index // 16) % 2 == 1 else "drop"
+    return ("breakdown", "swell", "return", "build")[phrase_bar - 12]
+
+
+def _drum_gate(level, tops=0.0):
+    """The Meter's drum gate for a break playing at ``level`` (and tops at ``tops``): whole from a drop's level,
+    smaller below it, shut without drums."""
+    floor, peak = max(0.20 * level, 0.5 * tops), max(0.95 * level, tops)
+    return min(1.0, floor / _DRUM_NOW) * min(1.0, peak / _DRUM_FULL)
+
+
+def _synth_stems(cycle, g, variant, bar_s, tops_level):
+    """The pulse's stem followers and drum pulses at ``cycle`` (in bars): break, kick, snare, hat, the drums'
+    share of the flux, bass, sub, lead and pad."""
+    bar_index = int(math.floor(cycle))
+    phase = cycle - bar_index
+    kind = _synth_kind(bar_index, variant)
+    drums, _, bass_lv, sub_lv, lead_mode, pad_lv, tops = _SYNTH_PARTS[kind]
+    if kind == "build" and variant == 0:
+        pad_lv = _SYNTH_PARTS["drop"][5]        # the calm mood keeps its pads under the build
+    loop_bars, kick_steps, snare_steps, ghost_steps, hat_steps = _SYNTH_DRUMS[g]
+    loop_steps = 16.0 * loop_bars
+    loop_phase = ((bar_index % loop_bars) + phase) / loop_bars
+    loop_s = loop_bars * bar_s
+
+    def hit(steps, need_kicks=False):
+        """Seconds since the last of these hits and the level of the drums in the bar it was played in."""
+        d = _since(loop_phase, tuple(s / loop_steps for s in steps))
+        if d is None:
+            return None, 0.0
+        back = d * loop_bars - phase
+        part = _SYNTH_PARTS[kind if back <= 0.0 else _synth_kind(bar_index - 1 - int(back), variant)]
+        if need_kicks and not part[1]:
+            return None, 0.0
+        return d * loop_s, part[0]
+
+    d_k, l_k = hit(kick_steps, True)
+    d_s, l_s = hit(snare_steps)
+    d_g, l_g = hit(ghost_steps)
+    d_h, l_h = hit(hat_steps)
+    d_q, l_q = hit(range(int(loop_steps)))      # the softer hand on the 16ths between
+    # the break's follower rides on its hits and never quite falls silent while it plays
+    brk = max(l_k * _decay(d_k, 0.22), l_s * _decay(d_s, 0.22), 0.6 * l_g * _decay(d_g, 0.15),
+              0.45 * l_h * _decay(d_h, 0.12), 0.20 * drums)
+    grit = tops * tops_level
+    kick = _onset(d_k, _drum_gate(l_k), 2, 0.80)
+    snare = max(0.5 * brk, _onset(d_s, _drum_gate(l_s), 2, 0.80), _onset(d_g, 0.28 * _drum_gate(l_g), 2, 0.80))
+    if kind == "build":
+        # a roll of soft strokes, swelling under the accents
+        roll = 0.62 * (0.30 + 0.35 * phase) * _drum_gate(drums)
+        snare = max(snare, _onset((phase * 16.0 % 1.0) * bar_s / 16.0, roll, 2, 0.80))
+    hat = max(0.3 * brk, _onset(d_h, 0.74 * _drum_gate(l_h, grit), 1, 0.62),
+              _onset(d_q, 0.50 * _drum_gate(l_q, grit), 1, 0.62), 0.5 * grit)
+    onset = max(_decay(d_k, 0.055) * l_k, _decay(d_s, 0.055) * l_s)
+    flux = drums * 0.05 + 0.30 * onset + 0.10 * l_h * _decay(d_h, 0.04)
+
+    # two bass notes a bar, each let go a little before the next; the sub follows the same notes
+    note_s = 0.5 * bar_s
+    d_b = (phase % 0.5) * bar_s
+    gap = max(0.0, d_b - 0.83 * note_s)
+    bass = bass_lv * (0.56 + 0.26 * math.exp(-d_b / 0.15)) * math.exp(-gap / 0.07)
+    sub = sub_lv * (0.84 + 0.09 * math.exp(-d_b / 0.2)) * math.exp(-gap / 0.09)
+    if kind in ("breakdown", "swell"):
+        bass = bass_lv * (1.0 + 0.3 * math.sin(cycle * 1.7))
+        sub = sub_lv * (1.0 + 0.06 * math.sin(cycle * 0.9))
+
+    lead_steps, lead_decay, lead_level, _ = _SYNTH_LEADS[g]
+    if lead_mode == 2:
+        lead = 0.28 * (1.0 + 0.25 * math.sin(cycle * 2.3))
+    elif lead_mode == 3 or (lead_mode == 1 and bar_index % 4 != 3):
+        d_l = _since(phase, tuple(s / 16.0 for s in lead_steps))
+        d_l = None if d_l is None else d_l * bar_s
+        lead = max(0.66 * lead_level * _decay(d_l, lead_decay * bar_s * 1.6),
+                   _onset(d_l, 0.95 * lead_level, 1, 0.80))
+    else:
+        lead = 0.0
+    pad = pad_lv * (1.0 + (0.25 if pad_lv > 0.5 else 0.12) * math.sin(cycle * 0.75 + 0.4))
+    return brk, kick, snare, hat, flux, bass, sub, lead, pad
+
+
+@functools.lru_cache(maxsize=None)
+def _synth_hit_table(g, variant):
+    """Where the counted accents fall in two phrases of the pulse's set: per bar, the kicks' and the snares'
+    places in the bar (none where the drums do not show), and how many came before the bar."""
+    loop_bars, kick_steps, snare_steps, _, _ = _SYNTH_DRUMS[g]
+    bars, before = [], [(0, 0)]
+    for b in range(32):
+        drums, kicks_on = _SYNTH_PARTS[_synth_kind(b, variant)][:2]
+        shown = _drum_gate(drums) >= _HIT_GATE
+        own = b % loop_bars
+        kicks = tuple((s % 16) / 16.0 for s in kick_steps if s // 16 == own) if shown and kicks_on else ()
+        snares = tuple((s % 16) / 16.0 for s in snare_steps if s // 16 == own) if shown else ()
+        bars.append((kicks, snares))
+        before.append((before[-1][0] + len(kicks), before[-1][1] + len(snares)))
+    return tuple(bars), tuple(before)
+
+
+def _synth_hits(bar_index, phase, g, variant):
+    """Accented kicks and snares counted since the start of the set."""
+    bars, before = _synth_hit_table(g, variant)
+    pairs, b = divmod(bar_index, 32)
+    kicks, snares = bars[b]
+    return (pairs * before[32][0] + before[b][0] + sum(1 for p in kicks if p <= phase),
+            pairs * before[32][1] + before[b][1] + sum(1 for p in snares if p <= phase))
 
 
 @dataclass
@@ -187,9 +357,10 @@ class Telemetry:
         """Deterministic reactive telemetry for --no-audio and --snapshot.
 
         A sketch of the set the engine plays: 64-bar tracks with their own title and minor key, made of
-        16-bar phrases (a 12-bar drop, a 3-bar breakdown, a 1-bar build), the next title in the mix
-        during the last 8 bars.  The style picks the drums, chords, bass and lead, the mood the tempo
-        offset and which title comes first.
+        16-bar phrases (12 full bars, a 3-bar breakdown, a 1-bar build), the next title in the mix during
+        the last 8 bars.  The style picks the drums, chords, bass and lead; the mood the tempo offset, which
+        title comes first, how hard the sections go and how much the breaks are edited.  The levels are made
+        the way the Meter makes them from the engine's stems, on the same scale.
         """
         g = genre if genre in GENRE_DEFAULT_BPMS else "atmospheric"
         variant = int(genre_variant) % len(_SYNTH_MOOD_BPMS)
@@ -198,6 +369,7 @@ class Telemetry:
         else:
             bpm_val = GENRE_DEFAULT_BPMS[g] + _SYNTH_MOOD_BPMS[variant]
         cps = bpm_val / 240.0
+        bar_s = 1.0 / cps
         t = max(0.0, float(t))
         cycle = t * cps
         bar_index = int(math.floor(cycle))
@@ -208,10 +380,12 @@ class Telemetry:
         phrase_phase = (cycle % 16.0) / 16.0
         phrase_bar = bar_index % 16
 
-        # Bars 0..11 drop, 12..14 breakdown, 15 build
-        is_breakdown = phrase_bar in (12, 13, 14)
-        is_buildup = phrase_bar == 15
-        is_drop = phrase_bar < 12
+        # Bars 0..11 drop (or groove), 12..14 breakdown, 15 build
+        kind = _synth_kind(bar_index, variant)
+        is_breakdown = kind in ("breakdown", "swell", "return")
+        is_drop = kind == "drop"
+        intensities, tops_level, throw_chance, chaos_marks = _SYNTH_MOODS[variant]
+        salt = 8 * list(GENRE_DEFAULT_BPMS).index(g)        # each style edits and throws in bars of its own
 
         # Track, key and section
         tracks = _SYNTH_TRACKS[g]
@@ -222,37 +396,19 @@ class Telemetry:
         mix_in = track_bar >= _SYNTH_TRACK_BARS - _SYNTH_MIX_BARS
         mix_title = tracks[(track_slot + 1) % len(tracks)][0] if mix_in else ""
         phrase = track_bar // 16
-        if is_drop:
-            section, section_bar, section_bars = _SYNTH_DROP_NAMES[phrase], phrase_bar, 12
+        if phrase_bar < 12:
+            names = _SYNTH_GROOVE_NAMES if variant == 0 else _SYNTH_DROP_NAMES
+            section, section_bar, section_bars = names[phrase], phrase_bar, 12
         elif is_breakdown:
             last_phrase = phrase == len(_SYNTH_DROP_NAMES) - 1
             section, section_bar, section_bars = ("outro" if last_phrase else "breakdown"), phrase_bar - 12, 3
         else:
             section, section_bar, section_bars = "build", 0, 1
 
-        # Style-tailored drum loop; ghost snares stay under the accent thresholds and are not counted
-        loop_bars, kick_steps, snare_steps, ghost_steps, hat_steps = _SYNTH_DRUMS[g]
-        loop_steps = 16.0 * loop_bars
-        loop_phase = ((bar_index % loop_bars) + cycle_phase) / loop_bars
-        kick_pos = tuple(s / loop_steps for s in kick_steps)
-        snare_pos = tuple(s / loop_steps for s in snare_steps)
-        ghost_pos = tuple(s / loop_steps for s in ghost_steps)
-        hat_pos = tuple(s / loop_steps for s in hat_steps)
-
-        drum_scale = 0.25 if is_breakdown else (0.75 if is_buildup else 1.0)
-        snare_scale = 1.0 if is_buildup else drum_scale
-        kick_env = _pulse_env(loop_phase, kick_pos, 0.085 / loop_bars) * drum_scale
-        snare_env = _pulse_env(loop_phase, snare_pos, 0.065 / loop_bars) * snare_scale
-        if ghost_pos:
-            snare_env = max(snare_env, _pulse_env(loop_phase, ghost_pos, 0.065 / loop_bars) * 0.45 * snare_scale)
-        if is_buildup:
-            snare_env = max(snare_env, _pulse_env(cycle_phase, tuple(k / 16.0 for k in range(16)), 0.03) * 0.9)
-        hat_env = _pulse_env(loop_phase, hat_pos, 0.032 / loop_bars) * (0.45 if is_breakdown else 0.92)
-        break_env = min(1.0, max(kick_env * 0.85, snare_env * 0.95, hat_env * 0.6))
-
-        loops_done = bar_index // loop_bars
-        kick_hits = loops_done * len(kick_pos) + sum(1 for p in kick_pos if p <= loop_phase)
-        snare_hits = loops_done * len(snare_pos) + sum(1 for p in snare_pos if p <= loop_phase)
+        # Stems and drums as the Meter shows them; only the accents of bars whose drums show are counted
+        stems = _synth_stems(cycle, g, variant, bar_s, tops_level)
+        break_env, kick_env, snare_env, hat_env, drum_flux, bass_env, sub_env, lead_env, pad_env = stems
+        kick_hits, snare_hits = _synth_hits(bar_index, cycle_phase, g, variant)
 
         # Break slicing dynamics (16 slices per bar, the source slice is reported)
         slice_count = 16
@@ -279,7 +435,7 @@ class Telemetry:
             break_reversed = False
             break_speed = 1.0
 
-        # Chords, bass, sub, lead, pad
+        # Chords, bass and lead pitch
         chord_bars, chords = _SYNTH_CHORDS[g]
         chord_step, chord_quality = chords[(bar_index // chord_bars) % len(chords)]
         chord_pc = (tonic + chord_step) % 12
@@ -292,28 +448,21 @@ class Telemetry:
         if bass_note > 45:
             bass_note -= 12
         bass_pitch_hz = _midi_hz(bass_note)
-        sub_env = (0.38 + 0.58 * _pulse_env(cycle_phase, (0.0, 0.5), 0.24)) * (0.35 if is_breakdown else 1.0)
-        bass_env = (0.32 + 0.65 * _pulse_env(cycle_phase, (0.0, 0.25, 0.625), 0.16)) * (0.35 if is_breakdown else 1.0)
-
-        lead_steps, lead_decay, lead_level, lead_notes = _SYNTH_LEADS[g]
+        lead_notes = _SYNTH_LEADS[g][3]
         lead_note = 57 + (tonic - 9) % 12 + lead_notes[int(cycle * 4.0) % len(lead_notes)]
         lead_pitch_hz = _midi_hz(lead_note)
-        lead_env = _pulse_env(cycle_phase, tuple(s / 16.0 for s in lead_steps), lead_decay) * lead_level
 
-        pad_base = {"atmospheric": 0.78, "liquid": 0.78, "jungle": 0.45, "phonk": 0.45, "drill": 0.45,
-                    "breakcore": 0.30}[g]
-        if is_breakdown:
-            pad_base = min(1.0, pad_base + 0.35)
-        pad_env = pad_base * (0.72 + 0.28 * math.sin(cycle * 0.75 + 0.4))
-
-        # Riser in the build bar, an echo throw every fourth bar, a slow atmosphere bed
-        fx_env = 0.0
-        if is_buildup:
-            fx_env = 0.2 + 0.8 * cycle_phase
-        elif g in ("jungle", "breakcore", "phonk") and (bar_index % 4 == 3):
-            fx_env = 0.65 * (0.5 + 0.5 * math.sin(cycle_phase * math.tau * 3.0)) * (1.0 - cycle_phase * 0.5)
-        elif g == "atmospheric":
-            fx_env = 0.25 * (0.5 + 0.5 * math.sin(t * 0.6))
+        # A bed of atmosphere, swelling in the breakdown, a riser through the build and, now and then, an
+        # echo throw on the last beat of a drop's eighth bar
+        if kind == "build":
+            fx_env = 0.12 + 0.28 * cycle_phase * cycle_phase
+        elif is_breakdown:
+            fx_env = 0.10 + 0.07 * math.sin(t * 0.6 + 1.0)
+        else:
+            fx_env = 0.145 + 0.025 * math.sin(t * 0.9)
+        throw = _hash01(bar_index // 16, 7 + salt) / throw_chance
+        if phrase_bar == 7 and is_drop and cycle_phase >= 0.75 and throw < 1.0:
+            fx_env = max(fx_env, _onset((cycle_phase - 0.75) * bar_s, 0.68 + 0.30 * throw, 2, 0.86))
 
         # 16-band log-spaced spectrum shaped from active stems
         b_idx = np.arange(16, dtype=np.float32)
@@ -341,26 +490,51 @@ class Telemetry:
         )
         wf = np.tanh(wf * 1.4).astype(np.float32)
 
-        # Dynamics; chaos follows the edit density of the break
-        energy = float(np.clip(
-            0.28 * kick_env + 0.24 * snare_env + 0.22 * bass_env + 0.14 * lead_env + 0.12 * pad_env + 0.15 * hat_env,
-            0.0, 1.0))
-        flux = float(np.clip(abs(kick_env - 0.35) * 0.6 + snare_env * 0.7 + hat_env * 0.35, 0.0, 1.0))
-        base_chaos = {"atmospheric": 0.14, "liquid": 0.18, "drill": 0.22, "phonk": 0.36, "jungle": 0.54,
-                      "breakcore": 0.88}[g]
-        chaos = float(np.clip(base_chaos * (0.35 if is_breakdown else 1.0) + 0.16 * snare_env, 0.0, 1.0))
+        # Energy as the Meter reckons it: what the stems play, scaled by how hard the composer means the
+        # section to go (a track's sections go a little harder or softer than the last's), settling over a
+        # few blocks
+        e_max = (0.6, 0.85, 1.0)[variant]
+        swing = 1.0 + 0.10 * math.sin(math.tau * track_index / 5.0)
+        energy = weight = 0.0
+        for k, w in enumerate(_ENERGY_TAPS):
+            c = cycle - k * _BLOCK_S * cps
+            if c < 0.0:
+                break
+            brk, kck, _, _, _, bas, _, led, pad = stems if k == 0 else _synth_stems(c, g, variant, bar_s, tops_level)
+            inten = min(e_max, intensities[_SYNTH_INTENSITY_OF[_synth_kind(int(c), variant)]] * swing)
+            e = (0.32 * brk + 0.25 * kck + 0.22 * bas + 0.14 * led + 0.10 * pad) / 0.62 * (0.88 + 0.22 * inten)
+            energy += w * min(1.0, e)
+            weight += w
+        energy = float(min(1.0, energy / weight))
+        flux = float(min(1.0, 0.07 + drum_flux + 0.05 * lead_env))
+
+        # Chaos: the composer's mark for the bar (how much its break is edited; a third of it while no break
+        # plays) and a touch of the flux as it runs on average, settling over a few blocks
+        def mark(b):
+            drums = _SYNTH_PARTS[_synth_kind(b, variant)][0]
+            if drums <= 0.0:
+                return 0.12 * 0.3 + 0.14 * 0.07
+            u = _hash01(b, variant + 1 + salt)
+            return next((m for share, m in chaos_marks if u < share), chaos_marks[-1][1]) + 0.14 * 0.19
+
+        settle = _CHAOS_SETTLE ** (cycle_phase * bar_s / _BLOCK_S)
+        chaos = float(min(1.0, mark(bar_index) + (mark(bar_index - 1) - mark(bar_index)) * settle))
 
         # The stereo image wanders slowly; drumfunk edits and the reese bass move it faster
         pan_mod = 0.14 * math.sin(t * 2.3) + (0.22 * math.sin(t * 7.1) if g in ("breakcore", "drill") else 0.0)
-        l_rms = float(np.clip(energy * (0.85 - pan_mod), 0.0, 1.0))
-        r_rms = float(np.clip(energy * (0.85 + pan_mod), 0.0, 1.0))
-        stereo_width = float(np.clip(0.35 + 0.45 * abs(pan_mod) * 3.0 + 0.25 * pad_env, 0.0, 1.0))
+        # The level meters keep a floor from the pads and the room; the image is wide where the pads lead and
+        # narrow where the kick, the sub and the break (all in the middle) carry the mix
+        level = 0.10 + 0.44 * energy
+        l_rms = float(np.clip(level * (1.0 - 0.5 * pan_mod), 0.0, 1.0))
+        r_rms = float(np.clip(level * (1.0 + 0.5 * pan_mod), 0.0, 1.0))
+        middle = min(1.0, (break_env + sub_env) / 1.2)
+        stereo_width = float(np.clip(0.22 + 0.9 * abs(pan_mod) + 0.65 * pad_env * (1.0 - 0.85 * middle), 0.0, 1.0))
 
-        # Stems in the mix: the kick layer and the bass drop out of the breakdown
-        layers = ["breaks", "lead", "pad"] if is_breakdown else ["breaks", "kick", "bass", "lead", "pad"]
-        if fx_env > 0.15:
-            layers.append("fx")
-        layers.append("grit")
+        # Stems in the mix
+        drums, kicks_on, bass_lv, _, _, _, tops = _SYNTH_PARTS[kind]
+        layers = [name for name, on in (("breaks", drums > 0.0), ("kick", kicks_on), ("bass", bass_lv > 0.0),
+                                        ("lead", lead_env > 0.0), ("pad", True), ("fx", fx_env > 0.15),
+                                        ("grit", tops > 0.0)) if on]
 
         # One-line now-playing text
         sep = "  ·  "

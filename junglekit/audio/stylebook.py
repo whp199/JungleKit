@@ -1288,7 +1288,7 @@ DJ_TRANSITIONS = [
            "everything below 110 Hz, B supplies bass above 110 Hz; A's break is the main break, B's drums are high-passed at 150 Hz and 3 dB down."},
  {"id": "ambient_wash_16", "bars": 16, "a_len": 16, "b_start": 1, "b_cue": ["start"], "swap_bar": 9,
    "b_preroll_bars": 0, "moods": {"focus": 0.3, "cruise": 0.05, "rave": 0.0}, "both_drums_bars": 0, "both_low_bars": 0,
-   "requires": {"bpm_delta_max": 99.0, "key_rel": ["same", "+7", "-7", "relative", "+2", "-2"], "phrase": 8, "b_first_type": ["ambient", "teaser"]},
+   "requires": {"bpm_delta_max": 99.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 8, "b_first_type": ["ambient", "teaser"]},
    "step": [],
    "A": {
      "drums":       [-3.0, -6.4, -9.8, -13.1, -16.5, -19.9, -23.2, -26.6, -99, -99, -99, -99, -99, -99, -99, -99],
@@ -1310,7 +1310,8 @@ DJ_TRANSITIONS = [
    "end": {"A": "all OFF", "B": "music and atmos 0 dB, filters released; B continues with its own arrangement"},
    "fx": {"tempo": "jump to B's tempo at bar 9 (beatless, inaudible)"},
    "notes": "Beatless hand-over: A's drums dissolve into a long reverb under a closing low-pass, the old track's pads come up a little as its drums go and cross-fade with the new ones over the second half, so the level never falls away. Default in focus "
-           "mood."},
+           "mood. Nothing masks the two pads here, so the keys must share six or seven notes, and where they differ by "
+           "one the pads change hands over the bar before the swap. A whole-tone move suits a cut or a blend over drums."},
  {"id": "breakdown_swap_16", "bars": 16, "a_len": 16, "b_start": 17, "b_cue": ["drop"], "swap_bar": 17,
    "b_preroll_bars": 16, "moods": {"focus": 0.1, "cruise": 0.1, "rave": 0.0}, "both_drums_bars": 0, "both_low_bars": 0,
    "pads_up": 1.0,

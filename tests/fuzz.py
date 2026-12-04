@@ -54,6 +54,31 @@ UNIT_FIELDS = ("cycle_phase", "beat_phase", "phrase_phase", "kick_env", "snare_e
 SWEEP_SECONDS = 600.0
 SWEEP_STEP = 0.47       # seconds; out of step with the bar, so the samples land all over it
 
+# Where the engine's telemetry sits (the Meter in junglekit/audio/render.py, offline renders of every style and
+# mood), in drops and outside them: (focus drop, focus other, cruise drop, cruise other, rave drop, rave other).
+# Medians, but the mean for chaos, which holds a mark per bar and so has a median that jumps between two marks.
+# The scenes are tuned on the engine and the built-in pulse stands in for it without sound, so the pulse has
+# to stay near these.
+ENGINE_LEVELS = {
+    "energy": (0.67, 0.44, 0.64, 0.32, 0.72, 0.25),
+    "kick_env": (0.10, 0.01, 0.07, 0.00, 0.10, 0.00),
+    "snare_env": (0.32, 0.17, 0.28, 0.18, 0.32, 0.11),
+    "hat_env": (0.37, 0.23, 0.46, 0.24, 0.46, 0.18),
+    "break_env": (0.52, 0.30, 0.45, 0.33, 0.51, 0.19),
+    "sub_env": (0.85, 0.67, 0.85, 0.03, 0.83, 0.05),
+    "bass_env": (0.57, 0.33, 0.62, 0.00, 0.63, 0.00),
+    "lead_env": (0.29, 0.00, 0.16, 0.24, 0.29, 0.26),
+    "pad_env": (0.41, 0.49, 0.37, 0.48, 0.35, 0.42),
+    "fx_env": (0.15, 0.14, 0.15, 0.14, 0.15, 0.10),
+    "flux": (0.19, 0.15, 0.20, 0.15, 0.20, 0.13),
+    "chaos": (0.30, 0.26, 0.47, 0.33, 0.63, 0.32),
+    "l_rms": (0.39, 0.31, 0.39, 0.24, 0.39, 0.23),
+    "stereo_width": (0.37, 0.52, 0.34, 0.63, 0.35, 0.62),
+}
+LEVEL_SLACK = 0.15
+FX_FLOOR_SLACK = 0.06   # the atmosphere's floor is steady, a pulse without it would look empty
+THROW = 0.65            # an effect throw in a drop: the fx level the scenes wink at
+
 # Now-playing texts far longer than the composer's, and the separator between their parts
 LONG_TITLE = "Lanterns Drifting Over A Flooded Car Park Before Sunrise (Dubplate)"
 LONG_MIX_TITLE = "Seven Minutes Of Rain Against The Window Of The Last Night Bus Home"
@@ -151,6 +176,8 @@ def test_synthetic_telemetry():
     blank = Telemetry()
     field_types = {f.name: type(getattr(blank, f.name)) for f in dataclasses.fields(blank)}
     n_samples = int(SWEEP_SECONDS / SWEEP_STEP) + 1
+    levels = {}             # (mood, in a drop): the fields of ENGINE_LEVELS, sample by sample
+    drop_chaos = {}         # (style, mood): chaos in its drops
 
     for genre in STYLE_TITLES:
         style = styles.STYLES[genre]
@@ -202,8 +229,41 @@ def test_synthetic_telemetry():
                     else:
                         assert tm.section_bar == 0, f"{at}: {tm.section!r} starts at bar {tm.section_bar}"
                 titles.add(tm.track_title)
+                levels.setdefault((mood.index, tm.is_drop), []).append([getattr(tm, f) for f in ENGINE_LEVELS])
+                if tm.is_drop:
+                    drop_chaos.setdefault((genre, mood.index), []).append(tm.chaos)
                 prev = tm
             assert prev.kick_hits > 0 and prev.snare_hits > 0 and len(titles) > 1, f"{genre} mood {mood.index}"
+
+    # On the engine's scale, field by field, per mood, in drops and outside them
+    assert sorted(levels) == [(m, d) for m in range(len(styles.MOODS)) for d in (False, True)], sorted(levels)
+    for (mood_index, in_drop), rows in sorted(levels.items()):
+        rows = np.array(rows)
+        for j, name in enumerate(ENGINE_LEVELS):
+            got = float(rows[:, j].mean() if name == "chaos" else np.median(rows[:, j]))
+            want = ENGINE_LEVELS[name][2 * mood_index + (0 if in_drop else 1)]
+            slack = FX_FLOOR_SLACK if name == "fx_env" else LEVEL_SLACK
+            assert abs(got - want) <= slack, (f"pulse {name} at {got:.2f} {'in' if in_drop else 'outside'} drops "
+                                              f"of mood {mood_index}, the engine's at {want:.2f}")
+    # Chaos says how hard the composer edits the breaks: it follows the mood, the style moves it a little at most
+    mood_chaos = [float(np.mean([c for (_, m), cs in drop_chaos.items() if m == k for c in cs]))
+                  for k in range(len(styles.MOODS))]
+    assert all(a + 0.1 < b for a, b in zip(mood_chaos, mood_chaos[1:])), f"chaos in drops by mood: {mood_chaos}"
+    for (genre, m), cs in drop_chaos.items():
+        assert abs(np.mean(cs) - mood_chaos[m]) <= 0.1, f"{genre} mood {m}: chaos {np.mean(cs):.2f} in its drops"
+
+    # Now and then a drop throws an effect: sampled at the engine's telemetry rate, as the scenes see it
+    block = 1024 / 48000
+    throws, drop_s = 0, 0.0
+    for mood_index in (1, 2):
+        was = 0.0
+        for i in range(int(90.0 / block)):
+            tm = Telemetry.synthetic(i * block, genre="jungle", genre_variant=mood_index)
+            if tm.is_drop:
+                drop_s += block
+                throws += was <= THROW < tm.fx_env
+            was = tm.fx_env
+    assert 1.0 <= throws / (drop_s / 60.0) <= 6.0, f"{throws} effect throws in {drop_s:.0f} s of drops"
 
     # A held tempo wins over the home tempo; an unknown style and any mood number fall back like the engine's
     assert Telemetry.synthetic(3.0, genre="liquid", bpm=181.5).bpm == 181.5
@@ -216,7 +276,8 @@ def test_synthetic_telemetry():
     res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20,
                          env={**os.environ, "PYTHONPATH": str(ROOT)})
     assert res.returncode == 0, f"junglekit.telemetry needs junglekit.audio: {res.stderr}"
-    print(f"  [ok] synthetic telemetry: {len(STYLE_TITLES)} styles x {len(styles.MOODS)} moods x {n_samples} samples")
+    print(f"  [ok] synthetic telemetry: {len(STYLE_TITLES)} styles x {len(styles.MOODS)} moods x {n_samples} samples, "
+          f"on the engine's scale, {throws} effect throws")
 
 
 def test_scene_registry_and_soak():

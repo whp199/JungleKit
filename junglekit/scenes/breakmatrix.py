@@ -356,7 +356,7 @@ class BreakMatrixScene(Scene):
                 w_gain = (0.80 + 0.52 * brk_env + 0.32 * snare) * edge_env
                 img += (c_wave * 0.78 + np.array([0.22, 0.22, 0.22], np.float32)) * (core * w_gain)[..., None]
                 img += c_pri * (halo * w_gain)[..., None]
-                if chaos > 0.28 and active > 0.3:
+                if chaos > 0.50 and active > 0.3:
                     echo_shift = max(1, W // 30)
                     y_echo = y_mid - np.roll(samples, echo_shift) * (amp * 0.72) + H * 0.018
                     d_echo = np.abs(ys_col - y_echo[None, :])
@@ -369,7 +369,8 @@ class BreakMatrixScene(Scene):
         # ------------------------------------------------------------------
         glitch_lvl = (0.64 * chaos + 0.48 * flux + 0.45 * snare) * active
 
-        if glitch_lvl > 0.24 and H >= 16 and W >= 24:
+        # tears on the snares of an edited break, colour fringes on most of a busy one
+        if glitch_lvl > 0.60 and H >= 16 and W >= 24:
             n_tears = min(6, 1 + int(glitch_lvl * 4.5))
             seed_step = int(self.t * 24.0)
             max_shift = max(1, int(W * 0.075 * min(1.2, glitch_lvl)))
@@ -384,7 +385,7 @@ class BreakMatrixScene(Scene):
                 if shift != 0:
                     img[y0:y1] = img[y0:y1, (self._x_idx + shift) % W]
 
-        if glitch_lvl > 0.18 and W >= 20:
+        if glitch_lvl > 0.45 and W >= 20:
             ca = min(2, max(1, int(round(glitch_lvl * 1.65))))
             r_chan = np.roll(img[..., 0], -ca, axis=1)
             b_chan = np.roll(img[..., 2], ca, axis=1)

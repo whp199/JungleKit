@@ -115,15 +115,16 @@ vinyl       White groove noise through the RIAA playback curve (3180 / 318 / 75 
             exponential flanks, the cartridge reads its velocity and the RIAA curve integrates
             that again above 2.1 kHz, so a click is roughly the bump itself and its length sets
             its top end (flat to 8 kHz for 40 us, to 800 Hz for 400 us) - small defects tick, big
-            ones pop. Levels are peaks over the surface-noise RMS. Dust ticks 10/s: log-normal,
-            14.5 +- 5 dB, folded back at 23 dB; length 40 us x 2^(0.7 per 6 dB of level, +-0.6),
+            ones pop. Levels are peaks over the surface-noise RMS, none over 14 dB, so that the
+            surface stays a texture under a quiet passage. Dust ticks 10/s: log-normal,
+            14.5 +- 5 dB, folded back at 14 dB; length 40 us x 2^(0.7 per 6 dB of level, +-0.6),
             12-320 us, so the louder ticks are the longer, duller ones; 35 % of them in short
             "frying" clusters, 4 dB lower and finer. A pop about every 11 s (a 0.25-0.9 ms bump
-            with an abrupt edge, 20.5-23 dB), one or two scratches locked to the rotation (period
+            with an abrupt edge, 11.5-14 dB), one or two scratches locked to the rotation (period
             = dur / round(dur / 1.8 s): the same 45-130 us gouge with its raised rim every turn,
-            16 dB). Every click has its own direction of stylus motion: lateral (both channels
-            alike), one groove wall, or vertical (out of phase). Faint 110-240 Hz rumble 12 dB
-            under the surface noise, turning with the platter.
+            16 dB folded back to 12). Every click has its own direction of stylus motion: lateral
+            (both channels alike), one groove wall, or vertical (out of phase). Faint 110-240 Hz
+            rumble 12 dB under the surface noise, turning with the platter.
 hiss        Tape hiss: white up to 2.27 kHz (70 us), +6 dB/oct up to 6.8 kHz, 2-pole low-pass at
             11.5 kHz; level wanders +-0.8 dB (0.08-1.5 Hz, mostly common to both tracks), the top
             end drifts +-2.5 dB (azimuth), a brief HF drop-out about every 14 s.
@@ -1361,10 +1362,16 @@ def _riaa(f: np.ndarray) -> np.ndarray:
 
 _VINYL_HP = 135.0               # high-pass of the bed, Hz
 _VINYL_TICK_DB = 14.5           # median peak of a dust tick over the surface-noise RMS, dB
-_VINYL_TOP_DB = 23.0            # loudest click
+_VINYL_TOP_DB = 14.0            # loudest click: any louder and it jumps out of a quiet passage instead of crackling
 _VINYL_TICK_S = 40e-6           # median length of the bump a grain of dust makes (10-20 um at 0.35 m/s), s
 _VINYL_SCAN_S = 8e-6            # scanning loss of the stylus tip (Gaussian sigma), s
 _CLICK_N, _CLICK_LEAD = 2048, 256    # samples per click, samples before the top of its bump
+
+
+def _folded(a_db) -> np.ndarray:
+    """Click levels under the loudest one: a level over it is folded back below it, so that the loud ones do
+    not pile up at the top."""
+    return np.clip(_VINYL_TOP_DB - np.abs(_VINYL_TOP_DB - np.asarray(a_db, dtype=np.float64)), 3.0, None)
 
 
 def _clicks(buf: np.ndarray, play, post, t, a_db, tau, lean, lip, theta, sign) -> None:
@@ -1453,7 +1460,7 @@ def _vinyl(c: _Ctx) -> np.ndarray:
     size = 0.7 * (a_db - _VINYL_TICK_DB) / 6.0 + 0.6 * r.standard_normal(k)
     size[k1:] -= 0.5
     tau = np.clip(_VINYL_TICK_S * 2.0 ** size, 12e-6, 320e-6)
-    a_db = np.clip(_VINYL_TOP_DB - np.abs(_VINYL_TOP_DB - a_db), 3.0, None)    # folded at the top: no pile-up
+    a_db = _folded(a_db)
     lean, lip = r.uniform(0.04, 0.96, k), np.maximum(r.uniform(-0.8, 0.8, k), 0.0)
     theta, sign = r.normal(math.pi / 4.0, 0.9, k), r.choice((-1.0, 1.0), k)
     _clicks(crack, play, post, t[on], a_db[on] + trim, tau[on], lean[on], lip[on], theta[on], sign[on])
@@ -1465,7 +1472,7 @@ def _vinyl(c: _Ctx) -> np.ndarray:
         ang = r.uniform(0.0, rev)
         tt = (ang + np.arange(nrev) * rev + r.normal(0.0, 0.0003, nrev)) % dur
         lv = 11.0 + 10.0 * wear + r.uniform(-2.0, 2.0) + r.normal(0.0, 1.5, nrev)
-        _clicks(crack, play, post, tt, np.minimum(lv, _VINYL_TOP_DB) + trim, one * r.uniform(45e-6, 130e-6),
+        _clicks(crack, play, post, tt, _folded(lv) + trim, one * r.uniform(45e-6, 130e-6),
                 one * r.uniform(0.2, 0.8), one * r.uniform(0.3, 0.9), one * r.normal(math.pi / 4.0, 0.6),
                 one * r.choice((-1.0, 1.0)))
         c.note("scratch_%d" % int(1000 * ang), tt)

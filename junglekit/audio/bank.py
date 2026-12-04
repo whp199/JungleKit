@@ -13,13 +13,14 @@ names its sound for good. That makes three things cheap:
 
 * a memory cache with a byte budget, so repeated phrases are rendered once;
 * an optional disk cache under ``$XDG_CACHE_HOME/junglekit/bank`` for expensive, reusable sounds
-  (``persist=True``), capped in size, written atomically, safe to delete at any time;
+  (``persist=True``), capped in size (pruned when a bank starts and when it closes), written
+  atomically, safe to delete at any time;
 * building ahead of time in forked worker processes, off the audio process.
 
 The code behind a builder is the file of its module together with the file of every module of this
 package that it imports, directly or through another module. An edit to an instrument therefore
 gives its sounds new keys by itself, and a cached sound never comes from other code than the code
-that would build it now.
+that would build it now. The versions of NumPy and Python are part of every key as well.
 
 A builder returns a mono ``(n,)`` or stereo ``(2, n)`` array, or a dict whose values are arrays or
 JSON-able metadata (for example a break with its slice points). Floating-point arrays come back as
@@ -32,7 +33,8 @@ the queue so that it is there for a later one.
 
 The workers are looked after. One that dies, is stopped for long or does not come back from a job
 is replaced, and its job goes to another worker; a sound is given up only when two workers have
-died or hung while they were building it.
+died or hung while they were building it. Workers that keep dying as fast as they are replaced
+(beyond one loss of the whole pool) are given up, and sounds are then built on demand.
 
 The ``Bank`` object is used from one thread only. Workers are forked in ``start()``; call it before
 the process starts any threads. (A replacement is forked later, from the thread that uses the
@@ -57,7 +59,7 @@ import time
 import traceback
 import warnings
 from collections import OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable
 
 import numpy as np
@@ -67,7 +69,12 @@ from .core import SR
 BANK_VERSION = 2                 # bump to throw away every cached sound by hand (the keys follow the code by themselves)
 BUILD_LIMIT_S = 120.0            # a worker that builds one sound for longer than this is replaced
 STOP_LIMIT_S = 5.0               # ... and so is a worker that has been stopped for this long
+PRUNE_KEEP_S = 600.0             # cache files written or read this recently stay when the cache is pruned:
+#                                  another program (the app beside an export) may be using them
 _PKG = __name__.rsplit(".", 1)[0]
+# NumPy does not promise the same random numbers or FFT results from one version to the next, nor
+# does Python its arithmetic: a cached sound belongs to the versions that built it.
+_RUNTIME = f"numpy {np.__version__}|python {sys.version_info[0]}.{sys.version_info[1]}"
 
 
 # ----------------------------------------------------------------------------- specs
@@ -95,6 +102,7 @@ class Spec:
     args: str          # canonical JSON of the keyword arguments
     key: str           # content hash
     persist: bool      # keep the render in the disk cache
+    code: str = field(default="", compare=False)    # fingerprint of the code behind the sound, as in the key
 
     def kwargs(self) -> dict:
         return json.loads(self.args)
@@ -110,15 +118,12 @@ def spec(fn: str, _persist: bool = False, **kw) -> Spec:
     The key covers the arguments and the code behind the builder. An argument that names another
     builder as ``"module:function"`` (``post`` treats the sound of another builder) brings the code
     of that builder into the key as well."""
-    mod, _, _name = fn.partition(":")
     args = json.dumps(kw, sort_keys=True, separators=(",", ":"), default=_jsonable)
-    code = _code(mod)[0]
-    for other in _named(kw):
-        code += "+" + _code(other)[0]
+    code = _fingerprint(fn.partition(":")[0], kw)
     h = hashlib.blake2b(digest_size=16)
-    h.update(f"{BANK_VERSION}|{SR}|{fn}|{code}|".encode())
+    h.update(f"{BANK_VERSION}|{SR}|{_RUNTIME}|{fn}|{code}|".encode())
     h.update(args.encode())
-    return Spec(fn, args, h.hexdigest(), bool(_persist))
+    return Spec(fn, args, h.hexdigest(), bool(_persist), code)
 
 
 def _resolve(fn: str):
@@ -128,10 +133,11 @@ def _resolve(fn: str):
 
 # ----------------------------------------------------------------------------- the code behind a builder
 
-# Modules that plan, mix and schedule but never shape a rendered sound. An edit to one of them leaves
-# every cached sound valid, so they stay out of the fingerprints even where a builder module imports
-# one (``post`` imports this module to fetch the sound it treats).
-_NOT_SOUND = frozenset({"bank", "render", "engine", "composer", "parts", "tracks", "harmony", "stylebook", "styles"})
+# Modules that plan, mix and schedule never shape a rendered sound, and no instrument imports one but
+# this module itself: ``post`` imports it to fetch the sound it treats. An edit to the bank leaves
+# every cached sound valid, so it stays out of the fingerprints. Every other module that a builder
+# imports, whatever it is for, is part of the code behind its sounds.
+_NOT_SOUND = frozenset({"bank"})
 
 # Files that changed after this moment may differ from the code that this process (and the workers
 # forked from it) runs: the second of margin covers the modules that were imported just before this one.
@@ -140,15 +146,29 @@ _LOADED_NS = time.time_ns() - 1_000_000_000
 _SRC: dict[str, tuple | None] = {}       # module -> (file, time stamp, digest, imported names, is a package); None = no source file
 _CODE: dict[str, tuple[str, tuple]] = {}    # builder module -> (fingerprint, ((file, time stamp), ...))
 _NAMED: dict[str, str | None] = {}       # a string argument -> the builder module it names, None = it names none
-_SEEN: dict | None = None                # digest of a source file -> its import statements (see _import_statements)
+_SEEN: dict | None = None                # "parser version:digest of a source file" -> its import statements
 _SEEN_MAX = 400                          # file versions remembered there
+_PARSER = 2                              # version of the answers of _import_statements; others are not used
 _BUILDER_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _stamp(st: os.stat_result) -> int:
+    """When a file last changed. Its change time counts as well as its modification time: a copy that
+    keeps the modification time of an older file, or a utime(), can set the one back but not the other."""
+    return max(st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _read(path: str) -> tuple[bytes, int]:
     """A source file and its time stamp."""
     with open(path, "rb") as f:
-        return f.read(), os.fstat(f.fileno()).st_mtime_ns
+        return f.read(), _stamp(os.fstat(f.fileno()))
+
+
+def _statements(hit: Any) -> bool:
+    """Is a remembered answer of _import_statements of its shape: ``[[level, module, [name, ...]], ...]``?"""
+    return type(hit) is list and all(
+        type(st) is list and len(st) == 3 and type(st[0]) is int and st[0] >= 0 and type(st[1]) is str
+        and type(st[2]) is list and all(type(name) is str for name in st[2]) for st in hit)
 
 
 def _import_statements(src: bytes, digest: str) -> list:
@@ -157,15 +177,17 @@ def _import_statements(src: bytes, digest: str) -> list:
     The whole file is parsed and every block of statements is searched: an import can stand in any
     of them, and some builders import an instrument inside a function. That takes ten to thirty
     milliseconds per instrument, so the answer for the exact bytes of a file (``digest``) is kept
-    in a small file beside the sound cache, and a program that starts later reads it there."""
+    in a small file in the directory of the sound cache, and a program that starts later reads it
+    there. An answer of another version of this parser, or one of the wrong shape, is not used."""
     global _SEEN
+    tag = f"{_PARSER}:{digest}"
     if _SEEN is None:
         _SEEN = _seen_load()
-    hit = _SEEN.get(digest)
-    if not isinstance(hit, list):
+    hit = _SEEN.get(tag)
+    if not _statements(hit):
         _SEEN = {**_seen_load(), **_SEEN}     # another process (the one that forked this worker) may have it by now
-        hit = _SEEN.get(digest)
-    if isinstance(hit, list):
+        hit = _SEEN.get(tag)
+    if _statements(hit):
         return hit
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -185,7 +207,7 @@ def _import_statements(src: bytes, digest: str) -> list:
     found.sort()
     merged = _seen_load()
     merged.update(_SEEN)
-    merged[digest] = found
+    merged[tag] = found
     _SEEN = dict(list(merged.items())[-_SEEN_MAX:])
     path = _seen_path()
     tmp = f"{path}.{os.getpid()}.tmp"
@@ -203,7 +225,7 @@ def _import_statements(src: bytes, digest: str) -> list:
 
 
 def _seen_path() -> str:
-    return os.path.join(cache_dir(), "imports.json")
+    return os.path.join(_ACTIVE_DIR or cache_dir(), "imports.json")
 
 
 def _seen_load() -> dict:
@@ -234,21 +256,30 @@ def _imports(src: bytes, digest: str, pkg: str) -> tuple[str, ...]:
 def _scan(full: str) -> tuple | None:
     """What the source file of a module says, read without importing the module: where it is, its
     time stamp, a digest of its bytes and the names it imports. ``None`` for a module without a
-    source file (a module that a program has made up at run time, for one)."""
+    source file (a module that a program has made up at run time, for one).
+
+    A source file that cannot be read or parsed is said so on stderr and gets the time stamp -1:
+    the sounds behind it are then built but never kept on disk nor taken from there."""
     if full in _SRC:
         return _SRC[full]
     info = None
     try:
         found = importlib.util.find_spec(full)
         path = found.origin if found is not None and found.has_location else None
-        if path and path.endswith(".py"):
+    except Exception:
+        found = path = None   # not to be found: there is nothing to fingerprint
+    if path and path.endswith(".py"):
+        is_pkg = found.submodule_search_locations is not None
+        pkg = full if is_pkg else full.rpartition(".")[0]
+        src = b""
+        try:
             src, stamp = _read(path)
-            is_pkg = found.submodule_search_locations is not None
-            pkg = full if is_pkg else full.rpartition(".")[0]
             digest = hashlib.blake2b(src, digest_size=16)
             info = (path, stamp, digest.digest(), _imports(src, digest.hexdigest(), pkg), is_pkg)
-    except Exception:
-        info = None           # not to be found, not to be read or not Python: there is nothing to fingerprint
+        except Exception as exc:
+            print(f"bank: the imports of {path} are unknown ({exc!r}): its sounds stay off the disk cache",
+                  file=sys.stderr, flush=True)
+            info = (path, -1, hashlib.blake2b(src, digest_size=16).digest(), (), is_pkg)
     _SRC[full] = info
     return info
 
@@ -308,15 +339,29 @@ def _named(kw: dict) -> list[str]:
     return [mod for _, mod in sorted(out)]
 
 
+def _fingerprint(mod: str, kw: dict) -> str:
+    """Fingerprint of the code behind a sound: its builder's module and every builder that the
+    arguments name."""
+    code = _code(mod)[0]
+    for other in _named(kw):
+        code += "+" + _code(other)[0]
+    return code
+
+
 def _trusted(s: Spec) -> bool:
-    """May this process use the disk cache for a sound? Only while the files behind its key are the
-    ones the key was made from and are older than the code that this process runs. A module that
-    is edited under a running program would otherwise leave sounds of one version of the code under
-    the key of another."""
+    """May this process use the disk cache for a sound? Only while this process sees the code that
+    the key was made from (a worker forked before the key was made reads the files for itself, and
+    may find others), and while the files behind it are the ones it read and are older than the
+    code that this process runs. A module that is edited or installed under a running program
+    would otherwise leave sounds of one version of the code under the key of another."""
     try:
-        for mod in [s.fn.partition(":")[0]] + _named(s.kwargs()):
-            for path, stamp in _code(mod)[1]:
-                if stamp > _LOADED_NS or os.stat(path).st_mtime_ns != stamp:
+        kw = s.kwargs()
+        mod = s.fn.partition(":")[0]
+        if s.code and _fingerprint(mod, kw) != s.code:
+            return False
+        for name in [mod] + _named(kw):
+            for path, stamp in _code(name)[1]:
+                if stamp > _LOADED_NS or _stamp(os.stat(path)) != stamp:
                     return False
     except Exception:
         return False
@@ -456,8 +501,10 @@ def _disk_save(directory: str, key: str, value: Any) -> None:
             pass
 
 
-def prune(directory: str | None = None, limit_mb: float = 1024.0) -> int:
-    """Delete least-recently-used cache files until the directory fits ``limit_mb``. Returns bytes freed."""
+def prune(directory: str | None = None, limit_mb: float = 1024.0, keep_s: float = 0.0) -> int:
+    """Delete least-recently-used cache files until the directory fits ``limit_mb``, and temporary
+    files left behind ten minutes ago or earlier. Files written or read in the last ``keep_s``
+    seconds stay whatever the size: another program may be using them. Returns bytes freed."""
     directory = directory or cache_dir()
     try:
         entries = [(e.stat().st_mtime, e.stat().st_size, e.path) for e in os.scandir(directory)
@@ -468,10 +515,10 @@ def prune(directory: str | None = None, limit_mb: float = 1024.0) -> int:
     freed = 0
     now = time.time()
     for mtime, size, path in sorted(entries):
+        if now - mtime < keep_s:
+            break                           # this one and every later one are in use
         stale_tmp = path.endswith(".tmp") and now - mtime > 600.0
         if total <= limit_mb * 1e6 and not stale_tmp:
-            if not path.endswith(".tmp"):
-                break
             continue
         try:
             os.unlink(path)
@@ -485,16 +532,18 @@ def prune(directory: str | None = None, limit_mb: float = 1024.0) -> int:
 # ----------------------------------------------------------------------------- workers
 
 # A bank and its workers talk over one socket pair per worker: pickled messages, each behind its
-# length in eight bytes. A job is (fn, args, key, persist), or None to end the worker. The worker
-# answers twice: (key, None, None, False) as soon as it starts on the job, and then the reply,
-# (key, True, value, was it built) or (key, False, what went wrong, False). The bank reads all of
-# this piece by piece without ever blocking, so that a worker which is stopped or dies in the
-# middle of a reply holds nobody up. The first answer tells it whose doing a death was: a worker
-# that goes before it has started on a sound was not killed by that sound.
+# length in eight bytes. A job is (fn, args, key, persist, code), or None to end the worker; code
+# is the fingerprint of the code that the key was made from. The worker answers twice: (key, None,
+# None, False) as soon as it starts on the job, and then the reply, (key, True, value, was it
+# built) or (key, False, what went wrong, False). The bank reads all of this piece by piece without
+# ever blocking, so that a worker which is stopped or dies in the middle of a reply holds nobody
+# up. The first answer tells it whose doing a death was: a worker that goes before it has started
+# on a sound was not killed by that sound.
 
 _MORE = object()        # a reply is on its way
 _GONE = object()        # the worker has closed its end
-_GIVE_UP = 6            # workers lost in a row before the bank stops replacing them
+_GIVE_UP = 6            # workers lost in a row, beyond one loss of the whole pool, before the bank stops replacing them
+_FORMER: list = []      # text streams that a worker inherited (see _own_stdio)
 
 
 def _frame(obj: Any) -> bytes:
@@ -570,6 +619,22 @@ def _close_fds(keep: set) -> None:
         os.close(null)
 
 
+def _own_stdio() -> None:
+    """Give a freshly forked worker text streams of its own on descriptors 1 and 2. Another thread
+    of the parent may have held the lock of ``sys.stdout`` or ``sys.stderr`` at the moment of the
+    fork; nobody would ever release it in the worker, and its first warning would hang it. The
+    inherited streams are kept as they are: closing one would flush it, which takes the same lock."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        old = getattr(sys, name, None)
+        _FORMER.append(old)
+        try:
+            new = open(fd, "w", buffering=1, closefd=False, encoding=getattr(old, "encoding", None) or "utf-8",
+                       errors=getattr(old, "errors", None) or "backslashreplace")
+        except (OSError, ValueError):
+            continue
+        setattr(sys, name, new)
+
+
 def _worker_main(sock, directory: str, ppid: int) -> None:
     global _ACTIVE_DIR
     _ACTIVE_DIR = directory
@@ -609,14 +674,14 @@ def _worker_main(sock, directory: str, ppid: int) -> None:
             return
         if job is None:
             return
-        fn, args, key, persist = job
+        fn, args, key, persist, code = job
         try:
             sock.sendall(_frame((key, None, None, False)))      # the job is here and begun
         except OSError:
             return
         began[0] = (time.monotonic(), still[0])
         try:
-            value, built = _obtain(Spec(fn, args, key, persist), directory)
+            value, built = _obtain(Spec(fn, args, key, persist, code), directory)
             data = pickle.dumps((key, True, value, built), protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
             text = f"{fn} {args[:200]}\n{traceback.format_exc()}"
@@ -679,11 +744,13 @@ class Bank:
         self._deaths: dict[str, int] = {}    # workers that a sound has cost so far
         self._zombies: list[int] = []        # killed workers that are still to be reaped
         self._bad = 0                        # workers lost in a row, with no finished job in between
+        self._size = 0                       # workers of the pool as ``start`` forked it
         self._lost_at = 0.0
         self._spawn_at = 0.0                 # no replacement is forked before this time
         self._watched = 0.0                  # last look at the worker processes: time, and CPU time used by then
         self._cpu = 0.0
         self._started = False                # ``start`` has forked workers
+        self._pruned = False                 # ``start`` has pruned the disk cache
         self._closed = False
         self._pid = os.getpid()
         global _ACTIVE, _ACTIVE_DIR
@@ -697,17 +764,27 @@ class Bank:
 
     # -- lifecycle
     def start(self) -> "Bank":
-        """Fork the worker processes (call before starting threads). Safe to call twice."""
+        """Prune the disk cache and fork the worker processes (call before starting threads). Safe to
+        call twice. A program that ends without ``close()`` does not prune; the next one does."""
+        if not self._pruned:
+            self._pruned = True
+            self._prune()
         if self._workers or self.n_workers <= 0:
             return self
         self._closed = False
         for _ in range(self.n_workers):
             if not self._spawn():
                 break
-        self.n_workers = len(self._workers)
+        self.n_workers = self._size = len(self._workers)
         self._started = bool(self._workers)
         self._watched, self._cpu = time.monotonic(), time.process_time()
         return self
+
+    def _prune(self) -> None:
+        try:
+            prune(self.directory, self.disk_limit_mb, PRUNE_KEEP_S)
+        except Exception:
+            pass
 
     def _spawn(self) -> bool:
         """Fork one worker; False when the system does not let us.
@@ -733,6 +810,7 @@ class Bank:
         if pid == 0:
             code = 0
             try:
+                _own_stdio()
                 self.mem.clear()                     # the parent's sounds are not this process's to keep alive
                 if self.in_worker is not None:
                     try:
@@ -804,10 +882,7 @@ class Bank:
                 time.sleep(0.005)
         self._zombies.clear()
         self._forget_requests()
-        try:
-            prune(self.directory, self.disk_limit_mb)
-        except Exception:
-            pass
+        self._prune()
 
     def pids(self) -> list[int]:
         """Process ids of the workers that are there now."""
@@ -864,18 +939,22 @@ class Bank:
     # -- background building
     def request(self, specs: Iterable[Spec], front: bool = False, soon: bool = False) -> None:
         """Queue sounds for the workers. No-op for cached, failed or already queued sounds, and
-        when there are no workers (those are built on demand by ``get``).
+        when there are no workers (those are built on demand by ``get``). A sound in memory that
+        is asked for again counts as used: the bars to come need it, so it is not the next one
+        that the memory budget throws out.
 
         There are two levels. Sounds asked for with ``soon`` (the bars that play next) are built
         before all others, in the order of asking; asking again with ``soon`` moves a sound up
         from the lower level. ``front`` puts sounds before everything else: a bar is waiting.
         """
-        if not self._staffed():
-            return
+        staffed = self._staffed()
         first = []
         for s in specs:
             key = s.key
-            if key in self.mem or key in self.failed or key in self._running:
+            if key in self.mem:
+                self.mem.move_to_end(key)
+                continue
+            if not staffed or key in self.failed or key in self._running:
                 continue
             mine = self._pending.get(key)
             if mine is None:
@@ -894,6 +973,8 @@ class Bank:
             else:
                 continue
             first.append(mine)
+        if not staffed:
+            return
         if front:
             self._queue.extendleft(reversed(first))
         else:
@@ -950,6 +1031,8 @@ class Bank:
         """Collect finished renders, hand queued jobs to idle workers and look after the workers.
         Waits up to ``timeout`` seconds for a render while any is expected."""
         if not self._staffed():
+            if self._zombies:
+                self._reap()                # workers that were given up
             return
         now = time.monotonic()
         self._refill(now)
@@ -1044,7 +1127,7 @@ class Bank:
             s = self._next()
             if s is None:
                 return
-            if _post(w.sock, _frame((s.fn, s.args, s.key, s.persist))):
+            if _post(w.sock, _frame((s.fn, s.args, s.key, s.persist, s.code))):
                 w.job, w.since, w.began = s, now, False
                 self._running[s.key] = w
             else:
@@ -1068,13 +1151,7 @@ class Bank:
                 w.since += still
                 if w.stopped:
                     w.stopped += still
-        for pid in list(self._zombies):
-            try:
-                if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                    continue
-            except OSError:
-                pass
-            self._zombies.remove(pid)
+        self._reap()
         flags = os.WNOHANG | getattr(os, "WUNTRACED", 0) | getattr(os, "WCONTINUED", 0)
         for w in list(self._workers):
             try:
@@ -1095,6 +1172,16 @@ class Bank:
                     self._lose(w, "was stopped", blame=False)
             elif w.job is not None and now - w.since > BUILD_LIMIT_S + 10.0:
                 self._lose(w, "did not come back from a job")
+
+    def _reap(self) -> None:
+        """Wait for the killed workers that are gone by now, without blocking."""
+        for pid in list(self._zombies):
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    continue
+            except OSError:
+                pass
+            self._zombies.remove(pid)
 
     def _lose(self, w: _Worker, why: str, reaped: bool = False, blame: bool = True) -> None:
         """Take a worker off the books and kill it if it is still there. Its job goes back to the
@@ -1135,13 +1222,16 @@ class Bank:
 
     def _after_loss(self, now: float) -> None:
         """Decide when the next replacement may be forked: at once after a single loss, with growing
-        pauses when losses follow each other, and not at all after too many in a row."""
+        pauses when losses follow each other, and not at all after too many in a row. The loss of
+        the whole pool at once (the system ran short of memory, or was suspended) is allowed for:
+        only the losses beyond as many as the pool had workers count."""
         if now - self._lost_at > 60.0:
             self._bad = 0
         self._lost_at = now
         self._bad += 1
-        if self._bad < _GIVE_UP:
-            self._spawn_at = now + (0.0 if self._bad <= 1 else min(30.0, 0.25 * 2.0 ** (self._bad - 2)))
+        extra = self._bad - self._size
+        if extra < _GIVE_UP:
+            self._spawn_at = now + (0.0 if extra <= 1 else min(30.0, 0.25 * 2.0 ** (extra - 2)))
             return
         self._bad = 0
         self.n_workers = len(self._workers)
@@ -1150,6 +1240,7 @@ class Bank:
         else:
             self._say("bank: workers keep dying: sounds are built on demand from now on")
             self._forget_requests()
+            self._reap()                    # the rest are reaped by ``pump``
 
     def _refill(self, now: float) -> None:
         """Fork replacements for lost workers."""

@@ -9,6 +9,7 @@ Run with: python3 -I tests/audio_check.py
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import importlib
 import inspect
@@ -45,6 +46,7 @@ import junglekit.audio
 from junglekit import telemetry
 from junglekit.audio import bank as bank_mod
 from junglekit.audio import breakbeat, styles
+from junglekit.audio import composer as composer_mod
 from junglekit.audio import engine as engine_mod
 from junglekit.audio.bank import Bank, Spec, spec
 from junglekit.audio.composer import Composer
@@ -406,7 +408,38 @@ def test_bank() -> None:
         pool.close()
         inline.close()
     assert len(log) == 3 and "no such drum" in log[2]
-    _ok("bank: keys follow the arguments, persistent sounds come back from disk, failed builders yield None")
+
+    # the keys hold the versions of NumPy and Python
+    runtime, bank_mod._RUNTIME = bank_mod._RUNTIME, "numpy 0.0|python 0.0"
+    try:
+        assert spec(f"{BUILDERS}:tone", _persist=True, hz=220.0, seconds=0.25).key != tone.key, \
+            "a sound's key does not follow the versions of NumPy and Python"
+    finally:
+        bank_mod._RUNTIME = runtime
+
+    # a sound in memory that is asked for again is in use: the memory budget throws out others first
+    shelf = Bank(directory=directory)
+    tones = [spec(f"{BUILDERS}:tone", hz=110.0 * k, seconds=0.1) for k in (1, 2, 3)]
+    for s in tones:
+        shelf.get(s)
+    shelf.request([tones[0]])
+    shelf.limit_memory(2.5 * bank_mod.nbytes(shelf.mem[tones[0].key]) / 1e6)
+    assert [s.key in shelf.mem for s in tones] == [True, False, True], "a sound asked for again went first"
+    shelf.close()
+
+    # a bank that starts prunes the disk cache to its size, but leaves alone what was written or read lately
+    pruned = Path(_TMP.name) / "bank_pruned"
+    pruned.mkdir()
+    for name, age in (("old.npy", 7200.0), ("lately.npy", 60.0), ("left.tmp", 900.0), ("busy.tmp", 30.0)):
+        (pruned / name).write_bytes(bytes(400_000))
+        os.utime(pruned / name, (time.time() - age, time.time() - age))
+    starting = Bank(directory=str(pruned), disk_limit_mb=0.5).start()
+    assert sorted(os.listdir(pruned)) == ["busy.tmp", "lately.npy"], f"at the start: {sorted(os.listdir(pruned))}"
+    starting.close()
+    assert sorted(os.listdir(pruned)) == ["busy.tmp", "lately.npy"], f"pruned at the end: {sorted(os.listdir(pruned))}"
+    _ok("bank: keys follow the arguments and the versions of NumPy and Python, persistent sounds come back from "
+        "disk, failed builders yield None, a sound asked for again is kept, the disk cache is pruned at the start "
+        "and the end but not of what was used lately")
 
 
 def test_bank_workers() -> None:
@@ -595,10 +628,117 @@ def test_bank_workers() -> None:
         f"workers fails, one whose worker was killed before it began or whose builders were stopped does not")
 
 
-def _job_key(root: str, directory: str) -> tuple:
-    """In a process that has not seen the package ``jk_sounds`` yet: the key of one of its sounds,
-    the sound, and whether it had to be built."""
+def test_bank_pool_loss() -> None:
+    """Every worker lost at once (the system ran out of memory, say) costs a new pool, not the workers
+    for the rest of the session; a pool that keeps dying is given up in the end, and its dead are reaped."""
+    if not HAVE_FORK:
+        print("  [skip] bank pool loss: this platform cannot fork workers", flush=True)
+        return
+    _register_builders()
+    log: list[str] = []
+    size = 6
+    pool = Bank(workers=size, directory=str(Path(_TMP.name) / "bank_check"), log=log.append).start()
+    killed: set[int] = set()
+
+    def kill_all() -> None:
+        for pid in pool.pids():
+            os.kill(pid, signal.SIGKILL)
+            killed.add(pid)
+
+    try:
+        assert len(pool.pids()) == size
+        t0 = time.monotonic()
+        kill_all()
+        _until(lambda: len(pool.pids()) == size and not set(pool.pids()) & killed, 10.0,
+               f"a pool of {size} that was lost once is not replaced in full", pool.pump)
+        back = time.monotonic() - t0
+        assert pool.n_workers == size and not any("keep dying" in line for line in log), log
+        sound = spec(f"{BUILDERS}:slow", seconds=0.0, level=0.5)
+        pool.request([sound])
+        pool.wait_all()
+        assert pool.ready(sound) and pool.build_seconds == 0.0, "the new pool does not build"
+        lost = pool.lost
+
+        def again() -> None:
+            kill_all()
+            pool.pump(0.05)
+
+        _until(lambda: not pool._staffed(), 20.0, "a pool that keeps dying is never given up", again)
+        assert "built on demand" in log[-1], log[-3:]
+        _until(lambda: not any(map(_alive, killed)), 5.0, "the workers that were given up are not reaped", pool.pump)
+    finally:
+        pool.close()
+    _ok(f"bank pool loss: {size} workers killed at once were all replaced in {back:.2f} s and built the next "
+        f"sound; a pool that kept dying was given up after {pool.lost - lost} more losses, its dead reaped")
+
+
+def _build_noisy(level: float) -> np.ndarray:
+    """A sound whose builder has something to say on stderr."""
+    print("a word from a builder", file=sys.stderr)
+    return np.full((2, 480), level, dtype=np.float32)
+
+
+def _job_held_stderr() -> tuple:
+    """A worker forked while another thread is held up in a write to stderr (and holds the stream's
+    lock), then given a sound whose builder writes to stderr: is the sound built, and is it heard?"""
+    sys.modules[BUILDERS].noisy = _build_noisy
+    read, write = os.pipe()
+    keep = os.dup(2)
+    os.dup2(write, 2)
+    os.close(write)
+    heard: list[bytes] = []
+
+    def drain() -> None:
+        while chunk := os.read(read, 1 << 16):
+            heard.append(chunk)
+
+    try:
+        writer = threading.Thread(target=lambda: sys.stderr.write("-" * 1_000_000), daemon=True)
+        writer.start()
+        time.sleep(0.3)                     # the pipe is full: the writer waits, the lock held
+        assert writer.is_alive()
+        pool = Bank(workers=1, directory=str(Path(_TMP.name) / "bank_check")).start()
+        drainer = threading.Thread(target=drain, daemon=True)
+        drainer.start()
+        try:
+            noisy = spec(f"{BUILDERS}:noisy", level=0.5)
+            pool.request([noisy])
+            _until(lambda: pool.ready(noisy), 10.0, "a worker forked while stderr was busy hangs on its first word",
+                   pool.pump)
+        finally:
+            pool.close()
+    finally:
+        os.dup2(keep, 2)
+        os.close(keep)
+    drainer.join(5.0)                       # the pipe's last writer is gone: the drain reads to its end
+    return True, b"a word from a builder" in b"".join(heard)
+
+
+def test_bank_stdio() -> None:
+    if not HAVE_FORK:
+        print("  [skip] bank stdio: this platform cannot fork workers", flush=True)
+        return
+    _register_builders()
+    built, heard = _farm([("worker forked while stderr was busy", _job_held_stderr, ())], 1, 60.0)[0]
+    assert built and heard, "a builder's word on stderr is lost"
+    _ok("bank stdio: a worker forked while another thread held stderr builds its sound, and its builder is heard")
+
+
+def _job_key(root: str, directory: str, edit=None) -> tuple:
+    """In a program that starts now and has not seen the package ``jk_sounds`` yet: the key of one of
+    its sounds, the sound, and whether it had to be built. ``edit`` (file name, text) replaces a file of
+    the package once the program runs, the way an install does: written beside it, given the time stamp
+    of an hour before and moved over it."""
     sys.path.insert(0, root)
+    bank_mod._LOADED_NS = time.time_ns()
+    if edit is not None:
+        time.sleep(0.05)                    # beyond the grain of the file system's clock
+        target = Path(root) / "jk_sounds" / edit[0]
+        beside = target.with_suffix(".new")
+        beside.write_text(edit[1])
+        older = target.stat().st_mtime_ns - 3600 * 10 ** 9
+        os.utime(beside, ns=(older, older))
+        os.replace(beside, target)
     s = spec("jk_sounds.voice:tone", _persist=True, hz=220.0)
     bank = Bank(directory=directory)
     try:
@@ -661,8 +801,8 @@ def test_code_keys() -> None:
         (package / name).write_text(text)
         os.utime(package / name, (born + age, born + age))
 
-    def sound() -> tuple:
-        return _farm([("sound of an edited package", _job_key, (str(root), directory))], 1, 60.0)[0]
+    def sound(edit=None) -> tuple:
+        return _farm([("sound of an edited package", _job_key, (str(root), directory, edit))], 1, 60.0)[0]
 
     write("__init__.py", "", 0.0)
     write("voice.py", "import numpy as np\n\n\ndef tone(hz):\n    from .shape import level\n"
@@ -677,14 +817,108 @@ def test_code_keys() -> None:
     assert edited[0] != key and edited[1:] == (0.5, 1), "a sound came from the cache of older code"
     write("notes.py", "TEXT = 'two'\n", 1200.0)
     assert sound() == (edited[0], 0.5, 0), "an edit to a module that the builder does not use cost a build"
-    # an edit while the program runs (just now): the sounds are built from what is loaded and not kept
-    write("deep.py", "LEVEL = 0.75\n", 3600.0)
-    fresh = sound()
+    # a file replaced while the program runs, with the time stamp of an older copy: the sound is built from
+    # what is there and not kept; the next program keeps it
+    fresh = sound(("deep.py", "LEVEL = 0.75\n"))
     assert fresh[0] not in (key, edited[0]) and fresh[1:] == (0.75, 1), fresh
-    assert sound() == fresh and not [name for name in os.listdir(directory) if name.startswith(fresh[0])], \
-        "a sound of code that was edited under the running program went into the cache"
+    assert not [name for name in os.listdir(directory) if name.startswith(fresh[0])], \
+        "a sound of code that was replaced under the running program went into the cache"
+    assert sound() == fresh and sound() == (fresh[0], 0.75, 0), "the next program does not keep the sound"
+
+    # a worker that sees other code than the key was made from (it read the files after a replace) builds
+    # the sound but keeps it off the disk; with the key's code it keeps it
+    _register_builders()
+    pool = Bank(workers=1, directory=directory).start()
+    try:
+        right = spec(f"{BUILDERS}:tone", _persist=True, hz=330.0, seconds=0.1)
+        other = dataclasses.replace(spec(f"{BUILDERS}:tone", _persist=True, hz=660.0, seconds=0.1), code="v-other")
+        pool.request([right, other])
+        pool.wait_all()
+        assert pool.ready(other) and pool.ready(right) and pool.build_seconds == 0.0
+        assert os.path.exists(os.path.join(directory, right.key + ".npy")), "a worker does not keep a sound"
+        assert not os.path.exists(os.path.join(directory, other.key + ".npy")), \
+            "a worker kept a sound of other code than its key's"
+    finally:
+        pool.close()
+
+    # a wrong imports.json (the parse of each file's imports, kept between programs) does not change a key
+    keys, kept, elsewhere = _farm([("keys under a wrong imports.json", _job_imports, (directory,))], 1, 60.0)[0]
+    assert len(set(keys)) == 1, f"a wrong entry in imports.json changes the key of a break: {keys}"
+    assert kept and not elsewhere, "imports.json is not kept beside the sounds of the bank in use"
+    # a builder whose source cannot be read when it is fingerprinted: its sounds are built, but kept off the disk
+    fp, built, saved, said = _farm([("an unreadable builder", _job_unreadable, (directory,))], 1, 60.0)[0]
+    assert not fp.startswith("v") and built and not saved, \
+        f"a builder whose source could not be read: fingerprint {fp!r}, built {built}, kept on disk {saved}"
+    assert "fx.py" in said, f"the bank does not say that it could not read fx.py: {said!r}"
+
+    # Only the bank itself stays out of the fingerprints: with nothing left out, no module that makes or
+    # treats sounds reaches one that plans, mixes or schedules, but the bank (``post`` fetches through it).
+    planning = {"bank", "render", "engine", "composer", "parts", "tracks", "harmony", "stylebook", "styles"}
+    assert bank_mod._NOT_SOUND == {"bank"}, f"the fingerprints leave out {sorted(bank_mod._NOT_SOUND)}"
+    left_out, bank_mod._NOT_SOUND = bank_mod._NOT_SOUND, frozenset()
+    try:
+        for memo in memos:
+            memo.clear()
+        for module in pkgutil.iter_modules(junglekit.audio.__path__):
+            if module.name not in planning:
+                reached = {Path(path).stem for path, _ in bank_mod._code(module.name)[1]} & planning
+                assert reached <= {"bank"}, f"the sounds of {module.name} would follow {sorted(reached)}"
+    finally:
+        bank_mod._NOT_SOUND = left_out
+        for memo in memos:
+            memo.clear()
     _ok(f"code keys: a sound's key follows its builder's file and the files that one imports (also inside "
-        f"functions and through other modules), not {', '.join(planners)}; an edited instrument is built anew")
+        f"functions and through other modules), not {', '.join(planners)}; an edited instrument is built anew, "
+        f"one replaced under a running program (older time stamp kept) or seen otherwise by a worker is not kept; "
+        f"{len(keys) - 1} wrong imports.json leave the key as it is")
+
+
+def _job_imports(directory: str) -> tuple:
+    """In a program of its own, whose environment names another sound cache than its bank's: the key
+    of a break while imports.json says nothing, then each of a few wrong things, about breakbeat.py;
+    what the file holds for breakbeat.py at the end; and whether the other cache got the file."""
+    import hashlib
+    import json
+    elsewhere = os.path.join(directory, "environment")
+    os.environ["JUNGLEKIT_BANK_DIR"] = elsewhere
+    Bank(directory=directory)
+    path = Path(directory) / "imports.json"
+    digest = hashlib.blake2b(Path(breakbeat.__file__).read_bytes(), digest_size=16).hexdigest()
+    mine = f"{bank_mod._PARSER}:{digest}"
+    wrong = [{digest: [["a", "b", "c"]]}, {digest: []}, {mine: [["a", "b", "c"]]}, {mine: [[0, "kit"]]},
+             {mine: "kit"}, {mine: [[1, "kit", "cymbals"]]}, None]
+    keys = []
+    for entry in [{}] + wrong:
+        for memo in (bank_mod._SRC, bank_mod._CODE, bank_mod._NAMED):
+            memo.clear()
+        bank_mod._SEEN = None
+        path.write_bytes(b"\x00\xff not json" if entry is None else json.dumps(entry).encode())
+        keys.append(spec("breakbeat:render", name="a", bpm=166.0).key)
+    return keys, json.loads(path.read_text()).get(mine), os.path.exists(elsewhere)
+
+
+def _job_unreadable(directory: str) -> tuple:
+    """In a program of its own, where fx.py cannot be read when it is first fingerprinted: the fingerprint of
+    fx, whether a persistent sound of it is built, whether that sound went to the disk, and what the bank said."""
+    import contextlib
+    import io
+    Bank(directory=directory)
+    for memo in (bank_mod._SRC, bank_mod._CODE, bank_mod._NAMED):
+        memo.clear()
+    read = bank_mod._read
+
+    def failing(path):
+        if os.path.basename(path) == "fx.py":
+            raise PermissionError(13, "Permission denied", path)
+        return read(path)
+
+    bank_mod._read = failing
+    said = io.StringIO()
+    with contextlib.redirect_stderr(said):
+        s = spec("fx:echo_ir", _persist=True, delay=0.3)
+        sound = Bank(directory=directory).get(s)
+    saved = any(n.startswith(s.key) for n in os.listdir(directory))
+    return bank_mod._code("fx")[0], sound is not None, saved, said.getvalue()
 
 
 # ----------------------------------------------------------------------------- client surface
@@ -991,6 +1225,218 @@ def test_planning() -> None:
         f"tracks per set")
     _ok(f"plan controls: same seed same plan, {facts['first_titles']} first titles from 8 seeds, tempo holds, "
         f"style changes, fills, next track within {max(facts['waits'])} bars")
+
+
+# ----------------------------------------------------------------------------- the DJ
+
+def _job_mix_requests(sheets: dict) -> dict:
+    """'next' and the style key at any moment of a set, once or again before the first has shown: each brings its
+    new track within the promised bars, a second press never puts off what the first started, and a track whose
+    hand-over has begun is never thrown away."""
+    def follow(base: Composer, presses: dict, done) -> int | None:
+        """Bars from the first press until ``done(comp, marks)``, planned on a copy of ``base``."""
+        comp = copy.deepcopy(base, {id(base.bank): base.bank})
+        for n in range(2 * NEXT_BARS + 8):
+            if comp.bar in presses:
+                presses[comp.bar](comp)
+            last = comp.places[-1]
+            plan = comp.plan()
+            if not any(p is last for p in comp.places):
+                start = last.tin.g0 if last.tin is not None else last.g0
+                assert start > plan.bar, f"bar {plan.bar}: a track heard since bar {start} was thrown away"
+            if done(comp, plan.marks):
+                return n + 1
+        return None
+
+    waits, sooner = [], 0
+    for i, genre in enumerate(STYLE_ORDER):
+        base = Composer(seed=SEED + i, genre=genre, variant=i % 3, start=None, bank=_StubBank(sheets))
+        points, swapped = [24, 104], False
+        while base.bar < 400 and (points or not swapped):
+            m = base.plan().marks
+            # past the swap bar the new track is the one on screen, and "next" skips the track after it
+            t = base._trans_at(base.bar)
+            after_swap = t is not None and t.g0 + t.swap < base.bar < t.g0 + t.bars - 1
+            if points and base.bar == points[0]:
+                points.pop(0)
+            elif swapped or not after_swap:
+                continue
+            swapped = swapped or after_swap
+            g, index = base.bar, m.track_index
+            where = f"{genre}/{base.variant} bar {g}" + (" after a swap" if after_swap else "")
+
+            def newer(comp, marks):
+                return marks.track_index > index
+
+            once = follow(base, {g: lambda c: c.event("next")}, newer)
+            assert once is not None and once <= NEXT_BARS, f"{where}: 'next' showed a new track after {once} bars"
+            waits.append(once)
+            for k in (1, 4):
+                twice = follow(base, {g: lambda c: c.event("next"), g + k: lambda c: c.event("next")}, newer)
+                assert twice is not None and twice <= once, f"{where}: 'next' twice, {k} bars apart: {twice} > {once}"
+            targets = [STYLE_ORDER[(i + j) % len(STYLE_ORDER)] for j in (1, 2, 4)]
+
+            def arrived(comp, marks):
+                return comp._front(comp.bar - 1).tr.style.key == targets[-1]
+
+            def to(key):
+                return lambda c: c.set_genre(key, c.variant)
+
+            three = follow(base, {g + j: to(key) for j, key in enumerate(targets)}, arrived)
+            one = follow(base, {g + 2: to(targets[-1])}, arrived)
+            assert one is not None and three is not None and three <= one, \
+                f"{where}: the style key three times in three bars brings the style after {three} bars, once {one}"
+            sooner += three < one
+        assert swapped, f"{genre}: no hand-over in 400 bars"
+    return {"waits": (min(waits), max(waits)), "points": len(waits), "sooner": sooner}
+
+
+def _job_mix_draw(sheets: dict) -> dict:
+    """How the DJ picks a mixing recipe and where it happens, and the look-ahead that sounds are prepared from."""
+    rng = np.random.default_rng(SEED)
+    many, one = {"id": "many"}, {"id": "one"}
+
+    def share(options: list, want, n: int = 4000) -> float:
+        return sum(want(composer_mod._pick(rng, options)) for _ in range(n)) / n
+
+    # a recipe that fits many cues is picked no more often than one that fits a single cue at the same weight
+    both = [(1.0, many, 8 * k, 0, 1.0) for k in range(20)] + [(1.0, one, 64, 0, 1.0)]
+    got = share(both, lambda o: o[1] is many)
+    assert abs(got - 0.5) < 0.05, f"a recipe offered 20 times is picked {got:.0%} of the time against one offered once"
+    # each recipe weighs what its best option weighs, and its options are then drawn by their own weights
+    got = share([(0.5, many, 8, 0, 1.0), (0.2, many, 16, 0, 1.0), (1.0, one, 8, 0, 1.0)], lambda o: o[1] is many)
+    assert abs(got - 1.0 / 3.0) < 0.04, f"best options of 0.5 and 1.0: the first recipe is picked {got:.0%}"
+    got = share([(0.9, many, 8, 0, 1.0), (0.1, many, 16, 0, 1.0)], lambda o: o[2] == 8)
+    assert abs(got - 0.9) < 0.03, f"options of 0.9 and 0.1 within a recipe: the first is picked {got:.0%}"
+    # an option that leaves a hole in the set is taken only when nothing else is left
+    assert share([(0.05, many, 8, 0, 1.0), (5.0, one, 8, 0, 0.08)], lambda o: o[1] is one, 400) == 0.0
+    assert composer_mod._pick(rng, [(0.08, many, 8, 0, 0.08), (0.02, one, 8, 0, 0.02)])[4] < 1.0
+    # only a hand-over that leaves nothing but the two tracks' music up counts as one without a beat
+    beatless = {rec["id"] for rec in composer_mod.SB.DJ_TRANSITIONS if composer_mod._beatless(rec)}
+    assert beatless == {"ambient_wash_16"}, beatless
+
+    # every place a set picks from offers each recipe, out bar and cue once, and a clean option beats a hole
+    picks = []
+    real = composer_mod._pick
+
+    def record(gen, options):
+        out = real(gen, options)
+        picks.append(([(o[1]["id"], o[2], o[3], o[4]) for o in options], out[4]))
+        return out
+
+    composer_mod._pick = record
+    try:
+        for i, genre in enumerate(STYLE_ORDER):
+            comp = Composer(seed=SEED + i, genre=genre, variant=i % 3, start=None, bank=_StubBank(sheets))
+            for _ in range(480):
+                comp.plan()
+    finally:
+        composer_mod._pick = real
+    assert len(picks) >= 2 * len(STYLE_ORDER), len(picks)
+    for options, hole in picks:
+        assert len({o[:3] for o in options}) == len(options), f"an option offered twice: {options}"
+        assert hole >= 1.0 or all(o[3] < 1.0 for o in options), f"a hole was picked over a clean option: {options}"
+
+    # the bars the engine is about to play, as the look-ahead has them; asking plans nothing
+    comp = Composer(seed=SEED, genre="jungle", variant=1, start="drop", bank=_StubBank(sheets))
+    assert comp.upcoming(bars=2) == [] and not comp._ahead, "upcoming(bars=2) planned bars of its own"
+    for _ in range(12):
+        ahead = {sp.key for sp in comp.upcoming()}
+        near = [sp.key for sp in comp.upcoming(bars=2)]
+        want = list(dict.fromkeys(sp.key for g in (comp.bar, comp.bar + 1) for sp in comp._ahead[g][1]
+                                  if isinstance(sp, Spec)))
+        assert near == want and set(near) <= ahead, (near, want)
+        comp.plan()
+    return {"picks": len(picks)}
+
+
+def _job_mix_marks(sheets: dict) -> dict:
+    """The pads of two tracks in keys a note apart in a hand-over without a beat, and the marks of the bars in
+    which a hand-over holds the drums out."""
+    washes = held_out = breakdowns = 0
+    for genre in STYLE_ORDER:
+        for seed in (6, 26):
+            comp = Composer(seed=seed, genre=genre, variant=0, start=None, bank=_StubBank(sheets))
+            done = False
+            while comp.bar < 320 and not done:
+                plan = comp.plan()
+                m, g = plan.marks, plan.bar
+                front = m.track_index % 2
+                if m.mix_title and max(plan.buses[(front, "breaks")].gain + plan.buses[(front, "kick")].gain) < 0.25:
+                    held_out += 1
+                    assert not m.is_drop, f"{genre} seed {seed} bar {g}: a drop while a mix holds out the drums"
+                    breakdowns += m.is_breakdown
+                t = comp._trans_at(g)
+                if t is None or t.rec["id"] != "ambient_wash_16" or t.dist == 0:
+                    continue
+                new = next(p for p in comp.places if p.tin is t).tr.index % 2
+                pad_in, pad_out = plan.buses[(new, "pad")].gain, plan.buses[(1 - new, "pad")].gain
+                i, where = g - t.g0, f"{genre} seed {seed}, wash bar {g - t.g0 + 1}"
+                washes += i == 0
+                done = i == t.bars - 1
+                # the pads change hands over the bar before the swap, and the new one is up from the swap on
+                assert i >= t.swap - 1 or max(pad_in) == 0.0, f"{where}: the new pad is in at {pad_in}"
+                assert i < t.swap or max(pad_out) == 0.0, f"{where}: the old pad is still up at {pad_out}"
+                assert i != t.swap or pad_in[0] >= 0.25, f"{where}: the new pad starts the swap bar at {pad_in}"
+    assert washes > 0 and held_out > 0 and breakdowns > 0, (washes, held_out, breakdowns)
+    return {"washes": washes, "held_out": held_out, "breakdowns": breakdowns}
+
+
+def test_dj_model() -> None:
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    jobs = [("mix requests", _job_mix_requests, (sheets,)), ("mix draw", _job_mix_draw, (sheets,)),
+            ("mix marks", _job_mix_marks, (sheets,))]
+    requests, draw, marks = _farm(jobs, max(2, min(3, CPUS - 2)), 240.0)
+    _ok(f"mix requests: 'next' at {requests['points']} points of 6 sets, after a swap too, shows a new track within "
+        f"{requests['waits'][0]}..{requests['waits'][1]} bars; pressed twice never later; the style key three "
+        f"times never later than once ({requests['sooner']} sooner)")
+    _ok(f"mix draw: recipes by their best option, holes as a last resort, each option once in {draw['picks']} "
+        f"picks, look-ahead of the next two bars")
+    _ok(f"mix marks: {marks['washes']} washes a note apart hand their pads over in the bar before the swap; no "
+        f"drop in {marks['held_out']} mixed bars without drums, {marks['breakdowns']} shown as a breakdown")
+
+
+def _job_break_centre(names: tuple) -> dict:
+    """Per break: the left/right balance (dB) of its kick-only and of its snare-only hits, 100 Hz - 10 kHz."""
+    specs = {name: spec("breakbeat:render", _persist=True, name=name, bpm=166.0, seed=0, take=0) for name in names}
+    bank = Bank(workers=default_workers()).start()
+    try:
+        bank.request(specs.values())
+        bank.wait_all()
+        leans = {}
+        for name, s in specs.items():
+            sound = bank.get(s)
+            assert sound is not None, f"break {name!r} failed to build:\n" + "\n".join(bank.errors)
+            n = int(round(960.0 / sound["bpm"] * SR))             # the four bars without the ring-out
+            m = 1 << int(math.ceil(math.log2(n + 8192)))
+            f = np.fft.rfftfreq(m, 1.0 / SR)
+            band = np.clip((f - 88.0) / 24.0, 0.0, 1.0) * np.clip((11200.0 - f) / 2400.0, 0.0, 1.0)
+            x = np.fft.irfft(np.fft.rfft(np.asarray(sound["audio"], dtype=np.float64)[:, :n], m) * band, m)[:, :n]
+            kick, snare = np.asarray(sound["kick"]), np.asarray(sound["snare"])
+            lean = {}
+            for drum, mine, other, span in (("kick", kick, snare, 0.100), ("snare", snare, kick, 0.060)):
+                w = int(span * SR)
+                at = [int(sound["starts"][k]) + int(sound["pre"]) for k in range(len(mine))
+                      if mine[k] >= 0.6 and other[k] < 0.3]
+                e = np.array([np.sum(x[:, o:o + w] ** 2, axis=1) for o in at if o + w <= n])
+                assert len(e) >= 4, (name, drum, len(e))
+                lean[drum] = float(np.mean(10.0 * np.log10(e[:, 0] / e[:, 1])))
+            leans[name] = lean
+    finally:
+        bank.close()
+    return leans
+
+
+def test_break_centre() -> None:
+    # the room pair's left and right are independent noise, which can pull the body of every kick or snare of
+    # a break to one side; a break is recorded with the draw of that noise that keeps them in the middle
+    names = ("stairwell_stomp", "double_dutch", "drag_strip")
+    leans = _farm([("break centre", _job_break_centre, (names,))], 1, 240.0)[0]
+    for name, lean in leans.items():
+        for drum, db in lean.items():
+            assert abs(db) < 0.45, f"the {drum} hits of {name} lean {db:+.2f} dB to one side"
+    _ok("break centre: kick / snare hits " + ", ".join(f"{name} {lean['kick']:+.2f} / {lean['snare']:+.2f} dB"
+                                                       for name, lean in leans.items()))
 
 
 # ----------------------------------------------------------------------------- offline engine
@@ -1369,6 +1815,82 @@ def test_speed(clip: tuple) -> None:
     _ok(f"repeat render: sample-identical, {REFERENCE[4]:.0f} s in {best:.2f} s ({speed:.1f} times real time)")
 
 
+def _job_drop_landing() -> list:
+    """The performer's drop asked for so that it lands on the second bar of a two-bar bass phrase, and once on a
+    first bar, against the same set untouched -> [(bar it lands on, bass untouched, bass with the drop)]."""
+    bass = STEMS.index("bass")
+    bank = Bank(workers=0).start()
+
+    def run(bars: int, drop_at) -> list:
+        comp, renderer = Composer(seed=SEED, genre="jungle", variant=1, start="drop", bank=bank), Renderer(bank)
+        out = []
+        for bar in range(bars):
+            if bar == drop_at:
+                comp.fill("drop")
+            bank.request(comp.upcoming())
+            plan = comp.plan()
+            out.append((plan, renderer.render(plan).stems[bass]))
+        return out
+
+    try:
+        plain = run(12, None)
+        # a phrase is written in its first bar and goes on through the second
+        starts = [bar for bar, (plan, _) in enumerate(plain) if any(ev.stem == "bass" for ev in plan.events)]
+        first = next(bar for bar in starts if bar >= 3 and bar + 1 not in starts and bar + 2 in starts)
+        levels = []
+        for drop_at in (first, first + 1):
+            got = run(drop_at + 2, drop_at)
+            ends = [b1 for (_, stem), bus in got[drop_at][0].buses.items() if stem == "bass" for _, b1 in bus.mute]
+            assert ends and max(ends) >= 4.0, "the drop no longer shuts the bass up to the bar line"
+            levels.append((drop_at + 1, _db(_rms(plain[drop_at + 1][1])), _db(_rms(got[drop_at + 1][1]))))
+    finally:
+        bank.close()
+    return levels
+
+
+def _job_beds() -> dict:
+    """The five takes of the vinyl surface; the bed pieces and the drone of the first track of a Focus set whose
+    sub sits deep (planned with a stand-in break)."""
+    from junglekit.audio import atmos
+    crest = []
+    for take in range(5):
+        x = atmos.bed("vinyl", 16.0, seed=take).astype(np.float64)
+        crest.append(_db(np.abs(x).max()) - _db(_rms(x)))
+    lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
+    sheet = {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
+             "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
+    comp = Composer(seed=101, genre="atmospheric", variant=0, bank=_StubBank({"any": sheet}))
+    pieces, drones = [], []
+    for _ in range(240):
+        plan = comp.plan()
+        if plan.marks.track_index or plan.marks.mix_title:
+            break
+        for ev in plan.events:
+            kw = ev.src.kwargs()
+            if ev.src.fn == "atmos:bed" and ev.dur > 12.0:
+                pieces.append((kw["kind"], kw["seed"], round(ev.offset, 2)))
+            elif ev.src.fn == "bass:line" and kw["patch"] == "sub" and kw["macro"].get("decay") == 1.0 \
+                    and kw["notes"][0][2] <= 31:
+                drones.append(kw["macro"].get("tone"))
+    return {"crest": crest, "pieces": pieces, "drones": drones}
+
+
+def test_part_writing() -> None:
+    landing, beds = _farm([("drop landing", _job_drop_landing, ()), ("beds and drone", _job_beds, ())], 2, 240.0)
+    for bar, want, have in landing:
+        assert want > -40.0, f"bar {bar} of the untouched set has no bass line to hold the drop against"
+        assert abs(have - want) < 1.0, f"a drop lands on bar {bar}: bass {have:.1f} dBFS, without it {want:.1f} dBFS"
+    assert max(beds["crest"]) < 19.5, f"a vinyl take has a click {max(beds['crest']):.1f} dB over its RMS"
+    pieces = beds["pieces"]
+    assert len(pieces) >= 10 and len(set(pieces)) == len(pieces), f"a bed piece repeats take and point: {pieces}"
+    assert len({take for _, take, _ in pieces}) == 5, f"the bed pieces do not go through the five takes: {pieces}"
+    assert beds["drones"] and set(beds["drones"]) == {0.75}, f"the drone of a deep sub: tone {beds['drones']}"
+    _ok(f"part writing: a drop that lands in a bass phrase keeps it (bars {', '.join(str(x[0]) for x in landing)}: "
+        f"{', '.join(f'{x[2]:.1f}' for x in landing)} dBFS against {', '.join(f'{x[1]:.1f}' for x in landing)}), "
+        f"vinyl clicks at most {max(beds['crest']):.1f} dB over the surface, {len(pieces)} bed pieces through five "
+        f"takes without a repeat, the drone of a deep sub with its harmonics")
+
+
 # ----------------------------------------------------------------------------- the live engine in trouble
 
 def _job_underruns() -> dict:
@@ -1617,6 +2139,93 @@ def test_levels() -> None:
         f"{marks['blocks']} blocks on to the desk")
 
 
+# ----------------------------------------------------------------------------- bus edges and drum pulses
+
+class _Arrays:
+    """A bank for plans whose sounds are all arrays: nothing is ever asked of it."""
+
+    def get(self, spec, wait=True):
+        raise AssertionError(f"the renderer asked the bank for {spec}")
+
+
+def _bus_bars(bars: list) -> list[np.ndarray]:
+    """The pad stem of every bar of one bus, from (gain, events) per bar."""
+    from junglekit.audio.render import Bus
+    renderer = Renderer(_Arrays())
+    pad = STEMS.index("pad")
+    return [renderer.render(BarPlan(i, 160.0, events, buses={(0, "pad"): Bus(gain=gain)})).stems[pad].copy()
+            for i, (gain, events) in enumerate(bars)]
+
+
+def _steepest(x: np.ndarray) -> float:
+    return float(np.abs(np.diff(x, axis=-1)).max())
+
+
+def test_bus_edges() -> None:
+    t = np.arange(6 * SR) / SR                              # rings on past the bars below
+    tone = (0.3 * np.sin(2.0 * np.pi * 110.0 * t + 0.4)).astype(np.float32)
+    n = int(0.12 * SR)
+    noise = np.random.default_rng(SEED).standard_normal(n)
+    hit = (0.5 * noise * np.exp(-np.arange(n) / (0.02 * SR))).astype(np.float32)
+    held, edge = Ev("pad", 1.0, tone), int(0.003 * SR)
+    smooth = 3.0 * _steepest(tone)                          # the tone's own steepest step, and room for a 3 ms edge
+    on = ((1.0, 1.0), [])
+    whole = _bus_bars([((1.0, 1.0), [held]), on, on])
+
+    # a bus that opens on a bar line while its sound rings comes in over 3 ms, not in mid-wave
+    shut, opened, after = _bus_bars([((0.0, 0.0), [held]), on, on])
+    step = float(np.abs(opened[:, 0]).max())
+    assert not shut.any() and step < 0.01 and _steepest(opened) < smooth, f"the bus opens with a step of {step:.3f}"
+    assert np.array_equal(opened[:, edge:], whole[1][:, edge:]) and np.array_equal(after, whole[2]), "the edge lasts"
+    # ... while a hit on that bar line keeps its attack from the first sample
+    with_hit = _bus_bars([((0.0, 0.0), [held]), ((1.0, 1.0), [Ev("pad", 0.0, hit)])])[1]
+    alone = _bus_bars([((0.0, 0.0), []), ((1.0, 1.0), [Ev("pad", 0.0, hit)])])[1]
+    assert np.abs(alone).max() > 0.1 and np.abs(with_hit - opened - alone).max() < 1e-5, "a hit on the line is edged"
+    # a choke voice that goes on into the opening bar comes in the same way
+    voice = _bus_bars([((0.0, 0.0), [Ev("pad", 2.0, tone, choke=1)]), on])[1]
+    assert np.abs(voice[:, 0]).max() < 0.01 and _steepest(voice) < smooth, "a held voice opens with a click"
+    # a cut on the one fades out over 3 ms from where the bar before ended
+    cut, gone = _bus_bars([((1.0, 1.0), [held]), ((0.0, 0.0), []), ((0.0, 0.0), [])])[1:]
+    assert _steepest(np.concatenate([whole[0][:, -1:], cut], axis=1)) < smooth, "the cut is a step"
+    assert not cut[:, edge:].any() and not gone.any(), "the cut bus is still heard after 3 ms"
+    # bars that go on at the gain the bar before ended at are left alone
+    ramp = _bus_bars([((0.5, 0.7), [held]), ((0.7, 0.9), []), ((0.9, 0.9), [])])
+    assert _steepest(np.concatenate([ramp[0][:, -1:], ramp[1], ramp[2]], axis=1)) < smooth, "a ramp is edged"
+    assert np.abs(ramp[2] - 0.9 * whole[2]).max() < 1e-6, "a ramp is edged"
+    _ok(f"bus edges: an opening comes in from {step:.4f} over {edge} samples, a hit on its line is unchanged, "
+        f"a held voice and a cut get the same edge, a continuing ramp none")
+
+
+def test_drum_pulses() -> None:
+    from junglekit.audio.render import Meter
+    quiet = np.zeros((2, BLOCK), dtype=np.float32)
+    every = int(0.25 * SR / BLOCK)
+
+    def flashes(level: float, shut=()) -> tuple:
+        """Kick and snare flashes (largest pulse of the last second) and hit counts of two seconds of a break
+        at ``level`` (1: a drop) with an accented kick and snare every quarter second."""
+        meter = Meter()
+        levels = np.zeros((NSTEMS, 2), dtype=np.float32)
+        levels[STEMS.index("breaks")] = (0.1 * level, 0.4 * level)
+        for name in shut:
+            meter.open[STEMS.index(name)] = False
+            levels[STEMS.index(name)] = 0.0
+        seen = []
+        for i in range(int(2.0 * SR / BLOCK)):
+            hits = [(0, "k", 1.0, 0.0, 0), (0, "s", 1.0, 0.0, 0)] if i % every == every // 2 else []
+            tel = meter.update(quiet, levels, hits, None, 0.0, 0)
+            seen.append((tel.kick_env, tel.snare_env))
+        kick, snare = np.max(seen[-int(SR / BLOCK):], axis=0)
+        return float(kick), float(snare), meter.kick_hits, meter.snare_hits
+
+    drop, low, shut = flashes(1.0), flashes(0.25), flashes(1.0, ("breaks",))
+    assert drop[0] > 0.95 and drop[1] > 0.95 and drop[2] == drop[3] > 0, f"a drop does not flash whole: {drop}"
+    assert 0.3 * drop[0] < low[0] < 0.7 * drop[0] and low[1] < 0.7 * drop[1], f"12 dB down: {low}, a drop {drop}"
+    assert shut == (0.0, 0.0, 0, 0), f"the breaks fader is shut and the drums flash: {shut}"
+    _ok(f"drum pulses: kick / snare flash {drop[0]:.2f} / {drop[1]:.2f} in a drop, {low[0]:.2f} / {low[1]:.2f} "
+        f"with the break 12 dB down, nothing with its fader shut")
+
+
 # ----------------------------------------------------------------------------- live client
 
 def _descendants(root: int) -> list[int]:
@@ -1850,12 +2459,19 @@ def main() -> int:
         timed(test_style_registry)
         timed(test_bank)
         timed(test_bank_workers)
+        timed(test_bank_pool_loss)
+        timed(test_bank_stdio)
         timed(test_code_keys)
         timed(test_client_surface)
         timed(test_planning)
+        timed(test_break_centre)
+        timed(test_dj_model)
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
+        timed(test_part_writing)
         timed(test_levels)
+        timed(test_bus_edges)
+        timed(test_drum_pulses)
         timed(test_engine_faults)
         timed(test_live_client)
         timed(test_client_recovery)

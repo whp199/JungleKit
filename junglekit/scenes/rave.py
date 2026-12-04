@@ -201,6 +201,8 @@ class RaveScene(Scene):
         self._strobe_env: float = 0.0
         self._hand_fader: float = 0.0
         self._hype_arm: float = 0.0
+        self._energy_bar: float = 0.0  # energy averaged over about a bar: drop-like passages, not single kicks
+        self._energy_high: bool = False
         self._drop_flash: float = 0.0
 
         # Pre-generate deterministic crowd silhouettes (26 crowd heads/arms)
@@ -279,7 +281,13 @@ class RaveScene(Scene):
         # Strobe & hype arm state on drops
         is_drop = bool(getattr(telem, "is_drop", False))
         energy = float(getattr(telem, "energy", 0.4))
-        target_hype = 1.0 if (is_drop or energy > 0.78) else 0.0
+        self._energy_bar += (energy - self._energy_bar) * min(1.0, dt / 1.4)
+        # held from a passage at drop level until it has clearly fallen back, so the arms stay up through a drop
+        if self._energy_bar > 0.70:
+            self._energy_high = True
+        elif self._energy_bar < 0.55:
+            self._energy_high = False
+        target_hype = 1.0 if (is_drop or self._energy_high) else 0.0
         self._hype_arm += (target_hype - self._hype_arm) * min(1.0, dt * 8.0)
 
         if is_drop:
