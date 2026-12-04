@@ -1984,6 +1984,143 @@ def test_double_drop_and_builds() -> None:
         f"deck per bar line ({len(lines)} lines, {len(due)} hand-over builds all played)")
 
 
+def _job_double_drop_beats(sheets: dict) -> dict:
+    """Rave sets left alone: every double drop (set, bar of its drop), and the bars from its drop through the 16 bars
+    after the hand-over on which the new track plays no drums."""
+    got = {"drops": [], "beatless": []}
+    for genre, seed in (("jungle", 349), ("drill", 44), ("breakcore", 327), ("liquid", 300)):
+        comp = Composer(seed=seed, genre=genre, variant=2, start=None, bank=_StubBank(sheets))
+        watch = {}                                     # bar of a double drop -> (new deck, first bar after the watch)
+        while comp.bar < 400:
+            plan = comp.plan()
+            g = plan.bar
+            for pl in comp.places:
+                t = pl.tin
+                if t is not None and t.rec["id"] == "double_drop_32" and g == t.g0 + t.bstart:
+                    watch[g] = (pl.tr.index % 2, t.g0 + t.bars + 16)
+                    got["drops"].append((genre, seed, g))
+            for first, (deck, end) in watch.items():
+                drums = any(ev.deck == deck and ev.stem in ("breaks", "kick") for ev in plan.events)
+                if first <= g < end and not drums:
+                    got["beatless"].append((genre, seed, first, g))
+    return got
+
+
+def _job_filter_out(sheets: dict) -> dict:
+    """Cruise sets left alone through their high-pass filter-outs, most of them into a new track that opens with its
+    intro: per hand-over (set, bar), the recipe's own part of the new track's drums and music on each recipe bar from
+    the swap to the end (dB, the lower of the two)."""
+    irs = {"wash": None, "freeze": None, "long": None}
+    got = {}
+    for genre, seed, start in (("phonk", 315, "drop"), ("liquid", 42, None), ("jungle", 42, None),
+                               ("atmospheric", 311, None)):
+        comp = Composer(seed=seed, genre=genre, variant=1, start=start, bank=_StubBank(sheets))
+        while comp.bar < 300:
+            g = comp.plan().bar
+            for pl in list(comp.places):
+                t = pl.tin
+                if t is not None and t.rec["id"] == "hp_filter_out_16" and t.g0 + t.swap <= g < t.g0 + t.bars:
+                    buses = {stem: composer_mod.Bus(gain=(1.0, 1.0)) for stem in STEMS}
+                    comp._overlay(pl, g, buses, None, irs)
+                    got.setdefault((genre, seed, t.g0), {})[g - t.g0 + 1] = \
+                        _db(min(min(buses[s].gain) for s in ("breaks", "kick", "pad", "lead")))
+    return got
+
+
+def _job_set_marks(sheets: dict) -> dict:
+    """Sets left alone: per bar, the marks the master is told (full, fresh, lift, under), whether the front track's
+    section plays its breaks and its energy, whether a hand-over plays, the front track and where the hand-over that
+    brought it in ends."""
+    rows = []
+    for genre, variant, seed in (("breakcore", 1, 144), ("jungle", 2, 309), ("atmospheric", 1, 311),
+                                 ("breakcore", 2, 327)):
+        comp = Composer(seed=seed, genre=genre, variant=variant, start=None, bank=_StubBank(sheets))
+        while comp.bar < 600:
+            plan = comp.plan()
+            g, m = plan.bar, plan.marks
+            front = comp._front(g)
+            sec = front.tr.sec_at(front.local(g))[0]
+            mixing = any(p.tin is not None and p.tin.g0 <= g < p.tin.g0 + p.tin.bars for p in comp.places)
+            came = None if front.tin is None else front.tin.g0 + front.tin.bars
+            rows.append(((genre, seed), g, m.full, m.fresh, m.lift, m.under, sec.on["breaks"] > 0.0, sec.e, mixing,
+                         front.tr.index, came, None if front.tin is None else front.tin.rec["id"]))
+    return {"rows": rows}
+
+
+def _job_impact_room() -> float:
+    """How far under the clipper's knee the loudest take of an impact peaks at its part's gain, after the master's
+    input gain (dB, every take in four keys)."""
+    from junglekit.audio import parts as parts_mod
+    from junglekit.audio import sfx
+    desk = Desk()
+    knee = desk.CLIP_KNEE * desk.ceiling
+    takes = range(parts_mod._SHOT_TAKES * parts_mod._SHOT_SETS)
+    loudest = max(float(np.abs(sfx.shot(kind="impact", dur=2.0, seed=take, tune=tune)).max())
+                  for take in takes for tune in (0.0, 300.0, 600.0, 900.0))
+    return _db(knee / (loudest * parts_mod.G["impact"] * desk.in_gain))
+
+
+def test_hand_over_levels() -> None:
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    jobs = [("double drop beats", _job_double_drop_beats, (sheets,)), ("filter-out", _job_filter_out, (sheets,)),
+            ("set marks", _job_set_marks, (sheets,)), ("impact room", _job_impact_room, ())]
+    dd, filt, sets, room = _farm(jobs, 4, 240.0)
+    # a double drop cuts the old track while the new one plays on: only into a drop whose beat goes on through the
+    # 16 bars after the cut. Into one that ends there, the set fell into the new track's ambient breakdown on the bar
+    # the old break was cut, with no beat left at all
+    assert len(dd["drops"]) >= 3, f"double drops met: {dd['drops']}"
+    assert not dd["beatless"], f"double drops whose new track plays no drums (set, drop, bar): {dd['beatless'][:6]}"
+    # the filter-out brings the new track up to within 2 dB of full from its swap: from there the set plays the new
+    # track, whose opening, often its lightest bars, sank 4 dB under its place while the old one went
+    low = {(at, bar): round(v, 1) for at, bars in filt.items() for bar, v in bars.items() if v < -2.0 - 1e-6}
+    assert len(filt) >= 2 and all(len(bars) == 8 for bars in filt.values()), f"filter-outs met: {filt}"
+    assert not low, f"filter-out: the new track's drums or music at ((set, bar), recipe bar): dB {low}"
+    # A new track comes in under the ride's reading of the old one: its first fullest bars alone, a run of at most 8,
+    # are marked for the ride to read afresh, after every hand-over and never while one plays nor on a set's first
+    # track
+    rows = sets["rows"]
+    runs = {}
+    for where, g, full, fresh, *_rest, mixing, index, came, rid in rows:
+        if fresh:
+            assert full and not mixing and came is not None and g >= came, (where, g, full, mixing, came)
+            runs.setdefault((where, index), []).append(g)
+    bad = [(k, v) for k, v in runs.items() if len(v) > 8 or v[-1] - v[0] != len(v) - 1]
+    assert not bad, f"fresh bars not one run of at most 8 bars per track: {bad[:3]}"
+    after = {rid for where, g, full, fresh, *_rest, rid in rows if fresh}
+    longest = max((len(v) for v in runs.values()), default=0)
+    assert len(runs) >= 6 and "double_drop_32" in after and longest == 8, (len(runs), after, longest)
+    # a breakdown without a beat that is still meant to carry the track (energy 0.3 or more) gets up to 1 dB of
+    # make-up toward its place, and gives it back on its last bar when a beat comes in after it, so that the drop
+    # lands as it would without it; a quieter wash gets none, and a section with drums up to 2 dB as before
+    beatless = given = 0
+    for row, nxt in zip(rows, rows[1:] + [None]):
+        where, g, full, fresh, lift, under, breaks, e, mixing, index = row[:10]
+        if not breaks and e >= 0.3 and nxt is not None and nxt[0] == where and nxt[6] and nxt[9] == index:
+            given += 1
+            assert lift == 0.0, f"a breakdown keeps its make-up on its last bar before a beat: {where} bar {g}"
+            continue
+        if under <= 0.31:
+            assert lift == 0.0, (where, g, lift, under)
+            continue
+        if breaks:
+            assert abs(lift - min(2.0, 1.5 * under)) < 1e-9, (where, g, lift, under)
+        elif e >= 0.3:
+            beatless += 1
+            assert abs(lift - min(1.0, 1.5 * under)) < 1e-9, (where, g, lift, under, e)
+        else:
+            assert lift == 0.0, (where, g, lift, under, e)
+    assert beatless >= 8 and given >= 2, f"bars of beatless sections of energy 0.3 or more given make-up: " \
+                                         f"{beatless}, last bars before a beat: {given}"
+    # an impact lands with the kick and the break of a drop's downbeat: on its own it peaks at least 3 dB under the
+    # clipper's knee, which at 3 dB hotter it all but reached, and the limiter took that beat down 1.3 to 2 dB
+    assert room >= 3.0, f"an impact peaks {room:.2f} dB under the clipper's knee"
+    least = min(min(bars.values()) for bars in filt.values())
+    _ok(f"hand-over levels: {len(dd['drops'])} double drops, every one into a beat that plays on past the cut; "
+        f"{len(filt)} filter-outs play the new track at {least:+.1f} dB or more from the swap; {len(runs)} new tracks "
+        f"read afresh on their first {longest} full bars alone; {beatless} beatless bars of energy 0.3 or more given "
+        f"make-up, none on the {given} last bars before a beat; impacts {room:.1f} dB under the clipper's knee")
+
+
 def _job_break_centre(cases: tuple) -> dict:
     """Per break (label, render arguments): the left/right balance (dB) of its kick-only and of its snare-only
     hits, 100 Hz - 10 kHz, as the master desk passes them on (its EQ, and its filters on the side alone, which
@@ -3210,7 +3347,7 @@ def _job_bass_lines_and_kick() -> dict:
                             if "bass_lp" in sec.auto else parts.SB.curve(parts.EM["bass"]["lp_hz"], sec.e)
                         light.append((prev.title, sec.name, kw["macro"].get("body", 1.0),
                                       20.0 * math.log10(ev.gain / sub), bus["bass"].lp,
-                                      min(int(n[2]) for n in kw["notes"]), lp_sub))
+                                      min(int(n[2]) for n in kw["notes"]), lp_sub, kw["macro"].get("octave", 0.0)))
                     if twin is None and key == "drill" and kw["patch"] == "reese":
                         other = dataclasses.replace(prev, index=prev.index + 1)     # shares the tile memo
                         ctx2 = parts.Ctx(other, other.index % 2, sec.start, sec, 0, other.bpm, mood.key, None)
@@ -3231,19 +3368,17 @@ def test_bass_lines_and_kick() -> None:
     assert not shut, f"{len(shut)} of {len(light)} light reese sections under a bass low-pass of {shut[0][4]} Hz"
     full = [x for x in light if x[2] >= 1.0]
     assert not full, f"{len(full)} of {len(light)} light reese sections with the reese's full body: {full[:2]}"
-    # ... except on a deep root (G#1 and under), where the reese has no octave to carry the sub's weight: there its
-    # sine keeps the reese's trim and the body takes the trim back, so that the saws stand as they do above it
+    # ... on a deep root (G#1 and under) as well: there its sine gives way note by note, as the sub's fundamental does
+    # (the octave macro), so that a pitch weighs the same in every tile, rather than the whole tile at the reese's trim
     from junglekit.audio import parts
     deep = [x for x in light if x[5] <= parts._DEEP_ROOT + 1]
     high = [x for x in light if x[5] > parts._DEEP_ROOT + 1]
     assert len(deep) >= 3 and len(high) >= 3, f"light reese sections on deep roots / above: {len(deep)} / {len(high)}"
-    trimmed = [x for x in high if abs(x[3]) > 0.01 or x[2] != parts._LIGHT_REESE_BODY]
-    assert not trimmed, f"light reese sections (dB re the sub's level, body): " \
-        f"{[(round(x[3], 2), x[2]) for x in trimmed[:4]]}"
-    lifted = [x for x in deep if abs(x[3] - parts._BASS_DB["reese"]) > 0.01
-              or abs(x[2] * 10.0 ** (x[3] / 20.0) - parts._LIGHT_REESE_BODY) > 0.005]
-    assert not lifted, f"light reese sections on deep roots (lowest note, dB re the sub's level, body): " \
-        f"{[(x[5], round(x[3], 2), x[2]) for x in lifted[:4]]}"
+    trimmed = [x for x in light if abs(x[3]) > 0.01 or x[2] != parts._LIGHT_REESE_BODY]
+    assert not trimmed, f"light reese sections (lowest note, dB re the sub's level, body): " \
+        f"{[(x[5], round(x[3], 2), x[2]) for x in trimmed[:4]]}"
+    bare = [x for x in deep if x[7] != 1.0]
+    assert not bare, f"light reese sections on deep roots without the octave macro: {[(x[5], x[7]) for x in bare[:4]]}"
     # its bus opens three times as far as the sub's, not four as for the reese's own lines, and not under 300 Hz
     wide = [x for x in light if x[4] is None or abs(min(x[4]) - max(3.0 * x[6], 300.0)) > 0.5]
     assert not wide, f"light reese sections whose low-pass is not three times the sub's (Hz, the sub's): " \
@@ -3265,10 +3400,103 @@ def test_bass_lines_and_kick() -> None:
     lp = sorted(min(x[4]) if x[4] is not None else 6000.0 for x in light)
     gf = [20.0 * math.log10(max(g)) for _s, _e, g in fast]
     _ok(f"bass lines: {len(high)} light reese sections at body {parts._LIGHT_REESE_BODY} and the sub's level, "
-        f"{len(deep)} on a deep root at the reese's trim with the same saws, "
+        f"{len(deep)} on a deep root at the same level with the octave macro, "
         f"under a low-pass of {lp[0]:.0f}-{lp[-1]:.0f} Hz (median {lp[len(lp) // 2]:.0f}); every track of a set its "
         f"own line seed, a twin tile another sound; {len(fast)} glide_fast kick sections at energy 0.5-0.7 "
         f"{min(gf):+.1f}..{max(gf):+.1f} dB on the bus, every other sheet at unity")
+
+
+def _job_low_notes() -> dict:
+    """Held notes (1 s, vel 0.8) from F1 to A1 on the reese and the sub, with a tile's macros without its octave, with
+    it, and with it and the low weight at 1 -> the level of the fundamental and of the octave above it; and for 12
+    tracks of every style and mood (seed 102) the share of the line's note time at F1 and under, the track's low
+    weight, and the macros of its tiles that reach under A1 -> {notes: {(patch, case): {midi: (f0, f1)}}, tracks}."""
+    from junglekit.audio import bass, parts, tracks
+    from junglekit.audio import harmony as H
+    notes = {}
+    for patch in ("reese", "sub"):
+        for case, mac in (("off", {}), ("on", {"octave": 1.0}), ("low", {"octave": 1.0, "low": 1.0})):
+            rows = {}
+            for m in (29, 30, 31, 33):
+                y = np.asarray(bass.line(patch, [[0.0, 1.0, m, 0.8]], 1.2, seed=1, macro=mac), dtype=np.float64)
+                y = y.mean(axis=0) if y.ndim == 2 else y
+                seg = y[int(0.2 * SR):int(0.9 * SR)]
+                p = np.abs(np.fft.rfft(seg * np.hanning(len(seg)))) ** 2
+                f = np.fft.rfftfreq(len(seg), 1.0 / SR)
+                f0 = H.midi_hz(m)
+                rows[m] = tuple(10.0 * math.log10(p[(f > 0.94 * k * f0) & (f < 1.06 * k * f0)].sum()) for k in (1, 2))
+            notes[(patch, case)] = rows
+    out = []
+    for key in STYLE_ORDER:
+        for v in range(3):
+            style, mood = get_style(key, v)
+            hist, prev = {}, None
+            for i in range(12):
+                prev = tracks.design(i, 102, style, mood, prev, hist)
+                low = total = 0.0
+                macs = []
+                for sec in prev.secs:
+                    if sec.on["bass"] <= 0.0:
+                        continue
+                    harm = prev.harm(sec.role, None)
+                    for sb in range(sec.bars):
+                        if harm.at(sb)[1] % 2:
+                            continue
+                        ctx = types.SimpleNamespace(tr=prev, sec=sec, sb=sb, cap=None, entry=False, marks=None,
+                                                    cut=False, step_s=0.09, bar_s=1.44)
+                        tile = parts._bass_tile(ctx, harm, sb)
+                        for _s0, ln, m, _sl, _v in (tile[0] if tile else ()):
+                            total += ln
+                            low += ln if m <= 29 else 0.0
+                        got = []
+                        ctx.add = lambda stem, beat, sp, lvl, **k: got.append(sp)
+                        parts.write_bass(ctx)
+                        for sp in got:
+                            kw = sp.kwargs()
+                            if kw["patch"] != "upright" and min(n[2] for n in kw["notes"]) <= 32:
+                                macs.append((kw["patch"], kw["macro"].get("octave", 0.0), kw["macro"].get("low", 0.0)))
+                out.append((low / total if total else 0.0, parts._low_weight(prev), macs))
+    return {"notes": notes, "tracks": out}
+
+
+def test_low_notes_per_note_and_track() -> None:
+    got = _farm([("low notes", _job_low_notes, ())], 1, 120.0)[0]
+    nt = got["notes"]
+    # the reese gives way under A1 note by note as the sub does: its sine -2 dB from F#1 down, a third of that on G1
+    # and nothing on A1, whatever else the tile holds; its octave is the steady saw's and stays where it is
+    for patch in ("reese", "sub"):
+        off, on = nt[(patch, "off")], nt[(patch, "on")]
+        f0 = {m: on[m][0] - off[m][0] for m in on}
+        assert all(abs(f0[m] - want) <= 0.3 for m, want in ((29, -2.0), (30, -2.0), (31, -1.33), (33, 0.0))), \
+            f"{patch}: the fundamental with the octave macro re without (dB): {[(m, round(d, 2)) for m, d in f0.items()]}"
+    rs = {m: nt[("reese", "on")][m][1] - nt[("reese", "off")][m][1] for m in (29, 30, 31, 33)}
+    assert all(abs(d) <= 0.2 for d in rs.values()), f"reese: its octave with the macro re without: {rs}"
+    # a line that dwells at F1 and under gives way 3 dB further there, and its octave stays where it is
+    for patch in ("reese", "sub"):
+        on, low = nt[(patch, "on")], nt[(patch, "low")]
+        d0 = {m: low[m][0] - on[m][0] for m in on}
+        d1 = {m: low[m][1] - on[m][1] for m in on}
+        assert all(abs(d0[m] - want) <= 0.3 for m, want in ((29, -3.0), (30, -3.0), (31, -2.0), (33, 0.0))) and \
+            all(abs(d) <= 0.3 for d in d1.values()), \
+            f"{patch}: low weight 1 re 0, fundamental {d0}, octave {d1} (dB)"
+    # ... which a track has from the share of its line's note time at F1 and under: none up to the first share of
+    # _LOW_SHARE (a line passing through there under higher roots), all of it from the second; every tile of the
+    # track that reaches under A1 carries the octave macro and the same weight, so a pitch weighs the same in each
+    from junglekit.audio import parts
+    a, b = parts._LOW_SHARE
+    trs = got["tracks"]
+    thin = [(round(s, 2), w) for s, w, _m in trs if s <= a and w != 0.0]
+    deep = [(round(s, 2), w) for s, w, _m in trs if s >= b and w != 1.0]
+    mid = [(round(s, 2), w) for s, w, _m in trs if a < s < b and abs(w - (s - a) / (b - a)) > 0.011]
+    assert not thin and not deep and not mid, f"low weight against the share at F1 and under: {thin + deep + mid}"
+    uneven = [(round(s, 2), w, sorted(set(ms))) for s, w, ms in trs
+              if any(o != 1.0 or lw != w for _p, o, lw in ms)]
+    assert not uneven, f"tracks whose tiles under A1 differ from the track's octave and weight: {uneven[:3]}"
+    n_low = sum(1 for _s, w, _m in trs if w > 0.0)
+    assert 10 <= n_low <= len(trs) - 10, f"{n_low} of {len(trs)} tracks with a low weight"
+    _ok(f"low notes: reese and sub give way under A1 note by note ({rs[30]:+.2f} dB on the reese's octave at F#1), "
+        f"3 dB further at low weight 1; {n_low} of {len(trs)} tracks dwell at F1 and under (weight "
+        f"{min(w for _s, w, _m in trs if w > 0):.2f}..1), every tile under A1 with its track's weight")
 
 
 def test_lines_and_progressions_across_tracks() -> None:
@@ -3300,24 +3528,33 @@ def test_lines_and_progressions_across_tracks() -> None:
     assert not every, f"tracks that play all three bass lines of the track before: {every[:4]}"
     assert not prog, f"tracks on the progression of the track before: {prog[:4]}"
     # where a mood's mode has used up its progressions (Heroic's lydian has one, its mixolydian two), the ones used
-    # longest ago come back, never the one just played
+    # longest ago come back, never the one just played; and while another mode has one the last four tracks left
+    # unused, none of theirs comes back at all (Nocturnal's ionian has one: it came back two tracks on)
     lyd = [p for _w, p in H.progression_candidates("heroic-game", "lydian", "ps1_y2k")]
     mix = [p for _w, p in H.progression_candidates("heroic-game", "mixolydian", "ps1_y2k")]
     assert 1 <= len(lyd) and 1 <= len(mix) and len(lyd) + len(mix) <= 4, f"heroic lydian / mixolydian: {lyd} / {mix}"
-    last, draws = [], 0
-    for used in ([*mix, *lyd], [*lyd, *mix]):
-        for key in ("atmospheric", "liquid"):
+    ion = [p for _w, p in H.progression_candidates("nocturnal", "ionian", "glr_atmospheric")]
+    aeo = [p for _w, p in H.progression_candidates("nocturnal", "aeolian", "glr_atmospheric")]
+    assert len(ion) == 1 and len(aeo) >= 4, f"nocturnal ionian / aeolian: {ion} / {aeo}"
+    last, near, draws = [], [], 0
+    for hmood, flavour, used in (("heroic-game", "ps1_y2k", [*mix, *lyd]), ("heroic-game", "ps1_y2k", [*lyd, *mix]),
+                                 ("nocturnal", "glr_atmospheric", [*ion, aeo[0]])):
+        for key in ("atmospheric", "liquid", "phonk"):
             style, _mood = get_style(key, 1)
             for s in range(300):
                 draws += 1
-                _t, _m, p, _d = tracks._pick_key(rng_for("progressions", s), style, "heroic-game", "ps1_y2k", None,
+                _t, _m, p, _d = tracks._pick_key(rng_for("progressions", s), style, hmood, flavour, None,
                                                   {"progs": list(used)})
                 if p["id"] == used[-1]:
                     last.append((used, key, s))
+                elif p["id"] in used:
+                    near.append((used, key, s, p["id"]))
     assert not last, f"{len(last)} of {draws} draws return the progression just played: {last[:3]}"
+    assert not near, f"{len(near)} of {draws} draws return one of the last few tracks' progressions while another " \
+        f"mode has one left: {near[:3]}"
     _ok(f"across tracks: in {pairs} hand-overs no track takes up the main bass line of the one before where another "
         f"fits, none all three lines, none its progression; {draws} draws after a used-up mode never return the "
-        f"progression just played")
+        f"progression just played, nor one of the last four tracks' while another mode has one left")
 
 
 def _job_pads_beside_breaks() -> dict:
@@ -3711,6 +3948,71 @@ def test_engine_lookahead() -> None:
         f"the composer's table with one line in the log when it cannot name them")
 
 
+def test_lead_margin() -> None:
+    """How much audio the render thread keeps queued before it renders the next bar. Until KNOWN_BARS bars have
+    told how long a bar takes, and for every bar of a hand-over between two tracks (which the composer plans bars
+    ahead), it is at least what a bar of FULL_BAR asks for, however cheap the bars before were; elsewhere it follows
+    the bars rendered lately."""
+    known, full = getattr(engine_mod, "KNOWN_BARS", 16), getattr(engine_mod, "FULL_BAR", 0.25)
+    floor = 2.5 * full + 0.2
+    comp = Composer(seed=SEED, genre="liquid", variant=2)
+    comp._housekeeping(0)                       # schedules the set's first hand-over; nothing is built
+    t = comp.places[-1].tin
+    engine = JungleEngine.__new__(JungleEngine)     # the lead's rule alone: no workers, no thread
+    engine.composer, engine._marks = comp, None
+
+    def lead(times: list, bar: int) -> float:
+        engine.render_times = list(times[-known:])
+        comp.bar = bar
+        return engine._target_lead() / SR
+
+    cheap = [0.03, 0.05, 0.04, 0.06, 0.05, 0.04, 0.07, 0.05] * 2
+    wrong = [f"{n} bar{'s' if n > 1 else ''} rendered at {min(cheap[:n]) * 1e3:.0f}-{max(cheap[:n]) * 1e3:.0f} ms "
+             f"leave a lead of {lead(cheap[:n], n):.3f} s"
+             for n in (1, 3, known - 1) if lead(cheap[:n], n) < floor - 1e-6]
+    usual = lead(cheap, t.g0 - 4)
+    if abs(usual - 0.45) > 1e-6:
+        wrong.append(f"{known} bars rendered at most at {max(cheap) * 1e3:.0f} ms leave a lead of {usual:.3f} s, "
+                     f"not the 0.45 s floor")
+    wrong += [f"bar {g} of the hand-over over bars {t.g0}-{t.g0 + t.bars - 1} has a lead of {lead(cheap, g):.3f} s"
+              for g in range(t.g0, t.g0 + t.bars) if lead(cheap, g) < floor - 1e-6]
+    after = lead(cheap, t.g0 + t.bars)
+    if abs(after - 0.45) > 1e-6:
+        wrong.append(f"the bar after the hand-over has a lead of {after:.3f} s, not 0.45 s again")
+    slow = lead([*cheap[:-1], 0.4], t.g0)
+    if abs(slow - min(1.6, 2.5 * 0.4 + 0.2)) > 1e-6:
+        wrong.append(f"a bar of 400 ms in a hand-over leaves a lead of {slow:.3f} s, not what it asks for itself")
+    assert not wrong, (f"the lead should be at least {floor:.3f} s (what a bar of {full:g} s asks for): "
+                       + "; ".join(wrong))
+    _ok(f"lead margin: {floor:.3f} s queued until {known} bars are known and over all {t.bars} bars of a hand-over "
+        f"planned for bars {t.g0}-{t.g0 + t.bars - 1}, however cheap the bars before; 0.45 s after cheap bars "
+        f"elsewhere")
+
+
+def test_heap_hand_back() -> None:
+    """While its render thread waits for the next bar, the live engine hands the free memory of malloc's heap back to
+    the system every TRIM_SECS, and not more often; where the C library has no malloc_trim, or it fails, nothing is
+    called again."""
+    every = getattr(engine_mod, "TRIM_SECS", 30.0)
+    engine = JungleEngine.__new__(JungleEngine)     # the rule alone: no workers, no thread
+    calls: list[float] = []
+    now = 1000.0
+    engine._trim, engine._trim_at = (lambda pad: calls.append(now) or 1), now + every
+    for _ in range(int(5.5 * every / 0.02)):        # the render thread looks every 20 ms while it waits
+        engine._hand_back(now)
+        now += 0.02
+    engine._trim, engine._trim_at = (lambda pad: 1 // 0), 0.0
+    engine._hand_back(now)
+    broken = engine._trim
+    steps = [round(b - a, 2) for a, b in zip(calls, calls[1:])]
+    assert len(calls) == 5 and all(abs(s - every) < 0.03 for s in steps), (
+        f"over {5.5 * every:g} s of waiting the heap should be handed back 5 times, every {every:g} s: "
+        f"{len(calls)} times, {steps} s apart")
+    assert broken is None, "a malloc_trim that fails should not be called again"
+    _ok(f"heap hand-back: every {every:g} s while the render thread waits ({len(calls)} times in {5 * every:g} s), "
+        f"never again after a failure")
+
+
 # ----------------------------------------------------------------------------- levels
 
 def _steady(seconds: float, seed: int) -> np.ndarray:
@@ -3761,7 +4063,8 @@ def _job_marks() -> dict:
     assert len(told) == len(packs) > 0
     for marks, pack in zip(told, packs):
         m = pack.marks
-        assert marks == {"full": m.full, "lift": m.lift, "under": m.under}, (m.section, marks, m.full, m.lift, m.under)
+        assert marks == {"full": m.full, "lift": m.lift, "under": m.under, "fresh": m.fresh}, \
+            (m.section, marks, m.full, m.lift, m.under, m.fresh)
     return {"blocks": len(told), "full": sum(marks["full"] for marks in told), "ride": float(engine.desk.ride_db)}
 
 
@@ -3889,6 +4192,73 @@ def test_levels() -> None:
         + " ".join(f"{x:.1f}" for x in made) + f" dB of {lift:g} by how far it is from its place, at most 0.5 dB/s once "
         f"heard; both follow the mix at unity whatever the faders do; the engine passes the marks of "
         f"{marks['blocks']} blocks on to the desk")
+
+
+def test_ride_gate_and_fresh() -> None:
+    target = Desk.TARGET_LUFS
+    second = SR / BLOCK                     # blocks
+    blocks = _steady(24.0, SEED)
+    natural = _heard(Desk(), blocks[: int(8.0 * second)])
+
+    def at(lufs: float) -> np.ndarray:
+        return blocks * np.float32(10.0 ** ((lufs - natural) / 20.0))
+
+    # a groove 3 dB under its place whose hits, two a second, drive the limiter: neither the ride nor the make-up
+    # pushes it further into the limiter, which only flattens those hits more; once the hits stop the ride goes on up
+    hits = at(target - 3.0)[: int(16.0 * second)].copy()
+    for i in range(0, len(hits), int(0.5 * second)):
+        hits[i, STEMS.index("breaks"), :, 100:340] += np.float32(1.2)
+    rose = {}
+    for name, marks in (("ride", {"full": True}), ("make-up", {"lift": 2.0, "under": 1.0})):
+        desk = Desk()
+        seen, taken = [], []
+        for stems in hits:
+            desk.process(stems, **marks)
+            seen.append(desk.ride_db + desk._goal)
+            taken.append(desk.lim.last_gr_db)
+        busy = float(np.mean(np.array(taken) > 0.5))
+        assert busy > 0.2, f"the hits keep the limiter over 0.5 dB in {busy:.0%} of the blocks"
+        rose[name] = max(seen) - seen[0]
+        assert rose[name] < 1e-9, f"the {name} rises {rose[name]:.2f} dB while the limiter works"
+    desk = Desk()
+    for stems in hits:
+        desk.process(stems, full=True)
+    for stems in at(target - 3.0)[: int(6.0 * second)]:
+        desk.process(stems, full=True)
+    assert desk.ride_db > 1.0, f"6 s after the hits stop the ride stands at {desk.ride_db:+.2f} dB"
+    after = desk.ride_db
+
+    # A new track comes in 2 dB under the reading of the one before it. On the first full bars it plays alone the ride
+    # reads it afresh: it holds still for the two seconds it listens, then brings the track to its place within 8 s,
+    # never faster than 0.3 dB/s and without going more than a quarter of a dB past it. The same bars not marked
+    # fresh leave it more than a dB under after those 8 s: the slow hand of steady play
+    got = {}
+    for fresh in (True, False):
+        desk = Desk()
+        for stems in at(target)[: int(10.0 * second)]:
+            desk.process(stems, full=True)
+        before, seen, power = desk.ride_db, [], []
+        for stems in at(target - 2.0)[: int(14.0 * second)]:
+            mix, _ = desk.process(stems, full=True, **({"fresh": True} if fresh else {}))
+            seen.append(desk.ride_db)
+            power.append(desk.loud.power(mix))
+        seen = np.array(seen)
+
+        def level(a: float, b: float) -> float:
+            return desk.loud.lufs(float(np.mean(power[int(a * second):int(b * second)]))) - target
+
+        got[fresh] = (level(8.0, 10.0), level(10.0, 14.0), np.abs(np.diff(seen, prepend=before)).max() * second,
+                      np.abs(seen[: int(1.9 * second)] - before).max())
+    (near, later, fastest, still), plain = got[True], got[False]
+    assert still < 0.01, f"a new track's ride moves {still:.2f} dB before it has heard two seconds of it"
+    assert fastest <= 0.3 + 1e-6, f"a new track's ride moves at {fastest:.2f} dB/s"
+    assert abs(near) < 0.3 and abs(later) < 0.25, f"a new track 2 dB under, read afresh: {near:+.2f} dB at 8-10 s, " \
+                                                  f"{later:+.2f} dB at 10-14 s"
+    assert plain[0] < -1.0, f"the same bars not read afresh: {plain[0]:+.2f} dB at 8-10 s"
+    _ok(f"ride gate and fresh reading: neither the ride nor the make-up rises while the limiter works (the ride "
+        f"{after:+.1f} dB 6 s after it rests); a new track 2 dB under read afresh plays {near:+.2f} dB from its "
+        f"place at 8-10 s and {later:+.2f} dB at 10-14 s (at most {fastest:.2f} dB/s), {plain[0]:+.2f} dB "
+        f"when not")
 
 
 # ----------------------------------------------------------------------------- bus edges and drum pulses
@@ -4052,6 +4422,95 @@ def test_lead_peaks() -> None:
     _ok(f"lead peaks: a lead at {20 * math.log10(np.abs(free).max()):+.1f} dBFS is held at {top:+.2f} (gain steps "
         f"{np.abs(np.diff(gain)).max():.4f}, body {kept:+.2f} dB), one under {ceiling:+.0f} passes as it is; beside "
         f"drums the master's limiter takes {hot:.2f} dB with the hot lead, {kept_down:.2f} with it held")
+
+
+def test_lead_held_notes() -> None:
+    from junglekit.audio import parts
+    from junglekit.audio.render import Bus
+    # a held low note or chord over the lead bus's ceiling crosses it on every period of its waveform: a guard whose
+    # gain came back up between those peaks followed the waveform and put a grain on the note (a 55 Hz tone 5 dB over
+    # came out with products 30 dB under it).  Held down between peaks that follow within a few tens of ms, the note
+    # comes out clean; a plucked note keeps its attack at the ceiling and its body between the attacks
+    ceiling = parts._LEAD_PEAK_DB
+    lead = STEMS.index("lead")
+    over = 10.0 ** ((ceiling + 5.0) / 20.0)
+
+    def bars(evs, peak, n):
+        r = Renderer(_Arrays())
+        return np.concatenate([r.render(BarPlan(i, 170.0, list(evs.get(i, [])), buses={(0, "lead"): Bus(peak=peak)}))
+                               .stems[lead] for i in range(n)], axis=1).astype(np.float64)
+
+    t = np.arange(int(4.0 * SR)) / SR
+    tones = {"55 Hz": np.sin(2 * np.pi * 55.0 * t),
+             "70 Hz with its octave": np.sin(2 * np.pi * 70.0 * t) + 0.5 * np.sin(2 * np.pi * 140.0 * t - 0.5 * np.pi),
+             "a third at 220 Hz": np.sin(2 * np.pi * 220.0 * t) + np.sin(2 * np.pi * 277.2 * t)}
+    worst, rows = -200.0, []
+    for name, x in tones.items():
+        x = (x * over / np.abs(x).max()).astype(np.float32)
+        evs = {0: [Ev("lead", 0.0, np.stack([x, x]))]}
+        free, held = bars(evs, None, 4), bars(evs, ceiling, 4)
+        top = 20.0 * math.log10(float(np.abs(held).max()))
+        a, b = int(1.0 * SR), int(2.5 * SR)                # held, across a bar line
+        f, h = free[0, a:b], held[0, a:b]
+        g = float(np.dot(f, h) / np.dot(f, f))
+        prod = 10.0 * math.log10(float(np.sum((h - g * f) ** 2)) / float(np.sum((g * f) ** 2)))
+        limit = -40.0 if "third" in name else -60.0
+        assert top <= ceiling + 0.01, f"{name} 5 dB over the ceiling comes out at {top:+.2f} dBFS"
+        assert prod <= limit, f"{name} held 5 dB over the ceiling: what the guard's gain adds is {prod:+.1f} dB " \
+            f"re the note (at most {limit:+.0f})"
+        worst = max(worst, prod - limit)
+        rows.append(f"{name} {prod:+.0f}")
+    # plucks a 16th apart, each 5 dB over, across a bar line: the attack reaches the ceiling, the body comes back
+    n16 = 0.25
+    k = np.arange(int(0.5 * SR)) / SR
+    pl = np.minimum(1.0, k / 0.002) * np.exp(-k / 0.08) * sum(0.6 ** (j - 1) * np.sin(2 * np.pi * 220.0 * j * k)
+                                                               for j in range(1, 5))
+    pl = (pl * over / np.abs(pl).max()).astype(np.float32)
+    evs = {i: [Ev("lead", q * n16, np.stack([pl, pl])) for q in range(16)] for i in range(2)}
+    free, held = bars(evs, None, 3), bars(evs, ceiling, 3)
+    spb, line = 60.0 / 170.0, Renderer(_Arrays()).bar_len(170.0)
+    on = [i * line + int(round(q * n16 * spb * SR)) for i in range(2) for q in range(16)] + [2 * line]
+    cuts, tops = [], []
+    for q in range(1, 31):
+        a = on[q]
+        tops.append(20.0 * math.log10(float(np.abs(held[:, a:a + int(0.005 * SR)]).max())))
+        s0, s1 = a + int(0.03 * SR), on[q + 1]
+        cuts.append(10.0 * math.log10(float(np.sum(held[:, s0:s1] ** 2)) / float(np.sum(free[:, s0:s1] ** 2))))
+    body = float(np.median(cuts))
+    assert ceiling - 0.3 <= min(tops) and max(tops) <= ceiling + 0.01, \
+        f"plucks 5 dB over: their attacks come out at {min(tops):+.2f} .. {max(tops):+.2f} dBFS"
+    assert body >= -1.45, f"plucks a 16th apart 5 dB over keep {body:+.2f} dB of their body between the attacks"
+    _ok(f"lead held notes: held 5 dB over the ceiling, the guard adds " + ", ".join(rows) + " dB; plucks a 16th "
+        f"apart reach {max(tops):+.2f} dBFS and keep their body at {body:+.2f} dB")
+
+
+def test_rhodes_width() -> None:
+    from types import SimpleNamespace
+    from junglekit.audio import keys, parts
+    # the writers give chords and arpeggios a wider image than melodies.  The tine piano has no width macro of its
+    # own (its stereo is the suitcase vibrato): a width that did not reach it left the rhodes chords near mono while
+    # every other keys patch spread, and the sets where they lead stood at the narrow edge of the stereo range
+    tr = SimpleNamespace(style=SimpleNamespace(brightness=0.5), seed=7)
+    ctx = SimpleNamespace(tr=tr, step_s=60.0 / 170.0 / 4.0, bar_s=4.0 * 60.0 / 170.0)
+    chords = [(0, 6, [57, 60, 64, 67], 0.8), (8, 6, [55, 59, 62, 65], 0.75)]
+
+    def image(width):
+        kw = parts._phrase_spec(ctx, ("keys", "rhodes"), chords, 1, 0.96, 0.006, 3, width=width).kwargs()
+        a = keys.phrase(kw["patch"], kw["notes"], kw["dur"], 0.0, kw["seed"], kw["macro"]).astype(np.float64)
+        m, s = 0.5 * (a[0] + a[1]), 0.5 * (a[0] - a[1])
+        return (10.0 * math.log10(float(np.sum(s * s)) / float(np.sum(m * m))),
+                float(np.sum(a[0] * a[1])) / math.sqrt(float(np.sum(a[0] ** 2)) * float(np.sum(a[1] ** 2))),
+                10.0 * math.log10(float(np.mean(m * m))))
+
+    own, melody, wide = image(0.5), image(0.65), image(0.8)
+    assert wide[0] >= own[0] + 2.5 and own[0] < melody[0] < wide[0], \
+        f"rhodes side minus mid at width 0.5 / 0.65 / 0.8: {own[0]:+.1f} / {melody[0]:+.1f} / {wide[0]:+.1f} dB"
+    assert wide[1] >= 0.75, f"rhodes chords at width 0.8: left / right correlation {wide[1]:.2f}"
+    assert abs(wide[2] - own[2]) <= 0.2, f"rhodes chords at width 0.8: mid {wide[2] - own[2]:+.2f} dB re width 0.5"
+    dx = parts._phrase_spec(ctx, ("keys", "dx_ep"), chords, 1, width=0.8).kwargs()["macro"]
+    assert dx.get("width") == 0.8 and "motion" not in dx, f"dx_ep chords at width 0.8 get {dx}"
+    _ok(f"rhodes width: side minus mid {own[0]:+.1f} / {melody[0]:+.1f} / {wide[0]:+.1f} dB at width 0.5 / 0.65 / 0.8, "
+        f"correlation {own[1]:.2f} -> {wide[1]:.2f}, mid {wide[2] - own[2]:+.2f} dB")
 
 
 def _job_fader_flag() -> list:
@@ -4859,10 +5318,11 @@ def test_pauses_start_short() -> None:
 
 
 def test_player_pipe() -> None:
-    """A new player's pipe starts full of silence, so that the set goes to the player at the pace it takes audio
-    rather than a pipe's worth at once out of what the engine holds in hand; and the telemetry waits for what the
-    pipe holds as the system made it, also when the pipe could not grow to the size asked for (a user over the
-    per-user pipe limit gets pipes of two pages)."""
+    """Half of a new player's pipe starts as silence: a player that takes a burst of audio at its start takes that
+    silence first rather than as much of what the engine holds in hand, while one that starts reading late hears half
+    a pipe of silence before the music rather than a whole one; and the telemetry waits for what the pipe holds as the
+    system made it, also when the pipe could not grow to the size asked for (a user over the per-user pipe limit gets
+    pipes of two pages)."""
     try:
         import fcntl
         import termios
@@ -4905,15 +5365,15 @@ def test_player_pipe() -> None:
             del os.environ["PATH"]
         else:
             os.environ["PATH"] = path
-    wrong = [f"a pipe of {size} bytes starts with {held} bytes of silence ({case})"
-             for case, (size, held, _) in found.items() if held != size]
+    wrong = [f"a pipe of {size} bytes starts with {held} bytes of silence, not {size // 2} ({case})"
+             for case, (size, held, _) in found.items() if held != size // 2]
     wrong += [f"telemetry waits {delay} blocks behind a pipe of {size // (BLOCK * 4)} blocks ({case})"
               for case, (size, _, delay) in found.items() if delay != size // (BLOCK * 4) + 2]
     assert not wrong, "; ".join(wrong)
     (size, _, delay), (low, _, low_delay) = found["asked"], found["small"]
-    _ok(f"player pipe: a new player's pipe of {size // (BLOCK * 4)} blocks starts full of silence and the telemetry "
-        f"waits {delay} blocks; a pipe that could not grow ({low // (BLOCK * 4)} blocks) is filled as well and "
-        f"waits {low_delay}")
+    _ok(f"player pipe: a new player's pipe of {size // (BLOCK * 4)} blocks starts with {size // (BLOCK * 8)} blocks of "
+        f"silence and the telemetry waits {delay} blocks; a pipe that could not grow ({low // (BLOCK * 4)} blocks) "
+        f"starts with {low // (BLOCK * 8)} and waits {low_delay}")
 
 
 def test_picture_after_new_player() -> None:
@@ -5005,6 +5465,7 @@ def main() -> int:
         timed(test_shot_takes)
         timed(test_hand_over_shots)
         timed(test_double_drop_and_builds)
+        timed(test_hand_over_levels)
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
         timed(test_part_writing)
@@ -5014,16 +5475,22 @@ def main() -> int:
         timed(test_low_octave_and_pad_roots)
         timed(test_pads_beside_breaks)
         timed(test_bass_lines_and_kick)
+        timed(test_low_notes_per_note_and_track)
         timed(test_lines_and_progressions_across_tracks)
         timed(test_ride_and_maracas)
         timed(test_levels)
+        timed(test_ride_gate_and_fresh)
         timed(test_glue_downbeat)
         timed(test_bus_edges)
         timed(test_lead_peaks)
+        timed(test_lead_held_notes)
+        timed(test_rhodes_width)
         timed(test_drum_pulses)
         timed(test_pulse_in_step)
         timed(test_engine_faults)
         timed(test_engine_lookahead)
+        timed(test_lead_margin)
+        timed(test_heap_hand_back)
         timed(test_live_client)
         timed(test_client_recovery)
         timed(test_audio_words)

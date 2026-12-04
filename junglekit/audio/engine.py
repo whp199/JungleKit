@@ -49,7 +49,7 @@ from typing import Any, Callable, Mapping, Optional
 import numpy as np
 
 from ..telemetry import Telemetry
-from .bank import Bank, Spec
+from .bank import Bank, Spec, _trimmer
 from .core import BLOCK, SR
 from .render import NSTEMS, STEMS, BarPlan, Desk, Dither, Feed, Marks, Meter, Pack, Renderer
 
@@ -97,6 +97,8 @@ RETRY_SECS = (0.5, 1.0, 2.0, 5.0, 10.0)    # pauses between rounds of trying eve
 GIVE_UP_SECS = 60.0            # ... and how long that goes on before the audio process gives up
 WAITING = "waiting for the sound server (see audio.log)"
 FIRST_WAIT_SECS = 6.0          # the first bar may wait this long for its sounds: nothing plays yet
+KNOWN_BARS = 16                # bars rendered before their times are trusted to say how long the next one may take
+FULL_BAR = 0.25                # s: what a full bar may take to render while the workers are busy (see _worst)
 BREAK_FIRST_WORKERS = 3        # with this many workers, one builds the first break while the rest build the first bar
 LATE_BARS = 16                 # a sustained sound that was not ready when it was due may come in this much later
 LATE_MIN = 0.4                 # ... if at least this many seconds of it are left to play
@@ -104,6 +106,7 @@ LATE_FADE = {"pad": 0.6, "fx": 0.6, "lead": 0.25, "bass": 0.05}    # seconds ove
 DRY_SECS = 2.0                # silence in mid-set after which the UI is told that there is no sound
 START_SECS = 20.0              # ... and silence from the start after which it is told the same
 LIVE_CACHE_MB = 400.0          # sounds the live engine keeps in memory: this much or a tenth of the RAM
+TRIM_SECS = 30.0               # how often the live engine hands its heap's free memory back (see _hand_back)
 WAV_FADE_IN = 0.002            # seconds: takes the click off an export that starts in mid-note
 WAV_MAX_BLOCKS = (0xFFFFFFFF - 36) // (BLOCK * 4)
 WAV_MAX_SECONDS = WAV_MAX_BLOCKS * BLOCK / SR
@@ -249,7 +252,7 @@ class JungleEngine:
         self.bad_blocks = 0         # blocks that did not come out of the desk as numbers
         self._unready: dict[str, int] = {}      # key -> bar of the sounds named in the log as not ready
         self._peeked = False                    # the next two bars were read from the composer's own table
-        self.render_times: deque[float] = deque(maxlen=16)    # work per bar, s (without waiting for sounds)
+        self.render_times: deque[float] = deque(maxlen=KNOWN_BARS)    # work per bar, s (without waiting for sounds)
         self._marks: Marks | None = None                      # of the bar rendered last
         self._bpm = 0.0                                       # its tempo
         self._trying = 0.0                                    # tempo of a bar that is planned but not rendered yet
@@ -269,6 +272,8 @@ class JungleEngine:
         self._live_at = 0.0         # when the render thread was started
         self._fails = 0
         self._failing: str | None = None    # rendering raises bar after bar
+        self._trim: Optional[Callable] = None     # the C library's malloc_trim (live, where there is one)
+        self._trim_at = 0.0                 # ... and when it is called next
         self._behind: str | None = None     # the feed has been dry for too long
         self._late: _Late | None = None     # sustained sounds that were not ready in their bar
 
@@ -464,7 +469,7 @@ class JungleEngine:
         marks = Marks()
         if self._marks is not None:         # the visuals keep the track's name, with nothing playing
             marks = dataclasses.replace(self._marks, kicks=[], snares=[], hats=[], slices=[], bass=[],
-                                        lead=[], fx=[], layers=(), full=False, lift=0.0, under=0.0)
+                                        lead=[], fx=[], layers=(), full=False, lift=0.0, under=0.0, fresh=False)
 
         def moved(b) -> bool:
             return any(ring is not None and ring.pos > r.pos for ring in (b.dry, b.sp, b.ec))
@@ -501,7 +506,8 @@ class JungleEngine:
         self.meter.open = np.maximum(desk.gain, desk.target) > 1e-3
         mix, out = desk.process(stems, full=bool(marks is not None and marks.full),
                                 lift=float(marks.lift) if marks is not None else 0.0,
-                                under=float(marks.under) if marks is not None else 0.0)
+                                under=float(marks.under) if marks is not None else 0.0,
+                                fresh=bool(marks is not None and marks.fresh))
         if not (np.isfinite(mix).all() and np.isfinite(out).all()):
             # the master chain has lost its footing: start it afresh and play one silent block
             self.bad_blocks += 1
@@ -531,6 +537,7 @@ class JungleEngine:
             self.bank.in_worker = self._let_go
             self._live_at = time.monotonic()
             self.bank.deadline = self._live_at + FIRST_WAIT_SECS
+            self._trim, self._trim_at = _trimmer(), self._live_at + TRIM_SECS
             self._thread = threading.Thread(target=self._render_loop, name="junglekit-render", daemon=True)
             self._thread.start()
 
@@ -541,10 +548,49 @@ class JungleEngine:
         self.feed = None
         self._packs = None
 
+    def _handing_over(self) -> bool:
+        """Is the bar that is rendered next part of a hand-over from one track to the next? The composer plans its
+        hand-overs bars ahead, so this is known before the first of those bars is rendered; a composer that cannot
+        say is answered by the bar rendered last."""
+        c = self.composer
+        try:
+            return c._trans_at(c.bar) is not None
+        except Exception:
+            return self._marks is not None and bool(self._marks.mix_title)
+
+    def _worst(self) -> float:
+        """The longest a bar has taken to render lately, in seconds: what the lead and the bank's deadline plan for.
+
+        It is never less than FULL_BAR where the bars behind it say too little about the bar ahead: until KNOWN_BARS
+        bars have been rendered, for the first bars of a set are often its sparsest and a fuller one that follows can
+        take several times as long while the workers are still building the set's sounds; and while two tracks are
+        handed over, for those bars render both decks with their filter sweeps and cost two or three times a usual
+        bar, which is when a burst of load elsewhere on the machine does the most harm."""
+        worst = max(self.render_times, default=FULL_BAR)
+        if len(self.render_times) < KNOWN_BARS or self._handing_over():
+            worst = max(worst, FULL_BAR)
+        return worst
+
     def _target_lead(self) -> int:
         """How much audio should still be queued when the next bar starts rendering."""
-        worst = max(self.render_times) if self.render_times else 0.25
-        return int(SR * min(1.6, max(0.45, 2.5 * worst + 0.2)))
+        return int(SR * min(1.6, max(0.45, 2.5 * self._worst() + 0.2)))
+
+    def _hand_back(self, now: float) -> None:
+        """Every ``TRIM_SECS``, while the render thread waits for the next bar, hand the free memory of malloc's heap
+        back to the system (live, where the C library has malloc_trim).
+
+        The live engine keeps its sounds in memory for minutes and lets them go in another order than they came in. In
+        the heap the holes they leave are seldom the size of the next sound, and malloc keeps them for later rather than
+        handing them back: over a long set the audio process grows by hundreds of MB while the sounds it holds stay
+        within their budget. A trim takes a few milliseconds, which the render thread has while it waits; the bank's
+        workers do the same after every build."""
+        if self._trim is None or now < self._trim_at:
+            return
+        self._trim_at = now + TRIM_SECS
+        try:
+            self._trim(0)
+        except Exception:
+            self._trim = None
 
     def _render_loop(self) -> None:
         while not self._stop:
@@ -562,6 +608,7 @@ class JungleEngine:
                     self.bank.pump()
                 except Exception:
                     pass
+                self._hand_back(time.monotonic())
                 continue
             # The bank waits for a sound only as long as the audio that is already rendered lasts,
             # less the time this bar will take to render. With nothing rendered yet at the start
@@ -570,8 +617,7 @@ class JungleEngine:
             if lead <= 0 and not self._started:
                 self.bank.deadline = max(now, self._live_at + FIRST_WAIT_SECS)
             else:
-                work = max(self.render_times, default=0.25)
-                self.bank.deadline = now + max(0.0, lead / SR - 1.5 * work - 0.1)
+                self.bank.deadline = now + max(0.0, lead / SR - 1.5 * self._worst() - 0.1)
             if self._stop:
                 break
             try:
@@ -771,9 +817,12 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
             pass
         os.set_blocking(fd, False)
         try:
-            # the pipe starts full of silence: the set then goes to a new player at the pace the player takes it,
-            # rather than a pipe's worth at once out of the audio the render thread holds in hand
-            os.write(fd, bytes(BLOCK * 4 * (blocks or PIPE_BLOCKS)))
+            # half of the pipe starts as silence, which a player that takes a burst of audio at its start takes first
+            # rather than as much of the audio the render thread holds in hand. The cost: a player that starts reading
+            # only a while after its start (as one may whose sound server is coming back, or one that takes over from
+            # a player that stalled) plays that silence before the music, 85 ms of it; a pipe full of silence spared
+            # a burst 85 ms more of the audio in hand and cost 171 ms
+            os.write(fd, bytes(BLOCK * 4 * ((blocks or PIPE_BLOCKS) // 2)))
         except BlockingIOError:
             pass
         except OSError:

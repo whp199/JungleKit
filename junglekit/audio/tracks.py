@@ -401,17 +401,24 @@ def _pick_template(rng, mood_key: str, recent: list) -> dict:
     return wchoice(rng, fresh, [w[a["id"][0]] / per_letter[a["id"][0]] for a in fresh])
 
 
+# a progression heard this few tracks ago is not taken up again while the mood has another in a mode the key walk
+# can reach: where a mood and mode have only one or two, walking back through the used ones would bring the one from
+# two tracks ago straight back
+_PROG_CLOSE = 4
+
+
 def _pick_key(rng, style: Style, hmood: str, flavour: str, prev: "Track | None", hist: dict):
     """(tonic, mode, progression) for the next track: the mood's modes, the style's lean to minor,
     and - after the first track - the DJ's key walk around the circle of fifths."""
     recipe = H.MOOD_RECIPES[hmood]["modes"]
     used = list(hist.get("progs", []))[-int(H.PROG_SAMPLING["no_repeat_last_tracks"]):]
 
-    def progs(mode):
+    def progs(mode, close):
         # where the mood and mode have no progression the last tracks left unused, the ones they used longest ago
-        # come back first, and never the one just played: the next track would sound like a second half of it
+        # come back first, but none of the last ``close`` and never the one just played: the next track would
+        # sound like a second half of it
         c = H.progression_candidates(hmood, mode, flavour)
-        for k in range(len(used), 0, -1):
+        for k in range(len(used), min(len(used), close) - 1, -1):
             fresh = [(w, pid) for w, pid in c if pid not in used[-k:]]
             if fresh:
                 return fresh
@@ -420,31 +427,35 @@ def _pick_key(rng, style: Style, hmood: str, flavour: str, prev: "Track | None",
     def lean(mode):
         return style.minor if mode in _MINOR_MODES else (1.0 - style.minor)
 
-    options = []
-    if prev is None:
-        for mode, mw in recipe.items():
-            if not progs(mode):
-                continue
-            for t, tw in H.TONIC_WEIGHTS.items():
-                options.append((tw * mw * lean(mode), t, mode, 0))
-    else:
-        since_jump = int(hist.get("since_jump", 99))
-        same_run = int(hist.get("same_key_run", 1))
-        for w, t, mode, dist, _n in H.next_key_candidates(prev.tonic, prev.mode):
-            if not progs(mode):
-                continue
-            if dist >= H.KEY_RULES["jump_distance"] and since_jump < H.KEY_RULES["tracks_between_jumps_min"]:
-                continue
-            if (t, mode) == (prev.tonic, prev.mode) and same_run >= H.KEY_RULES["identical_key_run_max"]:
-                continue
-            options.append((w * (recipe.get(mode, 0.0) + 0.03) * lean(mode), t, mode, dist))
+    for close in (_PROG_CLOSE, 1):      # ... and only where no mode has such a one, back to the last but one
+        options = []
+        if prev is None:
+            for mode, mw in recipe.items():
+                if not progs(mode, close):
+                    continue
+                for t, tw in H.TONIC_WEIGHTS.items():
+                    options.append((tw * mw * lean(mode), t, mode, 0))
+        else:
+            since_jump = int(hist.get("since_jump", 99))
+            same_run = int(hist.get("same_key_run", 1))
+            for w, t, mode, dist, _n in H.next_key_candidates(prev.tonic, prev.mode):
+                if not progs(mode, close):
+                    continue
+                if dist >= H.KEY_RULES["jump_distance"] and since_jump < H.KEY_RULES["tracks_between_jumps_min"]:
+                    continue
+                if (t, mode) == (prev.tonic, prev.mode) and same_run >= H.KEY_RULES["identical_key_run_max"]:
+                    continue
+                options.append((w * (recipe.get(mode, 0.0) + 0.03) * lean(mode), t, mode, dist))
+        if options:
+            break
     if not options:
         mode = next(iter(recipe))
         options = [(1.0, 5, mode, 0)]
     _w, tonic, mode, dist = wchoice(rng, options, [o[0] for o in options])
     # a written descending bass line is only offered in the keys where it does not fold
     fits = {pid for _w2, pid in H.progression_candidates(hmood, mode, flavour, int(tonic))}
-    cands = [c for c in progs(mode) if c[1] in fits] or progs(mode) or \
+    cands = [c for c in progs(mode, close) if c[1] in fits] or progs(mode, close) or \
+        [(1.0, p["id"]) for p in H.PROGRESSIONS if p["mode"] == mode and p["id"] not in used[-_PROG_CLOSE:]] or \
         [(1.0, p["id"]) for p in H.PROGRESSIONS if p["mode"] == mode and p["id"] not in used[-1:]]
     pid = wchoice(rng, [c[1] for c in cands], [c[0] for c in cands])
     prog = next(p for p in H.PROGRESSIONS if p["id"] == pid)

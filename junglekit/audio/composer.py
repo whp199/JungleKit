@@ -60,6 +60,7 @@ _MIX_PULL = 1.5       # ... and how hard: a recipe one hand-over behind its shar
 
 
 _SOLO_DRUMS_DB = 3.0
+_FRESH_BARS = 8       # bars of a new track's first full section alone that the ride reads afresh (Marks.fresh)
 
 
 def _heard(side: dict, i: int, on: dict) -> bool:
@@ -340,6 +341,11 @@ class Composer:
             return False
         kinds = req.get("b_first_type")
         if kinds and b.sec_at(cue)[0].kind not in kinds:
+            return False
+        # a recipe that cuts the old track while the new one plays on wants the new one's beat to go on past the
+        # cut: a drop that ends there with it leaves the two breaks to stop together and the new drop unheard alone
+        run = int(req.get("b_beat_bars", 0))
+        if run and any(b.sec_at(min(b.bars - 1, cue + i))[0].on["breaks"] <= 0.0 for i in range(run)):
             return False
         return True
 
@@ -829,6 +835,19 @@ class Composer:
         return ctx, buses
 
     @staticmethod
+    def _alone_full(pl: Place) -> int | None:
+        """Local bar from which a track that a hand-over brought in first plays one of its fullest sections with the
+        old track gone: the first bar after the hand-over that lies in one (None: it has none left)."""
+        lv = SB.ENERGY_MODEL["section_level_lu"]
+        top = SB.curve(lv, max((s.e for s in pl.tr.secs if s.on["breaks"] > 0.0 and s.on["bass"] > 0.0), default=0.0))
+        after = pl.local(pl.tin.g0 + pl.tin.bars)
+        for s in pl.tr.secs:
+            if s.start + s.bars > after and s.on["breaks"] > 0.0 and s.on["bass"] > 0.0 \
+                    and top - SB.curve(lv, s.e) <= 0.31:
+                return max(after, s.start)
+        return None
+
+    @staticmethod
     def _alone(pl: Place, x: int) -> float:
         """0 while a mixing recipe involves this deck, rising to 1 over the two bars around it."""
         f = 1.0
@@ -921,9 +940,20 @@ class Composer:
         lv = SB.ENERGY_MODEL["section_level_lu"]
         under = SB.curve(lv, max(full, default=sec.e)) - SB.curve(lv, sec.e)
         m.full = under <= 0.31 and "breaks" in m.layers and "bass" in m.layers
-        if under > 0.31 and sec.on["breaks"] > 0.0:
+        # A new track comes in under the ride's reading of the old one (or of the two together). The first bars of its
+        # fullest sections that it plays alone are marked, and the ride reads the track afresh there and catches up
+        if m.full and front.tin is not None:
+            alone = self._alone_full(front)
+            m.fresh = alone is not None and 0 <= front.local(g) - alone < _FRESH_BARS
+        # A breakdown without a beat that is still meant to carry the track gets a little make-up too: without its
+        # drums the ride, set by the drops, leaves it further under than it is meant to sit. It gives it back on its
+        # last bar when a beat comes in after it: given back over the drop's first beat, it took the limiter half a
+        # dB further into that beat
+        beat = sec.on["breaks"] > 0.0
+        carries = sec.e >= 0.3 and (sb < sec.bars - 1 or tr.sec_at(front.local(g) + 1)[0].on["breaks"] <= 0.0)
+        if under > 0.31 and (beat or carries):
             m.under = float(under)
-            m.lift = float(min(2.0, 1.5 * under))
+            m.lift = float(min(2.0 if beat else 1.0, 1.5 * under))
         # No drop is shown while the drums of the front deck are shut, nor while a mixing recipe holds their buses 12 dB
         # or more down: such a bar of a mix reads as a breakdown made of both tracks. A mixed bar in which the other
         # track's drums play is no breakdown, even where the front track is in a breakdown of its own: the mix is a

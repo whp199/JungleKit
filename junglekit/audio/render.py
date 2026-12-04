@@ -126,6 +126,7 @@ class Marks:
     full: bool = False             # the bar belongs to one of its track's fullest sections (the master's loudness ride listens to these)
     lift: float = 0.0              # dB of make-up, at most, that the master may give a lighter section with drums
     under: float = 0.0             # ... and how far under the track's fullest sections it is meant to sit (LU)
+    fresh: bool = False            # a full bar among the first a new track plays alone (the ride reads it afresh)
 
 
 @dataclass(slots=True)
@@ -291,11 +292,20 @@ class _PeakGuard:
     the ceiling the bus passes untouched, sample for sample. Only the dry path is held: the room and the echo of a
     hit are smooth already. A sound of the next bar that starts within ``AHEAD`` samples of its line is not in the
     bus yet when the bar before is rendered; the gain then falls over what is left before the peak, at the line,
-    where such a sound begins from silence."""
+    where such a sound begins from silence.
+
+    A held low note or chord over the ceiling crosses it on every period (or half period) of its waveform: a gain
+    that came back up between those peaks would follow the waveform and add a grain of distortion to the note. So
+    where the next peak over the ceiling follows within ``BRIDGE`` samples, the gain stays down between the two, at
+    the smaller of their reductions; after the last one it releases at once as before, and a plucked or struck note
+    keeps its body. A peak of a sound that the next bar brings is not in the bus yet, and the gap before it is not
+    bridged: the gain comes back up a little and falls again, as it would without the bridge."""
 
     AHEAD = 64                              # samples (1.3 ms)
+    BRIDGE = 960                            # samples (20 ms): two peaks a period apart down to 50 Hz, half one to 25 Hz
+    LOOK = AHEAD + BRIDGE - 1               # samples of the bus read past each one
     RELEASE_MS = 40.0                       # the body of a plucked or struck note is back within a few tens of ms
-    __slots__ = ("db", "ceiling", "rate", "lu", "hist", "idle")
+    __slots__ = ("db", "ceiling", "rate", "lu", "hist", "nh", "idle")
 
     def __init__(self, ceiling_db: float, release_ms: float = RELEASE_MS):
         self.db = float(ceiling_db)
@@ -303,18 +313,25 @@ class _PeakGuard:
         self.rate = 1.0 / (release_ms * 0.001 * SR)      # e-folds per sample
         self.lu = -np.inf                                # log of the reduction after the last sample played
         self.hist = np.ones(self.AHEAD - 1)              # gains before smoothing, of the last samples played
+        self.nh = np.zeros(self.BRIDGE - 1)              # reductions needed by the last samples played
         self.idle = True
 
     def gains(self, ahead: np.ndarray, n: int) -> np.ndarray | None:
-        """Gains for the next ``n`` samples of the bus, from what it holds from here on (``ahead``: (2, n + AHEAD - 1)).
+        """Gains for the next ``n`` samples of the bus, from what it holds from here on (``ahead``: (2, n + LOOK - 1)).
         None: unity throughout."""
-        w = self.AHEAD
+        w, h = self.AHEAD, self.BRIDGE
+        m = n + w - 1
         pk = np.abs(ahead).max(axis=0).astype(np.float64)
-        if self.idle and float(pk.max()) <= self.ceiling:
+        if self.idle and float(pk[:m].max()) <= self.ceiling:
             return None
         need = 1.0 - np.minimum(1.0, self.ceiling / np.maximum(pk, 1e-12))
+        # the bridge: the largest reduction of the BRIDGE samples up to each one, then the smallest of those over the
+        # BRIDGE samples from each one (a gap between two peaks shorter than BRIDGE takes the smaller of the two)
+        ext = np.concatenate([self.nh, need])
+        self.nh = ext[n:n + h - 1].copy()
+        need = _sliding_min(-_sliding_min(-ext, h), h)[:m]
         # instant reduction, exponential release: u[t] = max(need[t], u[t-1] exp(-rate)), in logs
-        ramp = self.rate * np.arange(1.0, pk.size + 1.0)
+        ramp = self.rate * np.arange(1.0, m + 1.0)
         with np.errstate(divide="ignore"):
             lg = np.log(need) + ramp
         lu = np.maximum.accumulate(np.concatenate([[self.lu], lg]))[1:] - ramp
@@ -325,7 +342,7 @@ class _PeakGuard:
         # gain reaches every peak's own value by the peak and moves in straight lines
         cs = np.concatenate([[0.0], np.cumsum(_sliding_min(g, w))])
         out = (cs[w:w + n] - cs[:n]) / w
-        self.idle = bool(self.lu < -11.5 and float(self.hist.min()) > 0.99999)
+        self.idle = bool(self.lu < -11.5 and float(self.hist.min()) > 0.99999 and float(self.nh.max()) < 1e-5)
         return out.astype(np.float32)
 
 
@@ -646,7 +663,7 @@ class Renderer:
         else:
             if b.guard is None or b.guard.db != cfg.peak:
                 b.guard = _PeakGuard(cfg.peak)
-            hold = b.guard.gains(b.dry.head(n + _PeakGuard.AHEAD - 1), n)
+            hold = b.guard.gains(b.dry.head(n + _PeakGuard.LOOK - 1), n)
         w = None
         if e is not None and e.at == pos:
             # what the bus held from before: from the gain the bar before ended on to this bar's, over
@@ -947,10 +964,12 @@ class Desk:
     ride is a slow hand on the master fader: while a track plays its fullest sections it nudges the
     level toward ``TARGET_LUFS`` (a few dB at most), so every track of the set drops at the same
     loudness, and it holds still everywhere else, so lighter grooves, bridges and breakdowns keep
-    their distance. A lighter section with drums gets a make-up of its own, up to what its ``Marks``
-    allow: as arranged such sections come out further under the fullest ones than they are meant to,
-    some by much more than others, so the desk listens to each and gives it what it needs to sit
-    where it was meant to, and no more. Both listen to the mix as it would come out with every fader
+    their distance. Only on the first full bars a new track plays alone does it read afresh and
+    move quicker, as a DJ sets the gain of a track coming in. A lighter section with drums gets a
+    make-up of its own, up to what its ``Marks`` allow: as arranged such sections come out further
+    under the fullest ones than they are meant to, some by much more than others, so the desk
+    listens to each and gives it what it needs to sit where it was meant to, and no more. Neither
+    goes up while the limiter is at work. Both listen to the mix as it would come out with every fader
     at unity, so a fader the listener moves changes what it moves and nothing else: while one is
     off unity, a copy of the chain masters that mix for them to hear. Behind the clipper a true-peak
     guard looks after what lies between the samples.
@@ -989,12 +1008,23 @@ class Desk:
     RIDE_RATE_DB = 0.3             # per second, at most
     RIDE_GAIN = 0.1                # per second and dB of error
     RIDE_TAU = 6.0                 # seconds of full-section programme the loudness reading covers
+    # A new track comes in under a reading of the old one, and a DJ sets its gain as it comes in: on the first full
+    # bars it plays alone the reading starts afresh from them and covers FRESH_TAU seconds at most, and once it has
+    # heard FRESH_WAIT seconds of them the ride follows it at FRESH_GAIN, still no faster than RIDE_RATE_DB. Behind
+    # a reading as long as RIDE_TAU so quick a ride would overshoot by a third of the way
+    FRESH_GAIN = 0.3               # per second and dB of error
+    FRESH_TAU = 2.0
+    FRESH_WAIT = 2.0
     LIFT_RATE_DB = 6.0             # per second: the make-up for a lighter section comes and goes over a beat
     LIFT_GAIN = 0.2                # per second and dB that the section is off where it is meant to sit
     LIFT_MOVE_DB = 0.5             # per second, at most, once the section has been heard for LIFT_WAIT seconds
     LIFT_WAIT = 1.0
     LIFT_TAU = 3.0                 # seconds of the section the reading covers
     SETTLE = 2.0                   # seconds of the same blocks after which the chain plays what its copy plays
+    # while the limiter has taken more than this within the last LIM_HOLD_S seconds, neither the ride nor the make-up
+    # goes up: pushed further, the peaks of such a mix only go into the limiter
+    LIM_HOLD_DB = 0.5
+    LIM_HOLD_S = 1.4
 
     def __init__(self, volumes: dict | None = None, master: float = 0.82, muted: bool = False):
         vols = dict.fromkeys(STEMS, FADER_UNITY)
@@ -1028,10 +1058,13 @@ class Desk:
         self._trim_prev = 0.0                 # ride and lift as last applied
         self._power = 10.0 ** ((self.TARGET_LUFS + 0.691) / 10.0)
         self.lufs = self.TARGET_LUFS          # loudness reading of recent full sections
+        self._fresh_t = 0.0                   # seconds heard of a new track's first full bars
         self._unity_chain = None              # copy of the chain that masters the mix at unity while a fader is off it
         self._unity_t = 0.0                   # seconds every fader has been back at unity while the copy still runs
         self.levels = np.zeros((NSTEMS, 2), dtype=np.float32)    # per stem (rms, peak) after the fader
         self.gr_db = 0.0
+        self._heard_gr = 0.0                  # the limiter's reduction in the block the ride and make-up heard
+        self._hold_t = 1e9                    # seconds since it last took more than LIM_HOLD_DB
 
     def _out_target(self) -> float:
         return 0.0 if self.muted else self.master ** 2
@@ -1074,18 +1107,32 @@ class Desk:
         ms = eq.process(np.stack([0.5 * (mix[0] + mix[1]), 0.5 * (mix[0] - mix[1])]))
         mix = np.stack([ms[0] + ms[1], ms[0] - ms[1]]).astype(np.float64)
         mix = comp.process(mix)
-        return tp.process(self._clip(lim.process(mix)))
+        out = tp.process(self._clip(lim.process(mix)))
+        self._heard_gr = lim.last_gr_db
+        return out
 
-    def _ride(self, mix: np.ndarray, full: bool) -> None:
-        """Update the loudness reading and the ride from a mastered block."""
+    def _ride(self, mix: np.ndarray, full: bool, fresh: bool = False) -> None:
+        """Update the loudness reading and the ride from a mastered block (``fresh``: one of the first full
+        bars a new track plays alone)."""
         if not full:
             return
         dt = mix.shape[1] / SR
-        self._power += (self.loud.power(mix) - self._power) * (1.0 - math.exp(-dt / self.RIDE_TAU))
+        p = self.loud.power(mix)
+        gain = self.RIDE_GAIN
+        if fresh:
+            first = self._fresh_t <= 0.0
+            self._fresh_t += dt
+            self._power = p if first else \
+                self._power + (p - self._power) * (1.0 - math.exp(-dt / min(self._fresh_t, self.FRESH_TAU)))
+            gain = self.FRESH_GAIN if self._fresh_t >= self.FRESH_WAIT else 0.0
+        else:
+            self._fresh_t = 0.0
+            self._power += (p - self._power) * (1.0 - math.exp(-dt / self.RIDE_TAU))
         self.lufs = self.loud.lufs(self._power)
-        step = self.RIDE_GAIN * (self.TARGET_LUFS - self.lufs) * dt
+        step = gain * (self.TARGET_LUFS - self.lufs) * dt
         lim = self.RIDE_RATE_DB * dt
-        self.ride_db = max(-self.RIDE_SPAN_DB, min(self.RIDE_SPAN_DB, self.ride_db + max(-lim, min(lim, step))))
+        up = lim if self._hold_t >= self.LIM_HOLD_S else 0.0
+        self.ride_db = max(-self.RIDE_SPAN_DB, min(self.RIDE_SPAN_DB, self.ride_db + max(-lim, min(up, step))))
 
     def _make_up(self, mix: np.ndarray, lift: float, under: float) -> None:
         """Listen to a lighter section and steer its make-up, between nothing and ``lift`` dB, to where
@@ -1100,14 +1147,16 @@ class Desk:
         if self._sec_t >= self.LIFT_WAIT:
             err = self.TARGET_LUFS - under - self.loud.lufs(self._sec_p)
             lim = self.LIFT_MOVE_DB * dt
-            self._goal = max(0.0, min(lift, self._goal + max(-lim, min(lim, self.LIFT_GAIN * err * dt))))
+            up = lim if self._hold_t >= self.LIM_HOLD_S else 0.0
+            self._goal = max(0.0, min(lift, self._goal + max(-lim, min(up, self.LIFT_GAIN * err * dt))))
 
     def process(self, stems: np.ndarray, full: bool = False, lift: float = 0.0,
-                under: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+                under: float = 0.0, fresh: bool = False) -> tuple[np.ndarray, np.ndarray]:
         """Master one block of stems ``(NSTEMS, 2, n)``. ``full`` marks a bar of one of its track's
-        fullest sections (the ride listens). ``lift`` is the most make-up, in dB, that a lighter
+        fullest sections (the ride listens), ``fresh`` one of the first such bars a new track plays
+        alone (the ride reads it afresh). ``lift`` is the most make-up, in dB, that a lighter
         section may get, and ``under`` how far under the fullest sections it is meant to sit
-        (``Marks.full``, ``Marks.lift`` and ``Marks.under``)."""
+        (``Marks.full``, ``Marks.fresh``, ``Marks.lift`` and ``Marks.under``)."""
         n = stems.shape[2]
         if not np.isfinite(stems).all():
             # one sample that is not a number would stay in the filters and the loudness ride for good
@@ -1160,7 +1209,8 @@ class Desk:
             self._unity_t = self._unity_t + n / SR if unity else 0.0
             if self._unity_t >= self.SETTLE:
                 self._unity_chain = None
-        self._ride(heard, full)
+        self._hold_t = 0.0 if self._heard_gr > self.LIM_HOLD_DB else self._hold_t + n / SR
+        self._ride(heard, full, bool(fresh))
         self._make_up(heard, lift, under)
         tgt = self._out_target()
         if tgt == self.out_gain:

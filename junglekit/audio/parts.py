@@ -34,7 +34,9 @@ EM = SB.ENERGY_MODEL
 G = {
     "break": 0.41, "top": 0.14, "kick": 0.50, "snare": 0.24, "hat": 0.12, "ride": 0.29, "crash": 0.21,
     "rim": 0.17, "hands": 0.13, "bass": 0.78, "pad": 0.50, "air": 0.20, "comp": 0.48, "arp": 0.28,
-    "hook": 0.58, "topline": 0.36, "bed": 0.24, "riser": 0.42, "revcym": 0.30, "impact": 0.62,
+    # the impact lands with the kick and the break of a drop's downbeat: any hotter and the master's limiter takes
+    # that beat down with it
+    "hook": 0.58, "topline": 0.36, "bed": 0.24, "riser": 0.42, "revcym": 0.30, "impact": 0.44,
     "subdrop": 0.15, "shot": 0.30, "drone": 0.42, "floor": 0.56, "surface": 0.30,
 }
 
@@ -1029,7 +1031,11 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
     A tile restarts the 2-bar pattern on a chord of two bars or more. Under one chord per bar the pattern runs on
     across the chords instead, each bar on its own chord: restarted on every chord, its second bar would never
     sound and the line would play one bar over and over."""
-    tr, sec = ctx.tr, ctx.sec
+    return _tile_of(ctx.tr, ctx.sec, ctx.cap, harm, start_sb)
+
+
+def _tile_of(tr: Track, sec: Sec, cap, harm, start_sb: int):
+    """_bass_tile for a section and harmony cap."""
 
     def make():
         pat = bass_pattern(tr, sec, start_sb)
@@ -1061,11 +1067,38 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
             out.append((s0, ln, int(midi), int(slide), float(vel)))
         return out, nb, _line_patch(tr, sec, pat), pat
 
-    return _memo(tr, ("bass", sec.index, start_sb, ctx.cap), make)
+    return _memo(tr, ("bass", sec.index, start_sb, cap), make)
 
 
 _RESUME_S = 0.01     # fade-in of a held sound that goes on after a cut at the bar line: no click on a low note
 _DEEP_ROOT = 31      # G1, 49 Hz: a root at or below it is heard through its 2nd and 3rd harmonics on small speakers
+
+
+# A line that dwells on its lowest notes gathers its weight at 40 Hz, where a mix holds little: a track whose bass line
+# spends more of its time at F1 and under than the first share here has the fundamental under A1 give way further
+# (bass.py, macro "low"), all of it from the second share on. A line that only passes through there (a fifth under a
+# higher root) keeps its weight, which such a set is short of already.
+_LOW_SHARE = (0.21, 0.35)
+
+
+def _low_weight(tr: Track) -> float:
+    """0..1: how far the track's bass line dwells at F1 and under, from the share of its note time there."""
+
+    def make():
+        low = total = 0.0
+        for sec in tr.secs:
+            if sec.on["bass"] <= 0.0:
+                continue
+            harm = tr.harm(sec.role, None)
+            for sb in range(sec.bars):
+                tile = _tile_of(tr, sec, None, harm, sb) if harm.at(sb)[1] % 2 == 0 else None
+                for _s0, ln, midi, _sl, _v in (tile[0] if tile else ()):
+                    total += ln
+                    low += ln if midi <= _DEEP_ROOT - 2 else 0.0
+        a, b = _LOW_SHARE
+        return round(min(1.0, max(0.0, (low / total - a) / (b - a))), 2) if total > 0.0 else 0.0
+
+    return _memo(tr, ("bass_low",), make)
 
 
 def _line_seed(tr: Track) -> int:
@@ -1127,9 +1160,7 @@ _BASS_DB = {"reese": -2.0}
 # The light line that a reese style plays on its reese (_line_patch) was written for the sub. It keeps the sub's
 # level (no reese trim), so that its sine carries the weight the sub did, and its saws stand this far under the
 # reese's own (body 0.6, 4.4 dB): at full body they pile 125-400 Hz onto the body of the breaks in a calm groove.
-# On a deep root the sub's weight is its octave, which the reese has not got (write_bass): there the sine keeps the
-# reese trim, since lifted it plays a bare fundamental 2 dB over the band that is already the loudest, and the saws
-# take the trim back through the body so that they stand where they do on the roots above.
+# Under A1 its sine gives way note by note as the sub's fundamental does (the octave macro, write_bass).
 _LIGHT_REESE_BODY = 0.6
 
 
@@ -1172,17 +1203,18 @@ def write_bass(ctx: Ctx) -> None:
     trim = _BASS_DB.get(patch, 0.0)
     lowest = min(n[2] for n in notes)
     if patch == "reese" and tr.bass_patch.get(pat["id"], "sub") != "reese":
-        # the light line (_LIGHT_REESE_BODY): the sub's level, or on a deep root the reese's, saws alike in both
-        if lowest <= _DEEP_ROOT + 1:
-            macro["body"] = round(_LIGHT_REESE_BODY / db(trim), 3)
-        else:
-            trim, macro["body"] = 0.0, _LIGHT_REESE_BODY
+        trim, macro["body"] = 0.0, _LIGHT_REESE_BODY     # the light line (_LIGHT_REESE_BODY): the sub's level
     if patch in ("sub", "deep") and lowest <= _DEEP_ROOT:
         macro["tone"] = 0.75                     # the lowest roots need their harmonics to be heard
-    if patch in ("sub", "sub808", "deep", "fm") and lowest <= _DEEP_ROOT + 1:
+    if patch in ("sub", "sub808", "deep", "fm", "reese") and lowest <= _DEEP_ROOT + 1:
         # ... and under A1 the octave above them, which the patch brings in note by note while the fundamental
-        # gives way to it: E1 to F#1 then carry on small speakers like the roots above them
+        # gives way to it: E1 to F#1 then carry on small speakers like the roots above them. The reese has its
+        # octave in its saws and only lowers its sine, note by note, so the same pitch weighs the same in
+        # every tile of a line
         macro["octave"] = 1.0
+        w = _low_weight(tr)
+        if w > 0.0:
+            macro["low"] = w                     # ... and more so on a track that dwells down there (_LOW_SHARE)
     sp = spec("bass:line", patch=patch, notes=seq, dur=round(nb * ctx.bar_s, 5), seed=_line_seed(tr), macro=macro)
     lvl = G["bass"] * db(trim) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
     if sec.role == "breakdown":
@@ -1459,6 +1491,11 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
             seq.append([round(s * step_s, 5), round(du * step_s * gate, 5), int(midi), vel])
     tr = ctx.tr
     macro = {"tone": round(0.3 + 0.45 * tr.style.brightness, 2), "width": width}
+    if inst[0] == "keys" and inst[1] == "rhodes":
+        # the tine piano has no width of its own: its stereo is the suitcase vibrato, one channel swelling as the
+        # other fades, so a wider image is a deeper vibrato.  Half the width over its own goes into the depth: the
+        # chords swing 7.6 dB between the channels instead of 5.2, a melody 6.2, and the pulse stays a gentle one
+        macro["motion"] = round(0.5 + 0.5 * (width - 0.5), 2)
     return spec(f"{inst[0]}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
                 seed=tr.seed % 71 if seed is None else int(seed), macro=macro)
 

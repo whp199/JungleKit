@@ -1189,9 +1189,9 @@ DJ_TRANSITIONS = [
      "lp_hz":       [18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000],
    },
    "B": {
-     "drums":       [-14.0, -12.8, -11.5, -10.2, -9.0, -7.8, -6.5, -5.2, -4.0, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5],
+     "drums":       [-14.0, -12.8, -11.5, -10.2, -9.0, -7.8, -6.5, -5.2, -1.5, -1.0, -0.5, 0, 0, 0, 0, 0],
      "low":         [-99, -99, -99, -99, -99, -99, -99, -99, 0, 0, 0, 0, 0, 0, 0, 0],
-     "music":       [-20.0, -18.2, -16.5, -14.8, -13.0, -11.2, -9.5, -7.8, -6.0, -5.2, -4.5, -3.8, -3.0, -2.2, -1.5, -0.8],
+     "music":       [-20.0, -18.2, -16.5, -14.8, -13.0, -11.2, -9.5, -7.8, -2.0, -1.5, -1.0, -0.5, 0, 0, 0, 0],
      "atmos":       [-12.0, -10.5, -9.0, -7.5, -6.0, -4.5, -3.0, -1.5, 0, 0, 0, 0, 0, 0, 0, 0],
      "hp_hz":       [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
      "lp_hz":       [1200, 1683, 2362, 3313, 4648, 6520, 9146, 12831, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000],
@@ -1199,7 +1199,8 @@ DJ_TRANSITIONS = [
    "end": {"A": "all OFF", "B": "all 0 dB"},
    "fx": {"A.hp_q": 1.4},
    "notes": "A is swept away by a resonant high-pass (30 Hz -> 2 kHz, 0.38 octave per bar) while B opens from a low-pass. Works across unrelated keys "
-           "because A's bass and chords are gone by bar 8."},
+           "because A's bass and chords are gone by bar 8. B rises over bar 8 to all but full: from the swap the set plays B, and "
+           "the new track's opening, often its lightest bars, would otherwise sink far under its place while A goes."},
  {"id": "echo_out_16", "bars": 16, "a_len": 8, "b_start": 9, "b_cue": ["drop", "start", "bassless"], "swap_bar": 9,
    "b_preroll_bars": 8, "moods": {"focus": 0.05, "cruise": 0.1, "rave": 0.15}, "both_drums_bars": 0, "both_low_bars": 0,
    "requires": {"bpm_delta_max": 8.0, "key_rel": ["any"], "phrase": 8},
@@ -1254,7 +1255,7 @@ DJ_TRANSITIONS = [
            "the one."},
  {"id": "double_drop_32", "bars": 32, "a_len": 32, "b_start": 17, "b_cue": ["drop"], "swap_bar": 17, "a_cue": "drop_start_plus_16",
    "b_preroll_bars": 16, "moods": {"focus": 0.0, "cruise": 0.0, "rave": 0.15}, "both_drums_bars": 24, "both_low_bars": 0,
-   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 16},
+   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 16, "b_beat_bars": 32},
    "step": ["A.low", "B.low", "A.hp_hz", "B.hp_hz", "A.atmos", "B.atmos", "A.drums"],
    "rest": {"A.drums": (17, 1.0)},
    "A": {

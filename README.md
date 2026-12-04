@@ -43,7 +43,8 @@ Requirements:
 
 The first seconds of a new track are composed while the previous one plays. Every start opens
 without drums (eight bars of lead-in, or the first track's own beatless intro), so the music begins
-within about a second while the first break is still being built. A sound that is not ready when its
+within a second or two (about a second once its sounds are built) while the first break is still
+being built. A sound that is not ready when its
 bar comes up is left out of that bar rather than waited
 for, and `~/.cache/junglekit/audio.log` says which. Built sounds are kept in
 `~/.cache/junglekit/bank` (up to 1 GB, least recently
@@ -163,8 +164,9 @@ you left, and the very first start plays Atmospheric.
 
 **The composer** (`composer.py`, `tracks.py`, `parts.py`, with its song book in `stylebook.py` and
 `harmony.py`). A track is drawn from 12 arrangements, 86 chord progressions and 81 ways of chopping
-a break, in a key that fits the track before it, never on that track's chord progression and,
-wherever another fits, not on its bass lines. The composer writes the bassline, the chords, the
+a break, in a key that fits the track before it, never on that track's chord progression (nor on
+one of the last four tracks' while another is free) and, wherever another fits, not on its bass
+lines. The composer writes the bassline, the chords, the
 melody and its variations, decides where the bass drops out and where the fills go, and keeps
 varying the bars as it goes. A DJ model then chooses one of ten ways to bring the next track in
 (long blend with a bass swap, quick cut on the one, echo out, double drop, and so on), each about
@@ -173,12 +175,16 @@ as often as the mood calls for where the two tracks' keys and tempos allow it, a
 **The desk** (`render.py`, `engine.py`). Each of the two decks has seven stem buses with filters,
 ducking, and sends to convolution reverbs and a tempo-synced echo; the lead bus holds the sharpest
 onsets of its patches (a sampled chord stab, a bell) a little under the rest, so that they never
-pull the whole mix down at the master's limiter. The master bus has a mid/side
+pull the whole mix down at the master's limiter, and keeps a note or chord sustained over that line
+down evenly rather than following its waveform. The master bus has a mid/side
 equaliser, a glue compressor, a look-ahead limiter, a soft clipper and a true-peak guard. A slow
 hand on the master fader brings the fullest sections of every track to about -13.5 LUFS, so the
-drops of a set land at the same loudness; lighter grooves, builds, bridges and breakdowns sit a
-little to a few dB under them, and a lighter section whose drums come out quieter than it was
-arranged gets up to 2 dB of make-up. Both listen to the mix as it would sound with every fader at
+drops of a set land at the same loudness: it reads a new track afresh on its first full bars, as a
+DJ sets the gain of a track coming in, and never pushes while the limiter is at work. Lighter
+grooves, builds, bridges and breakdowns sit a little to a few dB under the drops, and a lighter
+section whose drums come out quieter than it was arranged gets up to 2 dB of make-up (a breakdown
+without a beat that still carries the track, up to 1 dB). Both listen to the mix as it would sound
+with every fader at
 unity, so they never work against a fader you move (a fader pushed above unity does drive the
 master's compressor and limiter harder, as on a hardware desk). True peaks stay below -1 dBTP. The
 stereo image narrows below about 75 Hz (the sub sources themselves are mono) and a little between 3

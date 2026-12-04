@@ -176,13 +176,17 @@ body    reese: level of the saws (the harmonics below the crossover and the stac
 air     upright: finger and slide noise
 warmth  sub: the 2nd harmonic up to 10 dB over what ``tone`` gives it (0 by default), for a long low note
         whose pitch has to come through on small speakers, where the fundamental does not
-octave  sub, sub808, deep, fm: key tracking of the lowest notes (0 by default). Under A1 a sine one octave up,
-        locked to the note's phase (cosine phase: the lowest peak, and on fm in phase with the carrier's
-        own 2nd harmonic), comes in and the fundamental gives way to it, both in proportion to how far
-        the note lies under A1, all of it from F#1 down: the octave 6 dB under the fundamental's level,
+octave  sub, sub808, deep, fm, reese: key tracking of the lowest notes (0 by default). Under A1 a sine one
+        octave up, locked to the note's phase (cosine phase: the lowest peak, and on fm in phase with the
+        carrier's own 2nd harmonic), comes in and the fundamental gives way to it, both in proportion to how
+        far the note lies under A1, all of it from F#1 down: the octave 6 dB under the fundamental's level,
         the fundamental 2 dB down. A note at E1 to F#1 then reads about as loud through a small
         speaker's 150 Hz high-pass as the notes from G1 to D#2 (on average), where the fundamental alone
-        falls 4-5 dB short, and carries less of the energy under 47 Hz that a mix has little of
+        falls 4-5 dB short, and carries less of the energy under 47 Hz that a mix has little of. The reese
+        only lowers its sine the same way: its steady saw layer has the octave already
+low     sub, sub808, deep, fm, reese, with ``octave``: the fundamental under A1 gives way further, up to 3 dB more
+        from F#1 down at 1 (0 by default; the octave above it stays where it is). For a line that dwells on its
+        lowest notes, whose weight would gather at 40 Hz, where a mix holds little (parts.py, write_bass)
 age     pristine .. old sampler / tape: a little asymmetric input-stage saturation (peak drive
         0.15 + 0.45 * age, level-compensated), the Gaussian low-pass of an old interpolating
         converter (-3 dB at 16 kHz for age 0.1 down to 3.5 kHz for age 1), 16 - 4 * age bit
@@ -209,31 +213,32 @@ INFO: dict[str, dict] = {
     "sub": {
         "range": [24, 50], "poly": False, "sustained": True,
         "macros": {"tone": 0.5, "drive": 0.0, "punch": 0.0, "decay": 0.5, "glide": 0.5, "age": 0.0,
-                   "warmth": 0.0, "octave": 0.0},
+                   "warmth": 0.0, "octave": 0.0, "low": 0.0},
         "desc": "pure sine sub with a touch of 2nd/3rd harmonic, soft attack",
     },
     "sub808": {
         "range": [24, 48], "poly": False, "sustained": True,
         "macros": {"tone": 0.3, "drive": 0.5, "punch": 0.5, "decay": 0.5, "glide": 0.6, "age": 0.2,
-                   "octave": 0.0},
+                   "octave": 0.0, "low": 0.0},
         "desc": "long 808 kick as a bass note: pitch punch, decaying sustain, slides",
     },
     "reese": {
         "range": [26, 52], "poly": False, "sustained": True,
         "macros": {"tone": 0.45, "drive": 0.4, "motion": 0.5, "detune": 0.5, "width": 0.6,
-                   "punch": 0.3, "decay": 0.65, "glide": 0.5, "age": 0.2, "body": 1.0},
+                   "punch": 0.3, "decay": 0.65, "glide": 0.5, "age": 0.2, "body": 1.0, "octave": 0.0,
+                   "low": 0.0},
         "desc": "detuned saws through a wandering low-pass and notch over a steady mono sub (stereo)",
     },
     "fm": {
         "range": [26, 55], "poly": False, "sustained": True,
         "macros": {"tone": 0.5, "drive": 0.25, "punch": 0.5, "decay": 0.5, "glide": 0.45, "age": 0.3,
-                   "octave": 0.0},
+                   "octave": 0.0, "low": 0.0},
         "desc": "round DX-style FM bass with a short knock",
     },
     "deep": {
         "range": [24, 50], "poly": False, "sustained": True,
         "macros": {"tone": 0.5, "drive": 0.4, "punch": 0.4, "decay": 0.6, "glide": 0.5, "age": 0.15,
-                   "octave": 0.0},
+                   "octave": 0.0, "low": 0.0},
         "desc": "triangle-like sub with a soft click and gentle even-harmonic drive",
     },
     "upright": {
@@ -574,17 +579,18 @@ def _env(att, ov_db, ov_tau, slope, rel, per: float = 0.0) -> dict:
 
 _OCT_TOP, _OCT_SPAN = 33.0, 3.0          # the octave comes in under A1 and is all there from F#1 down
 _OCT_DB, _OCT_TRIM_DB = -6.0, -2.0       # ... this far under the note's level, and the fundamental this far down
+_OCT_LOW_DB = -3.0                       # macro ``low`` at 1: the fundamental this much further down
 
 
-def _octave(pl: _Plan, amount: float):
-    """Macro ``octave``: per sample, (gain of the fundamental, level of the octave above it), or None when no
-    note of the line lies under A1."""
+def _octave(pl: _Plan, amount: float, low: float = 0.0):
+    """Macros ``octave`` and ``low``: per sample, (gain of the fundamental, level of the octave above it), or None
+    when no note of the line lies under A1."""
     if amount <= 0.0:
         return None
     d = np.clip((_OCT_TOP - pl.pitch) * (amount / _OCT_SPAN), 0.0, amount)
     if not np.any(d > 0.0):
         return None
-    return np.power(10.0, (_OCT_TRIM_DB / 20.0) * d), db2lin(_OCT_DB) * d
+    return np.power(10.0, ((_OCT_TRIM_DB + _OCT_LOW_DB * low) / 20.0) * d), db2lin(_OCT_DB) * d
 
 
 # ----------------------------------------------------------------------------- sub
@@ -604,7 +610,7 @@ def _v_sub(groups, n_phrase, m, tune, rng, dur, seed):
     a2 = db2lin(-40.0 + 20.0 * m["tone"] + 10.0 * m["warmth"])
     a3 = db2lin(-30.0 + 15.0 * m["tone"])
     y = np.sin(th) + hv * (a3 * np.sin(3.0 * th) - a2 * np.cos(2.0 * th))
-    ko = _octave(pl, m["octave"])
+    ko = _octave(pl, m["octave"], m["low"])
     if ko is not None:
         y += (ko[0] - 1.0) * np.sin(th) + ko[1] * np.cos(2.0 * th)
     y *= pl.amp
@@ -630,7 +636,7 @@ def _v_sub808(groups, n_phrase, m, tune, rng, dur, seed):
     ph, _f = _phase(pl, tune, drop, wow=_wow(pl.n, m["age"], seed, dur))
     th = TAU * ph
     y = np.sin(th)
-    ko = _octave(pl, m["octave"])
+    ko = _octave(pl, m["octave"], m["low"])
     if ko is not None:
         y = ko[0] * y + ko[1] * np.cos(2.0 * th)        # on the note's phase, so it follows the pitch drop
     x = pl.amp * y
@@ -665,7 +671,7 @@ def _v_deep(groups, n_phrase, m, tune, rng, dur, seed):
         gk = np.exp(lnk_q * math.log(k)) * g1 / np.sqrt(1.0 + (k ** 4) * r4)
         y += sign * gk * np.sin(k * th)
         sign = -sign
-    ko = _octave(pl, m["octave"])
+    ko = _octave(pl, m["octave"], m["low"])
     if ko is not None:
         y += (ko[0] - 1.0) * np.sin(th)
     x = pl.amp * y
@@ -737,7 +743,7 @@ def _v_fm(groups, n_phrase, m, tune, rng, dur, seed):
     xi = np.arange(pl.n)
     a1, dc = _fm_fund(i1[::hop], i2[::hop])
     y = (1.0 - a * np.interp(xi, xg, a1)) * s1 + a * (c - np.interp(xi, xg, dc))   # fundamental: exactly 1, no DC
-    ko = _octave(pl, m["octave"])
+    ko = _octave(pl, m["octave"], m["low"])
     if ko is not None:
         # in cosine phase the octave adds to the carrier's own 2nd harmonic (+cos 2x under a cosine modulator),
         # and the note peaks lower than with it in sine phase
@@ -882,6 +888,11 @@ def _v_reese(groups, n_phrase, m, tune, rng, dur, seed):
     up = np.clip(np.log2(f / 110.0), 0.0, 1.0)                       # sub-octave above A2
     if float(up.max()) > 0.0:
         sub = sub + 0.6 * up * np.sin(np.pi * ph)
+    ko = _octave(pl, m["octave"], m["low"])
+    if ko is not None:
+        # the lowest notes: the sine gives way note by note as the other patches' fundamental does; the octave
+        # above it is there already, the steady saw's 2nd harmonic below the crossover
+        sub = ko[0] * sub
     body = m["body"]                     # the saws below and above the crossover against the sine (1: as they are)
     y = ((sub + body * low)[None, :] + (1.4 * body) * hi) * pl.amp[None, :]
     # the envelope spreads a little of the side signal below the crossover again: remove it
