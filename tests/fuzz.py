@@ -982,6 +982,62 @@ def test_audio_waits_with_its_set():
     print("  [ok] audio waits with its set (the last live track stays named while a process waits for a player)")
 
 
+def test_restarted_audio_begins_anew():
+    """An audio process that the App starts again after a death begins the set anew: while it starts and while it
+    waits for a sound server, the HUD names no track of the dead process but says that the first one is being built."""
+    from types import SimpleNamespace
+    from junglekit import app as app_mod
+    from junglekit.audio import engine
+    from junglekit.config import load_config
+
+    class Restarting(FakeAudio):
+        """An audio process that sends nothing; a start makes a new one."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.proc = object()
+
+        def start(self):
+            super().start()
+            self.proc, self.error, self.status = object(), None, "starting"
+
+        def poll_telemetry(self):
+            return None
+
+    opts = SimpleNamespace(no_audio=False, mute=False, no_boot=True, screensaver=False, scene="rave",
+                           genre="liquid", genre_variant=1, bpm=None, seed=3, mode="ascii", fps=30,
+                           companion="neon", show_companion=False)
+    with _no_sound_players():
+        real_client = engine.AudioClient
+        engine.AudioClient = Restarting
+        try:
+            application = app_mod.App(load_config(), {}, opts)
+        finally:
+            engine.AudioClient = real_client
+    audio = application.audio
+    application._audio_restarts, application._audio_due = 0, None                 # as run() sets them
+    application._audio_restarted = application._audio_back = None
+    live = dataclasses.replace(Telemetry.synthetic(20.0, genre="liquid", genre_variant=1),
+                               track_title="Gone With The Process", key_name="F minor", section="drop 1")
+    application._live, application._live_at = live, 100.0
+    audio.proc, audio.error = None, "audio process killed (signal 9, see audio.log)"
+    audio.status = "error: " + audio.error
+    now = 101.0
+    while not any(call[1:] == ("start",) for call in audio.calls) and now < 200.0:
+        application._keep_audio(now)
+        now += 0.5
+    assert any(call[1:] == ("start",) for call in audio.calls), "the App never started the audio process again"
+    for word in (None, engine.WAITING):     # the new process starts, then waits for a sound server
+        audio.error = word
+        audio.status = "starting" if word is None else "error: " + word
+        application._update_telemetry(now)
+        shown = (application.telem.track_title, application.telem.pattern_text)
+        assert shown == ("", "building the first track"), f"after a restart, while the UI says {word!r}: {shown}"
+        now += 1.0
+    print("  [ok] restarted audio begins anew (no track of the dead process is named while the new one starts or "
+          "waits)")
+
+
 def test_audio_engine_load_failure():
     """An audio engine that cannot be loaded (a broken module after an update, a missing library) is named in a
     word that fits the boot screen's row and points to audio.log, which holds the traceback."""
@@ -1124,6 +1180,7 @@ def main() -> int:
         test_tempo_at_start()
         test_style_and_set_at_start()
         test_audio_waits_with_its_set()
+        test_restarted_audio_begins_anew()
         test_audio_engine_load_failure()
         test_replay_tempo()
         test_cli_smoke()

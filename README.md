@@ -206,7 +206,7 @@ with. `--start drop` begins at a track's first drop instead of its intro.
 | `-s`, `--scene SCENE` | start on a scene, by key or number; its style comes along unless the style is locked |
 | `-g`, `--genre STYLE` | style of the set |
 | `--genre-variant MOOD` | `focus`, `cruise` or `rave` (or `0`, `1`, `2`) |
-| `--bpm BPM` | hold this tempo (120 to 200) instead of following the set |
+| `--bpm BPM` | hold this tempo (120 to 200) instead of following the set; `0` follows the set even when `config.toml` holds a tempo |
 | `--seed N` | set number N (the app shows it; quitting prints the command that replays the set) |
 | `--mode ascii\|blocks` | render mode |
 | `--fps N` | frames per second, 4 to 60 (default 30) |
@@ -236,8 +236,9 @@ If there is no sound, the reason is on the boot screen and in the mixer, and
 `~/.cache/junglekit/audio.log` names every player that was tried and how it ended, with what to
 install when there is none (or, when the audio engine itself failed to load, why). When the sound
 server goes away (a PipeWire or PulseAudio restart, a slow resume from suspend), the set waits where
-it was and comes back by itself: at once when the server makes its socket anew, otherwise at the next
-round of tries, at most ten seconds later; the players are tried for a minute. If the audio process
+it was and comes back by itself: at once when the server makes its socket anew (within about a second
+when it starts serving a moment later), otherwise at the next round of tries, at most ten seconds
+later; the players are tried for about a minute. If the audio process
 ends (it gave up, or the system ran out of memory), the app starts it again after 2, 5 and 15 seconds
 and then every minute; the set then begins again from its opening, and the HUD says AUDIO RESTARTED
 once the sound is back.

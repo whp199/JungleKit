@@ -893,16 +893,21 @@ class Desk:
     # The bell at 4.5 kHz gives the top of the mix back a little of the level that the side EQ below takes out of it
     EQ = (("hp4", 27.0), ("peak", 150.0, 0.75, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5),
           ("blp", 18500.0, 3))
-    # the top of the image closer in, by about 2 dB from 3.5 to 8 kHz: the snap of the drums stays in the middle and
-    # the hiss and sizzle between the hits do not spread out to the sides.  Above 9 kHz a shelf gives the air back
-    # most of its width: up there the cymbals of most breaks already sit near the middle, and taken in further the
-    # very top of the mix closes in; given all of it back, the top of the widest mixes spreads too wide
-    SIDE_EQ = (("hs", 3000.0, -2.25), ("peak", 3500.0, -0.5, 2.0), ("peak", 7000.0, -0.5, 1.4), ("hs", 9000.0, 2.5))
+    # the top of the image closer in, by about 2 dB from 3.5 to 6 kHz and nearly 3 dB around 7.5 kHz: the snap of
+    # the drums stays in the middle and the hiss and sizzle between the hits do not spread out to the sides.  Above
+    # 9 kHz a shelf gives the air back most of its width: up there the cymbals of most breaks already sit near the
+    # middle, and taken in further the very top of the mix closes in; given all of it back, the top of the widest
+    # mixes spreads too wide.  The dip under the shelf's corner is narrow, so the shelf's own rise does not
+    # widen the sizzle at 6-8 kHz with the air
+    SIDE_EQ = (("hs", 3000.0, -2.25), ("peak", 3500.0, -0.5, 2.0), ("peak", 7500.0, -1.75, 3.0), ("hs", 9000.0, 2.5))
     # the side falls 12 dB/octave below this, so what rooms and reverbs leave down there gathers in the middle under
     # the kick and the bass; the sub itself is mono already, because its sources are
     SIDE_HP = 75.0
     WIDTH = 1.0
-    GLUE = dict(thresh_db=-16.0, ratio=2.0, attack_ms=30.0, release_ms=220.0, knee_db=8.0,
+    # the glue's attack is slower than the kick's body: where the kick leaves a bar or half a bar out, the glue has let
+    # go by the downbeat that follows, and a quicker attack would take its whole reduction on that one hit and pull the
+    # mix down behind it, a pump on every such bar
+    GLUE = dict(thresh_db=-16.0, ratio=2.0, attack_ms=60.0, release_ms=220.0, knee_db=8.0,
                 makeup_db=0.5, sc_hp=100.0)
     CEILING_DB = -1.5              # sample peaks
     TRUE_PEAK_DB = -1.1            # ... and what lies between the samples

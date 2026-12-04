@@ -828,6 +828,7 @@ class App:
             self._audio_due = None
             self._audio_restarts += 1
             self._audio_restarted = now
+            self._live = None                       # the new process begins the set anew: the old track is over
             audio.start()
 
     def _loop(self):

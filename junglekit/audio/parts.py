@@ -1003,6 +1003,19 @@ def bass_pattern(tr: Track, sec: Sec, sb: int) -> dict | None:
     return main or light
 
 
+def _line_patch(tr: Track, sec: Sec, pat: dict) -> str:
+    """The patch a bass line plays on in this section (the bass bus opens its low-pass for the same one)."""
+    patch = tr.bass_patch.get(pat["id"], "sub")
+    if tr.style.reese >= 0.7 and patch != "reese" and "reese" in tr.bass_patch.values() and \
+            tr.bass_light is not None and pat["id"] == tr.bass_light["id"] and pat["tags"][0] != "jazzy" and \
+            not _light_section(sec):
+        # a reese style is its reese: where a calm mood plays the light line in a groove or a drop, it plays it
+        # on the track's reese too, and only its intros, builds and breakdowns keep the sub (a walking line
+        # keeps its round bass, as everywhere)
+        patch = "reese"
+    return patch
+
+
 def _bass_tile(ctx: Ctx, harm, start_sb: int):
     """Notes of the bass tile that starts at section bar ``start_sb`` -> (notes, bars, patch, pattern).
     A tile restarts the 2-bar pattern on a chord of two bars or more. Under one chord per bar the pattern runs on
@@ -1038,21 +1051,19 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
             s0 = st - first
             ln = min(ln, nb * 16 - s0)
             out.append((s0, ln, int(midi), int(slide), float(vel)))
-        patch = tr.bass_patch.get(pat["id"], "sub")
-        if tr.style.reese >= 0.7 and patch != "reese" and "reese" in tr.bass_patch.values() and \
-                tr.bass_light is not None and pat["id"] == tr.bass_light["id"] and pat["tags"][0] != "jazzy" and \
-                not _light_section(sec):
-            # a reese style is its reese: where a calm mood plays the light line in a groove or a drop, it plays it
-            # on the track's reese too, and only its intros, builds and breakdowns keep the sub (a walking line
-            # keeps its round bass, as everywhere)
-            patch = "reese"
-        return out, nb, patch, pat
+        return out, nb, _line_patch(tr, sec, pat), pat
 
     return _memo(tr, ("bass", sec.index, start_sb, ctx.cap), make)
 
 
 _RESUME_S = 0.01     # fade-in of a held sound that goes on after a cut at the bar line: no click on a low note
 _DEEP_ROOT = 31      # G1, 49 Hz: a root at or below it is heard through its 2nd and 3rd harmonics on small speakers
+
+
+def _line_seed(tr: Track) -> int:
+    """Seed of the track's bass sounds. The set's seed alone gives two tracks that play the same notes on the same
+    patch the very same sound; with the track's index in it no two of 97 tracks in a row share one."""
+    return (tr.seed + tr.index) % 97
 
 
 def _bass_root(harm, i: int) -> int:
@@ -1093,7 +1104,7 @@ def _drone(ctx: Ctx) -> None:
     # more so: its 2nd and 3rd about 17.5 dB under the root carry its pitch on speakers that drop the root
     low = {"tone": 0.95, "warmth": 0.5} if midi <= _DEEP_ROOT else {"tone": 0.4}
     sp = spec("bass:line", patch="sub", notes=[[0.0, round(dur, 4), midi, 0.6]], dur=round(dur, 4),
-              seed=tr.seed % 97, macro={**low, "decay": 1.0, "glide": 0.3})
+              seed=_line_seed(tr), macro={**low, "decay": 1.0, "glide": 0.3})
     lvl = G["drone"] * tr.drone * (1.0 if sec.on["pad"] >= 1.0 else 0.6) * _breath(ctx)
     if resume:
         ctx.add("bass", 0.0, sp, lvl, offset=bic * ctx.bar_s, fade_in=_RESUME_S)
@@ -1105,6 +1116,10 @@ def _drone(ctx: Ctx) -> None:
 # holds its notes, as a reese line does, then carries about 2 dB more than one whose notes die away, and
 # takes that much room from the drums.
 _BASS_DB = {"reese": -2.0}
+# The light line that a reese style plays on its reese (_line_patch) was written for the sub. It keeps the sub's
+# level (no reese trim), so that its sine carries the weight the sub did, and its saws stand this far under the
+# reese's own (body 0.6, 4.4 dB): at full body they pile 125-400 Hz onto the body of the breaks in a calm groove.
+_LIGHT_REESE_BODY = 0.6
 
 
 def write_bass(ctx: Ctx) -> None:
@@ -1143,6 +1158,9 @@ def write_bass(ctx: Ctx) -> None:
             row.append(1)
         seq.append(row)
     macro = {"glide": glide}
+    trim = _BASS_DB.get(patch, 0.0)
+    if patch == "reese" and tr.bass_patch.get(pat["id"], "sub") != "reese":
+        trim, macro["body"] = 0.0, _LIGHT_REESE_BODY
     lowest = min(n[2] for n in notes)
     if patch in ("sub", "deep") and lowest <= _DEEP_ROOT:
         macro["tone"] = 0.75                     # the lowest roots need their harmonics to be heard
@@ -1150,8 +1168,8 @@ def write_bass(ctx: Ctx) -> None:
         # ... and under A1 the octave above them, which the patch brings in note by note while the fundamental
         # gives way to it: E1 to F#1 then carry on small speakers like the roots above them
         macro["octave"] = 1.0
-    sp = spec("bass:line", patch=patch, notes=seq, dur=round(nb * ctx.bar_s, 5), seed=tr.seed % 97, macro=macro)
-    lvl = G["bass"] * db(_BASS_DB.get(patch, 0.0)) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
+    sp = spec("bass:line", patch=patch, notes=seq, dur=round(nb * ctx.bar_s, 5), seed=_line_seed(tr), macro=macro)
+    lvl = G["bass"] * db(trim) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
     if sec.role == "breakdown":
         lvl *= 0.5
     if resume:
@@ -1163,9 +1181,10 @@ def write_bass(ctx: Ctx) -> None:
 # ----------------------------------------------------------------------------- pads
 
 _PAD_VOICES = (4, 5, 5, 6, 6)        # most notes of a pad chord per energy level
-_PAD_WIDTH_ALONE = (0.30, 0.20)      # stereo width of a pad with no bass line under it: beatless, with drums
-#                                      (the patches' own is 0.5, which is side as loud as mid; 0.30 is about 6 dB
-#                                      under, 0.20 about 9)
+_PAD_WIDTH_ALONE = (0.30, 0.20, 0.12)  # stereo width of a pad with no bass line under it: beatless, with a break
+#                                      filtered far down, beside the drums (the patches' own is 0.5, which is side as
+#                                      loud as mid; 0.30 is about 6 dB under, 0.20 about 9, 0.12 about 13)
+_PAD_BREAK_LP = 1500.0               # Hz: a break low-passed under this is a far-off thump, not drums a pad sits beside
 _PAD_WIDTH_FULL = 0.42               # ... and under drums and bass in the calmer sections, where the pad is loud
 #                                      (side 1.5 dB down): the centre stays the drums'. Such a section is meant to be
 #                                      about as wide as a beatless one (side 6 to 9 dB under the mid)
@@ -1227,11 +1246,16 @@ def write_pads(ctx: Ctx) -> None:
     send = (0.22 + 0.2 * tr.style.space) * db(SB.curve(EM["reverb"]["pad_keys_send_db"], e) + 8.0)
     macro = dict(tr.pad_macro)
     alone = sec.on["bass"] <= 0.0
+    # the break with its top open in this bar is drums the pad sits beside, at half and high-passed too (a layer
+    # coming in, a groove rolling out); one filtered far down is a thump in the distance
+    lp = _ramp(sec.auto.get("break_lp", SB.curve(EM["break_lp_hz"], e)), min(ctx.sb, sec.bars - 1), sec.bars)
+    beside = sec.on["breaks"] > 0.0 and min(lp) >= _PAD_BREAK_LP
     if alone:
-        # the pad is most of the mix here: keep its image in front and the drums' centre clear
-        macro["width"] = _PAD_WIDTH_ALONE[sec.on["breaks"] > 0.0]
+        # the pad is most of the mix here: keep its image in front and the drums' centre clear.  Beside the drums,
+        # with nothing under them, its width and its hall are what is left at the sides: they come in further
+        macro["width"] = _PAD_WIDTH_ALONE[2 if beside else int(sec.on["breaks"] > 0.0)]
         if sec.on["breaks"] > 0.0:
-            send *= 0.6
+            send *= 0.35 if beside else 0.6
     elif sec.on["breaks"] > 0.0 and sec.e < 0.62 and "width" not in macro:
         macro["width"] = _PAD_WIDTH_FULL
     sp = spec("pads:chord", patch=tr.pad, midis=notes, dur=round(dur, 4), seed=(tr.seed + i) % 89, macro=macro,
@@ -1252,7 +1276,7 @@ def write_pads(ctx: Ctx) -> None:
         top = sorted({n + 12 if n + 12 <= hi else n for n in notes[-3:] if n <= hi})
         if len(top) >= 2 and any(n not in notes for n in top):
             sp2 = spec("pads:chord", patch=tr.pad_air, midis=top, dur=round(dur, 4), seed=(tr.seed + i) % 83,
-                       macro={"tone": 0.45, "motion": 0.6, "width": 0.3 if alone else 0.5},
+                       macro={"tone": 0.45, "motion": 0.6, "width": (0.2 if beside else 0.3) if alone else 0.5},
                        attack=round(min(0.5 * dur, 3.0), 3), release=3.2, vel=0.6)
             ctx.add("pad", 0.0, sp2, G["air"] * (1.0 if on >= 1.0 else 0.6), space=min(0.9, send * 1.4))
 
@@ -1526,6 +1550,9 @@ def write_keys(ctx: Ctx) -> None:
     half = 1.0 if on >= 1.0 else 0.55
     trim = _trim("keys", e) * half
     send = (0.10 + 0.14 * tr.style.space) * db(SB.curve(EM["reverb"]["pad_keys_send_db"], e) + 8.0)
+    lp = _ramp(sec.auto.get("break_lp", SB.curve(EM["break_lp_hz"], e)), min(sb, sec.bars - 1), sec.bars)
+    if sec.on["bass"] <= 0.0 and sec.on["breaks"] > 0.0 and min(lp) >= _PAD_BREAK_LP:
+        send *= 0.5          # drums with nothing under them: the keys' rooms stay behind the drums, not beside them
     budget = lay["tonal_onsets_per_bar_max"]
     used = 0.0
     m = ctx.marks
@@ -1719,13 +1746,27 @@ def write_fx(ctx: Ctx) -> None:
                      if "sub_drop" in p.out and s.on["bass"] > 0.0
                      and not _long_low_note(Ctx(tr, ctx.deck, s.start, s, 0, ctx.bpm, ctx.mood, ctx.bank)))
 
+    def impact_places() -> tuple:
+        """Bars on which the track's own sections land an impact: the first bar of a section with bass after one
+        that ends with an impact."""
+        return tuple(s.start for p, s in zip(tr.secs, tr.secs[1:]) if "impact" in p.out and s.on["bass"] > 0.0)
+
     def take(kind: str, land: int) -> int:
         """The take of a shot that lands on bar ``land`` of the track: in this track's set, the one after the
         take of the place before it where such a shot can land (the plan is drawn bar by bar from the track
         alone, so it counts these places, not the shots heard)."""
         drops = {c for c, k in tr.cue_in if k == "drop"}
         if kind == "impact":
-            at = {s.start for p, s in zip(tr.secs, tr.secs[1:]) if "impact" in p.out} | drops | {c + 16 for c in drops}
+            # Counted where they sound, as the sub drops are: every drop cue counted as a place put two impacts
+            # heard one after the other on the same take whenever the cues the track did not come in on lay
+            # between them. The impacts of the sections are counted; one that lands anywhere else (the
+            # hand-over's, on the cue the track comes in on or 16 bars after it, or one asked for) takes the one
+            # three after the place before it: not that place's take, nor the next two places', so the first
+            # three impacts heard from a track that comes in on one are three takes.
+            at = _memo(tr, ("impacts",), impact_places)
+            if land not in at:
+                return _SHOT_TAKES * (tr.index % _SHOT_SETS) + \
+                    (tr.seed + tr.index // _SHOT_SETS + sum(1 for b in at if b < land) + 2) % _SHOT_TAKES
         elif kind == "sub_drop":
             # A track comes in on one of its cues only, and a section's sub drop sounds only where it is not left
             # out, so counting every cue and every section end would put two sub drops heard one after the other
@@ -1790,6 +1831,12 @@ def write_fx(ctx: Ctx) -> None:
 # ----------------------------------------------------------------------------- buses
 
 _BASS_OPEN = {"upright": 5.0, "fm": 3.0, "reese": 4.0}
+# The kick's energy trim (stylebook) lifts the layer kick by up to 1.6 dB in the calmer grooves over this curve, where
+# it would otherwise sit about 10 dB under a held bass at 30-90 Hz. A sheet that reaches its tail at once and holds it
+# (glide_fast: 4.5 dB more at 30-90 Hz over its first 120 ms than the other sheets) stands within about 3 dB of the
+# bass there already, and its bus gives the lift back.
+_KICK_UNLIFTED_DB = [(0.45, -3.0), (0.7, -1.0), (0.85, 0.0), (1.0, 0.0)]
+_KICK_LEADS = ("glide_fast",)
 
 
 def _ramp(val, k: int, n: int) -> tuple[float, float]:
@@ -1805,6 +1852,13 @@ def _dev_ramp(name: str, key: str, r: int):
     row = SB.TRANSITIONS[name]["auto"].get(key, {})
     v = row.get(f"-{r}") if isinstance(row, dict) else None
     return (float(v[0]), float(v[1])) if v else None
+
+
+def _kick_steer(tr: Track, e: float) -> float:
+    """Gain of the kick bus: 1, or for a kick that leads its bass already, what takes the energy lift back."""
+    if tr.kick.get("sheet") not in _KICK_LEADS:
+        return 1.0
+    return db(min(0.0, SB.curve(_KICK_UNLIFTED_DB, e) - SB.curve(EM["stem_trim_db"]["kick"], e)))
 
 
 def _own_low(hz: float) -> float:
@@ -1873,9 +1927,10 @@ def track_buses(ctx: Ctx, irs: dict) -> dict:
     lmute, lgain = mute, gain
     if d.get("bass_out_1bar", 0) == 1:
         lgain = (0.0, 0.0)
-    out["kick"] = Bus(gain=lgain, mute=lmute)
+    ks = _kick_steer(tr, e)
+    out["kick"] = Bus(gain=(lgain[0] * ks, lgain[1] * ks), mute=lmute)
     pat = bass_pattern(tr, sec, ctx.sb)
-    patch = tr.bass_patch.get(pat["id"], "sub") if pat else "sub"
+    patch = _line_patch(tr, sec, pat) if pat else "sub"
     blp = _ramp(sec.auto["bass_lp"], k, n) if "bass_lp" in sec.auto else None
     if blp is None:
         v = SB.curve(EM["bass"]["lp_hz"], e)

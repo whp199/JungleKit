@@ -51,6 +51,8 @@ _DJ_FX = {
                        (17, "impact", "B")),
     "breakdown_swap_16": ((13, "riser_4", "B"), (17, "crash", "B"), (17, "sub_drop", "B")),
 }
+# shots that build into a bar line, by the take they draw on: a deck plays one of a kind into a bar line
+_BUILD_SHOTS = {"riser_4": "riser", "riser_8": "riser", "rev_cym_1": "revcym", "rev_cym_2": "revcym"}
 _SOON = {"blend16_quick": 1.0, "hp_filter_out_16": 1.0, "echo_out_16": 0.8, "cut_on_one_8": 0.5,
          "reverb_freeze_cut_8": 0.25, "ambient_wash_16": 0.4}
 _MIX_MEMORY = 24      # hand-overs of a mood over which its recipes keep the shares its weights give them
@@ -73,6 +75,14 @@ def _heard(side: dict, i: int, on: dict) -> bool:
 
 def _lin(db: float) -> float:
     return 0.0 if db <= -90.0 else 10.0 ** (db / 20.0)
+
+
+def _crash(ev) -> bool:
+    """A crash cymbal, struck or from a drum machine."""
+    if ev.stem != "grit" or getattr(ev.src, "fn", "") not in ("cymbals:hit", "machines:hit"):
+        return False
+    kw = ev.src.kwargs()
+    return kw.get("piece") == "crash" if ev.src.fn == "cymbals:hit" else kw.get("voice") == "cr"
 
 
 def _beatless(rec: dict) -> bool:
@@ -552,8 +562,11 @@ class Composer:
                         if need == "next:bass" and sec.on["bass"] <= 0.0:
                             continue
                         land.add(name)
+        own = dict(devs)                                  # what the deck's own section plays into its next bar line
         for t, who in ((pl.tin, "B"), (pl.tout, "A")):
-            if t is None or not (t.g0 <= g < t.g0 + t.bars):
+            # a recipe's shots may land on the bar line that ends it: the cut and the breakdown swap drop the new
+            # track in on the bar after their last one
+            if t is None or not (t.g0 <= g <= t.g0 + t.bars):
                 continue
             i = g - t.g0 + 1                              # 1-based bar of the recipe
             for first, name, whom in _DJ_FX.get(t.rec["id"], ()):
@@ -565,6 +578,11 @@ class Composer:
                     if i == first:
                         land.add(name)
                 elif first <= i < first + n:
+                    # where the section already builds into the same bar line with a riser or a reverse cymbal of
+                    # its own, the recipe's would play the same take of it a few bars late on top
+                    kind = _BUILD_SHOTS.get(name)
+                    if kind and any(_BUILD_SHOTS.get(k) == kind and r == first + n - i for k, r in own.items()):
+                        continue
                     devs[name] = first + n - i
         return devs, land
 
@@ -827,6 +845,7 @@ class Composer:
         used = set()
         chaos = 0.0
         drums: list = []                                   # (place, its drum marks, its buses)
+        decks: list = []                                   # (place, its context, its buses)
         for pl in active:
             dm = m if pl is front else Marks()
             ctx, bs = self._deck(pl, g, bpm, real, pl is front, dm)
@@ -838,8 +857,10 @@ class Composer:
             for stem, b in bs.items():
                 buses[(deck, stem)] = b
             drums.append((pl, dm, bs))
+            decks.append((pl, ctx, bs))
             if pl is front:
                 chaos = ctx.chaos
+        events = self._one_crash(decks, events)
         self._heard_drums(m, front, drums)
         for deck in (0, 1):
             if deck not in used:
@@ -882,14 +903,30 @@ class Composer:
             m.is_breakdown = False
         text = f"{tr.title}  ·  {tr.key_name}  ·  {bpm:.0f} BPM  ·  {m.section}"
         t = self._trans_at(g)
-        if t is not None and len(active) > 1:
+        if t is not None:
             other = next((p for p in active if p is not front), None)
+            if other is None and g < t.g0 + t.swap:
+                # an echo or a freeze into the new track's first bar sends the old track out before the new one has
+                # begun: the new one is on its way in from the hand-over's first bar all the same
+                other = next((p for p in self.places if p.tin is t), None)
             if other is not None:
                 m.mix_title = other.tr.title
                 m.mix_in = other.tr.index > tr.index
                 text += f"  ·  mixing {'into' if m.mix_in else 'out of'} {other.tr.title}"
         m.text = text
         return BarPlan(g, float(bpm), events, m, buses, duck), need
+
+    @staticmethod
+    def _one_crash(decks: list, events: list) -> list:
+        """Two decks that crash on the same downbeat flam and ring twice as loud. The bar keeps one crash: that of
+        the deck whose drums are heard, then of the one that lands a crash there (the hand-over's or its own
+        section's), then of the one coming in."""
+        hit = [x for x in decks if any(_crash(ev) for ev in x[1].ev)]
+        if len(hit) < 2:
+            return events
+        keep = max(hit, key=lambda x: (x[2]["grit"].gain[0] >= 0.1, "crash" in x[1].land, x[0].tr.index))
+        drop = {id(ev) for _pl, ctx, _bs in hit if ctx is not keep[1] for ev in ctx.ev if _crash(ev)}
+        return [ev for ev in events if id(ev) not in drop]
 
     @staticmethod
     def _heard_drums(m: Marks, front: Place, drums: list) -> None:

@@ -398,7 +398,7 @@ _EQ_SNARE = [("hp", 95.0, 0.7), ("peak", 200.0, 2.0, 0.9), ("peak", 700.0, 2.5, 
 # and a high-pass at 75 Hz, whose phase turns the side against the mid in the low mids.
 # A break's version of its room is chosen by how its kick, its snare and its loop sit after these (see _room_draw).
 _MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 0.75, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5)]
-_MASTER_SIDE = [("hs", 3000.0, -2.25), ("peak", 3500.0, -0.5, 2.0), ("peak", 7000.0, -0.5, 1.4), ("hs", 9000.0, 2.5),
+_MASTER_SIDE = [("hs", 3000.0, -2.25), ("peak", 3500.0, -0.5, 2.0), ("peak", 7500.0, -1.75, 3.0), ("hs", 9000.0, 2.5),
                 ("hp", 75.0, 0.7071)]
 # The side of the room pair above 3 kHz.  Its left and right are independent noise, about as wide at 5-8 kHz as at
 # 1 kHz, and the room makes nearly all of a break's side above 2 kHz (the overheads' pans add a few tenths of a dB):
@@ -1223,6 +1223,46 @@ def _clip(x: np.ndarray, top_db: float, os: int = 2) -> np.ndarray:
     return y / (float(np.max(np.abs(y))) + 1e-12)
 
 
+# The air a sampler's converter filters take off a break that is pitched up only a little: the thrifty rate of the
+# S950 (its filters at 9 and 8.5 kHz) leaves a break played at 1.25 times its native tempo, as the slower styles play
+# it, 2 dB short at 10 kHz and 17 dB at 12.5 kHz, and the hits sound as if under a blanket.  The producer gives back
+# half of what is lost beyond the first _AIR_KEEP_DB, up to _AIR_MAX_DB, as a bell at 11 kHz (an octave wide) on the
+# hits alone (_hit_gate): the stick and the cymbal onsets open up, the images the converter leaves above 13 kHz are
+# lifted less than the band under them, and the hiss and the room between the hits stay where they were.  A break
+# pitched up further, or sampled at a better rate, has lost less than that up there, even at the slowest tempo its
+# style plays it, and gets nothing: the dull edge it keeps is the sampler's own colour.
+_AIR_HZ = 11000.0
+_AIR_KEEP_DB = 2.0
+_AIR_MAX_DB = 3.0
+
+
+def _sampler_loss(color: str, speed: float) -> float:
+    """dB that the converter filters of sampler ``color`` take off at 10 and 12.5 kHz (the mean of the two) once
+    the break plays ``speed`` times its native tempo (``fx.rate_reduce``: anti-alias filter at 0.45 times the rate)."""
+    rate, _bits, aa, _hold, rfc, ro, _drive = fx.SAMPLER_MODELS[color]
+    spec = [("blp", rfc * speed, ro)] + ([("blp", 0.45 * rate * speed, aa)] if aa > 0 else [])
+    h = np.abs(filt.response(np.array([10000.0, 12500.0]), spec))
+    return float(-np.mean(20.0 * np.log10(np.maximum(h, 1e-6))))
+
+
+def _hit_gate(x: np.ndarray) -> np.ndarray:
+    """0..1 per sample: how far the 5-10 kHz band of ``x`` stands over its median, nothing up to 6 dB over it and
+    all from 12 dB over it, rising a hop (1.3 ms) ahead of a hit and falling by 1/e in 25 ms after it: a hit's crack
+    and the onset of its cymbal are inside, the hiss and the room between the hits are not."""
+    hop = 64
+    n = x.shape[1]
+    m = max(1, n // hop)
+    band = filt.eq(x.mean(axis=0), [("hp", 5000.0, 0.7071), ("lp", 10000.0, 0.7071)], tail=0.0)
+    lv = 10.0 * np.log10(np.mean(np.square(band[:m * hop]).reshape(m, hop), axis=1) + 1e-20)
+    g = np.clip((lv - float(np.median(lv)) - 6.0) / 6.0, 0.0, 1.0)
+    g[:-1] = np.maximum(g[:-1], g[1:])
+    rel = math.exp(-hop / (0.025 * SR))
+    gl = g.tolist()
+    for i in range(1, m):
+        gl[i] = max(gl[i], gl[i - 1] * rel)
+    return np.interp(np.arange(n), np.arange(m) * hop + 0.5 * hop, np.asarray(gl))
+
+
 # ----------------------------------------------------------------------------------------------
 # render
 # ----------------------------------------------------------------------------------------------
@@ -1472,10 +1512,14 @@ def _render(name, bpm, seed, take, color, crush, room):
     del dry
     w = w[:, m_pre:m_pre + n_out]
     w *= 1.0 / (float(np.max(np.abs(w))) + 1e-12)
+    air = min(_AIR_MAX_DB, 0.5 * (_sampler_loss(color, speed) - _AIR_KEEP_DB))
+    gate = _hit_gate(w) if air > 0.0 else None
 
     def master(top_db: float, os: int) -> np.ndarray:
         # clip, then the top octaves are soft-clipped on their own (the dense "air" of a sampled record)
         o = fx.air_sat(_clip(w, top_db, os), fc=4000.0, thresh=1.3, os=os)
+        if gate is not None:
+            o += gate * (filt.eq(o, [("peak", _AIR_HZ, air, 1.0)], tail=0.02) - o)
         # the saturator makes its own harmonics above 12 kHz on every hit: the sampler's output filter
         # (12 dB/octave at 13.5 kHz) and the producer's last touch at 10 kHz come after it
         o = filt.eq(o, chain["last"], tail=0.02)
@@ -1546,7 +1590,7 @@ def _render(name, bpm, seed, take, color, crush, room):
     }
     info = {"hits": hits, "clip_db": top, "lift_db": lift, "lufs_first": lk0, "gr_max": gr_max, "onset": onset,
             "t16": t16, "rendered": sum(1 for h in hits if plan.get(id(h), h) is h), "color": color,
-            "room_draw": draw}
+            "room_draw": draw, "air_db": max(0.0, air)}
     return res, info
 
 

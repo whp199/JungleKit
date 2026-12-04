@@ -6,9 +6,9 @@
 Every shot is synthesised from scratch (NumPy only), is deterministic in its arguments, has its
 sample peak at -6 dBFS, is mono below 150 Hz (the side signal is high-passed in zero phase between
 150 and 300 Hz) and never raises: unknown kinds fall back to "riser", non-finite or out-of-range
-numbers are clamped, unknown macro keys are ignored. Risers, reverse cymbals and impacts are the
-exception to the peak: a set plays them in takes (seeds), and the takes of each of these kinds are
-matched in loudness instead (``LEVEL_LUFS``), which leaves their peaks within about 3 dB of -6 dBFS.
+numbers are clamped, unknown macro keys are ignored. Risers, tone risers, reverse cymbals and impacts
+are the exception to the peak: a set plays them in takes (seeds), and the takes of each of these kinds
+are matched in loudness instead (``LEVEL_LUFS``), which leaves their peaks within about 3 dB of -6 dBFS.
 
 ``tune`` is the key of the track in CENTS above C (the convention of every builder in the kit):
 0 = C, 200 = D, 900 = A; only the pitch class counts, so 1200 is C again. Each shot puts its pitched
@@ -1530,10 +1530,10 @@ TIMED = ("riser", "tone_riser", "sweep", "revcym", "whoosh")      # climax on ro
 # (K-weighted, ITU-R BS.1770), in LUFS of the shot as it comes out. Scaled to the same peak, two takes of a
 # riser differ by up to 4 dB there and two impacts by 2 (their noise peaks and their tremolo strokes fall
 # differently), so a drop would land on a weaker riser than the one before for no reason. The levels are
-# what the takes gave on average at -6 dBFS peak, so the kinds keep their place in the mix. Tone risers
-# (within 0.3 dB of one another anyway), sub drops (whose takes differ by design) and the sounds of nature
-# keep the peak.
-LEVEL_LUFS = {"riser": -13.0, "revcym": -17.7, "impact": -19.8}
+# what the takes gave on average at -6 dBFS peak, so the kinds keep their place in the mix. The tone riser
+# takes the riser's place in every third build: at the same peak it came out 3 dB over it, so it lands at
+# the riser's level. Sub drops (whose takes differ by design) and the sounds of nature keep the peak.
+LEVEL_LUFS = {"riser": -13.0, "tone_riser": -13.0, "revcym": -17.7, "impact": -19.8}
 _K_WEIGHTING = (("hs", 1681.97, 3.99984, 0.7071752), ("hp", 38.135, 0.5003))
 
 

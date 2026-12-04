@@ -107,7 +107,11 @@ LIVE_CACHE_MB = 400.0          # sounds the live engine keeps in memory: this mu
 WAV_FADE_IN = 0.002            # seconds: takes the click off an export that starts in mid-note
 WAV_MAX_BLOCKS = (0xFFFFFFFF - 36) // (BLOCK * 4)
 WAV_MAX_SECONDS = WAV_MAX_BLOCKS * BLOCK / SR
-TELEMETRY_DELAY = 4            # blocks a Telemetry waits so the picture lands with the sound
+TELEMETRY_DELAY = 4            # blocks a Telemetry waits so the picture lands with the sound (AAudio; see _PipeSink)
+# Blocks a player's pipe holds. With the player's own 70 ms that is about a quarter of a second of sound in hand, which
+# carries the music over a moment when a busy machine keeps the audio process from running; a fader move is heard
+# that much later.
+PIPE_BLOCKS = 8
 LAYER_KEYS = STEMS
 
 
@@ -673,6 +677,8 @@ def _close_player(proc, grace: float = 0.3) -> None:
 class _PipeSink:
     """Subprocess player reading raw s16le 48 kHz stereo PCM from stdin."""
 
+    delay = PIPE_BLOCKS + 2         # blocks a Telemetry waits: the pipe is kept nearly full, then the player's 70 ms
+
     def __init__(self, proc):
         self.proc = proc
         self.fd = proc.stdin.fileno()
@@ -754,7 +760,7 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
         fd = proc.stdin.fileno()
         try:
             import fcntl
-            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, BLOCK * 4 * 2)
+            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, BLOCK * 4 * PIPE_BLOCKS)
         except (OSError, AttributeError, ImportError):
             pass
         os.set_blocking(fd, False)
@@ -925,11 +931,14 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
         down = 0.0                          # since when no player plays (0.0: one does)
         tries = 0                           # tries of the players since then
         # tries that found no player since one last played for RESET_SECS, or since a sound server came back: the
-        # pause before the next round grows with them
+        # pause before the next round grows with them. A new outage counts again from the players that stopped soon
+        # after their start, not from the last outage's tries: a short drop-out after a long one is short again.
         rounds = 0
+        short = 0                           # players in a row that stopped within RESET_SECS of their start
+        away = False                        # a round found the server away since a player played for RESET_SECS
         retry_at = 0.0
         if sink is None:
-            down, tries, rounds, note = now, 1, 1, WAITING
+            down, tries, rounds, note, away = now, 1, 1, WAITING, True
             retry_at = now + RETRY_SECS[0]
             _log(f"no audio player plays: {_failures() or _no_player()[1]}; trying again in {RETRY_SECS[0]:g} s")
         elif _failures():
@@ -969,7 +978,7 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                         time.sleep(0.05)
                     continue
                 if seen != mark:
-                    rounds = min(rounds, 1)         # a server on its way back may need a moment: short pauses again
+                    rounds = 0                      # a server on its way back may need a moment: short pauses again
                 mark = seen
                 sink, name = _open_backend(backend, every=True)
                 now = time.monotonic()
@@ -977,7 +986,7 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                     tries += 1
                     rounds += 1
                     if _refused():
-                        note = WAITING
+                        note, away = WAITING, True
                     if now - down >= GIVE_UP_SECS:
                         _log(f"no audio player has played for {now - down:.0f} s ({tries} tries, the last: "
                              f"{_failures() or _no_player()[1]}): giving up")
@@ -1001,7 +1010,7 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 pending = memoryview(pcm)
                 if telem is not None:
                     held.append(telem)
-                    if len(held) > TELEMETRY_DELAY:
+                    if len(held) > getattr(sink, "delay", TELEMETRY_DELAY):
                         _tell(conn, ("telemetry", held.popleft()))
 
             n = sink.write(pending)
@@ -1018,8 +1027,8 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                     note = None
                 # the pauses between rounds start short again only once a player has kept playing: one that
                 # dies a moment after each start would otherwise be tried again every second or so for good
-                if rounds and fed >= RESET_SECS * SR * 4:
-                    rounds = 0
+                if (rounds or away) and fed >= RESET_SECS * SR * 4:
+                    rounds, away = 0, False
                 continue
             if n == 0 and now - last_io < STALL_SECS:
                 if note is None and now - last_io >= STALL_NOTE_SECS:
@@ -1048,13 +1057,17 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 _strikes.pop(name, None)
             else:
                 _strikes[name] = _strikes.get(name, 0) + 1
+            short = short + 1 if lived < RESET_SECS else 0
             time.sleep(0.15)
             mark = _server_mark()
             sink, name = _open_backend(backend)
             now = time.monotonic()
             if sink is None:
-                down, tries, rounds = now, 1, rounds + 1
-                if _refused():
+                # a new outage starts with short pauses, unless players keep stopping soon after their start
+                down, tries, rounds = now, 1, min(rounds, short) + 1
+                # every player may be left out for failing before: when a round found the server away a moment
+                # ago, that is what the UI hears now rather than after the first pause
+                if _refused() or away:
                     note = WAITING
                 pause = RETRY_SECS[min(rounds, len(RETRY_SECS)) - 1]
                 retry_at = now + pause

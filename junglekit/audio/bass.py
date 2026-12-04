@@ -170,6 +170,9 @@ glide   portamento time of slide notes
 motion  reese: filter / notch movement; upright: vibrato depth
 detune  reese: spread of the saws
 width   reese: stereo spread of the side saws (above 150 Hz only)
+body    reese: level of the saws (the harmonics below the crossover and the stack above it) against the steady
+        sine, 1 by default: under 1 the line keeps the weight of a sub and puts less into 125-500 Hz, where it
+        would sit on the body of the breaks
 air     upright: finger and slide noise
 warmth  sub: the 2nd harmonic up to 10 dB over what ``tone`` gives it (0 by default), for a long low note
         whose pitch has to come through on small speakers, where the fundamental does not
@@ -218,7 +221,7 @@ INFO: dict[str, dict] = {
     "reese": {
         "range": [26, 52], "poly": False, "sustained": True,
         "macros": {"tone": 0.45, "drive": 0.4, "motion": 0.5, "detune": 0.5, "width": 0.6,
-                   "punch": 0.3, "decay": 0.65, "glide": 0.5, "age": 0.2},
+                   "punch": 0.3, "decay": 0.65, "glide": 0.5, "age": 0.2, "body": 1.0},
         "desc": "detuned saws through a wandering low-pass and notch over a steady mono sub (stereo)",
     },
     "fm": {
@@ -879,7 +882,8 @@ def _v_reese(groups, n_phrase, m, tune, rng, dur, seed):
     up = np.clip(np.log2(f / 110.0), 0.0, 1.0)                       # sub-octave above A2
     if float(up.max()) > 0.0:
         sub = sub + 0.6 * up * np.sin(np.pi * ph)
-    y = ((sub + low)[None, :] + 1.4 * hi) * pl.amp[None, :]
+    body = m["body"]                     # the saws below and above the crossover against the sine (1: as they are)
+    y = ((sub + body * low)[None, :] + (1.4 * body) * hi) * pl.amp[None, :]
     # the envelope spreads a little of the side signal below the crossover again: remove it
     side = 0.5 * (y[0] - y[1])
     side -= _xover_hi(side)
