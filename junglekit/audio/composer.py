@@ -1,0 +1,847 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""The composer: an endless DJ set, planned one bar at a time.
+
+The set is a line of tracks on two decks. Each track is designed once (``tracks.design``) and
+then asked, bar by bar, what it plays (``parts``); the composer's own job is the DJ's:
+
+  * decide where the playing track will be left (one of its cue-out bars, picked so that the
+    track gets the play time its mood asks for) and design the next one in a key that mixes;
+  * pick a mixing recipe from the style book that suits the key distance, the tempo step and the
+    mood, and line the two tracks up on it: the outgoing track's bass ends on the recipe's swap
+    bar, the incoming track's cue lands on the recipe's entry bar, with its lead-in playing
+    underneath;
+  * turn the recipe's per-bar fader and filter curves into bus settings for both decks, feed the
+    outgoing deck into the long echo or the big reverb where the recipe says so, and keep the
+    tempo moving between the two tracks' tempi;
+  * answer the performer: a new style or mood mixes a fresh track in within a few bars, a tempo
+    change is walked to like a pitch fader, a fill or a drop is played on the next bar.
+
+Planning is a pure function of the timeline, so the composer plans a few bars ahead without side
+effects (``upcoming`` - the sound bank's workers render what those bars need) and then plans each
+bar again for real when the renderer asks for it (``plan``).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from . import harmony as H
+from . import parts as P
+from . import stylebook as SB
+from .bank import Bank, Spec
+from .core import rng_for
+from .render import BarPlan, Bus, Marks, STEMS
+from .styles import get_style, hold_tempo, style_key
+from .tracks import Track, design, wchoice
+
+_GROUP = {"breaks": "drums", "grit": "drums", "bass": "low", "kick": "low", "pad": "music", "lead": "music",
+          "fx": "atmos"}
+_SEND_STEMS = ("breaks", "grit", "pad", "lead")
+# recipes whose tempo may jump at the entry bar (nothing with a beat plays across it)
+_JUMP = ("echo_out_16", "cut_on_one_8", "ambient_wash_16", "reverb_freeze_cut_8")
+# devices the style book describes in words for each recipe: (first bar, device, who)
+_DJ_FX = {
+    "blend32_bass_swap": ((16, "dropout_1beat", "AB"), (17, "crash", "B")),
+    "blend16_quick": ((9, "crash", "B"),),
+    "bass_tease_32": ((9, "crash", "B"), (17, "crash", "A"), (25, "crash", "B"), (25, "impact", "B")),
+    "echo_out_16": ((9, "crash", "B"), (9, "sub_drop", "B")),
+    "cut_on_one_8": ((5, "riser_4", "A"), (8, "rev_cym_1", "A"), (8, "dropout_1beat", "A"), (9, "crash", "B"),
+                     (9, "impact", "B"), (9, "sub_drop", "B")),
+    "double_drop_32": ((16, "bass_out_1bar", "AB"), (16, "dropout_1beat", "AB"), (17, "crash", "B"),
+                       (17, "impact", "B")),
+    "breakdown_swap_16": ((13, "riser_4", "B"), (17, "crash", "B"), (17, "sub_drop", "B")),
+}
+_SOON = {"blend16_quick": 1.0, "hp_filter_out_16": 1.0, "echo_out_16": 0.8, "cut_on_one_8": 0.5,
+         "reverb_freeze_cut_8": 0.25, "ambient_wash_16": 0.4}
+
+
+_SOLO_DRUMS_DB = 3.0
+
+
+def _heard(side: dict, i: int, on: dict) -> bool:
+    """Is anything but the bed of a track up in bar ``i`` of a recipe? ``side`` = the recipe's curves for
+    that track, ``on`` = what the track's own section plays there."""
+    def lv(grp: str) -> float:
+        row = side.get(grp) or ()
+        return float(row[min(i, len(row) - 1)]) if len(row) else -99.0
+    return (lv("drums") > -20.0 and on["breaks"] > 0.0) \
+        or (lv("low") > -20.0 and (on["bass"] > 0.0 or on["kick"] > 0.0)) \
+        or (lv("music") > -14.0 and (on["pad"] > 0.0 or on["keys"] > 0.0))
+
+
+def _lin(db: float) -> float:
+    return 0.0 if db <= -90.0 else 10.0 ** (db / 20.0)
+
+
+@dataclass(slots=True)
+class Trans:
+    rec: dict
+    g0: int                  # global bar of the recipe's bar 1
+    bars: int
+    swap: int                # 0-based bar of the bass swap
+    bstart: int              # 0-based bar at which the incoming track's cue lands
+    a_len: int
+    dist: int                # key distance between the two tracks
+    bpm_a: float
+    bpm_b: float
+
+
+@dataclass(slots=True)
+class Place:
+    tr: Track
+    g0: int                  # global bar at which local bar ``l0`` plays
+    l0: int
+    cue: int                 # local bar of the cue the track was mixed in on
+    g1: int | None = None    # first global bar after the track has left the mix
+    tin: Trans | None = None
+    tout: Trans | None = None
+
+    def local(self, g: int) -> int:
+        return self.l0 + (g - self.g0)
+
+    def glob(self, local: int) -> int:
+        return self.g0 + (local - self.l0)
+
+    def front_from(self) -> int:
+        """Global bar from which this track is the one the listener follows."""
+        return self.g0 if self.tin is None else self.tin.g0 + self.tin.swap
+
+
+class Composer:
+    LOOKAHEAD = 4
+
+    def __init__(self, seed: int = 42, genre: str = "atmospheric", variant: int = 1, bpm: float | None = None,
+                 start: str | int | None = None, bank: Bank | None = None):
+        self.seed = int(seed)
+        self.bank = bank if bank is not None else Bank(workers=0)
+        self.genre = style_key(genre)
+        self.variant = int(variant) % 3
+        self.style, self.mood = get_style(self.genre, self.variant)
+        self.bpm_user = hold_tempo(bpm)
+        self.live = False                 # set by the live engine: optional sounds are never waited for
+        self.bar = 0                      # next bar to be planned for real
+        self.places: list[Place] = []
+        self.hist: dict = {}
+        self._ver = 0
+        self._ahead: dict[int, tuple] = {}
+        self._fills: dict[int, str] = {}
+        self._retarget = ""               # "next": mix the next track in soon; "style": design it anew first
+        self._bpm_at = -9                 # bar of the last change of the held tempo
+        self._warm: list[Spec] = []
+        tr = design(0, self.seed, self.style, self.mood, None, self.hist, bpm=self.bpm_user)
+        cue = 0
+        if start == "drop":
+            cue = next((b for b, k in tr.cue_in if k == "drop"), 0)
+            l0 = cue
+        elif isinstance(start, (int, float)) and not isinstance(start, bool):
+            l0 = cue = max(0, min(tr.bars - 16, int(start)))
+        else:
+            l0 = -8 if tr.secs[0].on["breaks"] > 0.0 else 0     # a cold start never has to wait for a break
+        self.places.append(Place(tr, 0, l0, cue))
+        self._bpm_cur = self._nominal(0)
+        self._warm_track(tr)
+
+    # ------------------------------------------------------------------ controls
+    def set_genre(self, genre: str, variant: int = 0) -> None:
+        g, v = style_key(genre), int(variant) % 3
+        if g == self.genre and v == self.variant:
+            return
+        self.genre, self.variant = g, v
+        self.style, self.mood = get_style(g, v)
+        self._retarget = "style"
+        self._bump()
+
+    def set_bpm(self, bpm: float | None) -> None:
+        b = hold_tempo(bpm)
+        if b == self.bpm_user:
+            return
+        self.bpm_user = b
+        self._bpm_at = self.bar
+        # Until a break cut for the new tempo is ready, the one in use is played at the speed that
+        # fits (parts.tempo_fit).  Renders asked for under the tempo before this one are dropped.
+        old = [P.break_spec(d) for pl in self.places for d in (pl.tr.brk_pending, pl.tr.top_pending) if d]
+        for pl in self.places:
+            target = b if b is not None else pl.tr.bpm
+            have = float(pl.tr.brk.get("bpm", target))
+            pl.tr.brk_pending = None
+            if abs(target - have) / max(1.0, have) > 0.035:
+                pl.tr.brk_pending = dict(pl.tr.brk, bpm=float(round(target)))
+            top = pl.tr.brk_top
+            pl.tr.top_pending = None
+            if top.get("name"):
+                have = float(top.get("bpm", target))
+                if abs(target - have) / max(1.0, have) > 0.035:
+                    pl.tr.top_pending = dict(top, bpm=float(round(target)))
+        new = {P.break_spec(d).key for pl in self.places for d in (pl.tr.brk_pending, pl.tr.top_pending) if d}
+        self._cancel([sp for sp in old if sp.key not in new])
+        self._bump()
+
+    def fill(self, kind: str = "fill") -> None:
+        g = self.bar
+        if kind == "drop":
+            self._fills[g] = "drop"
+            self._fills[g + 1] = "land"
+        elif kind == "build":
+            self._fills[g] = "build"
+        else:
+            self._fills[g] = "fill"
+        self._bump()
+
+    def event(self, name: str, **kw) -> None:
+        n = str(name or "").lower()
+        if n in ("next", "next_track", "skip", "mix"):
+            self._retarget = self._retarget or "next"
+            self._bump()
+        elif n in ("fill", "drop", "build"):
+            self.fill(n)
+
+    def _bump(self) -> None:
+        self._ver += 1
+        self._ahead.clear()
+
+    def _cancel(self, specs: list) -> None:
+        """Tell the bank that nobody waits for these sounds any more (a bank may not know how)."""
+        drop = getattr(self.bank, "cancel", None)
+        if specs and drop is not None:
+            drop(specs)
+
+    def _ready(self, sp: Spec) -> bool:
+        """True if the sound can be played now (a sound that failed to build is not ready)."""
+        ready = getattr(self.bank, "ready", None)
+        return bool(ready(sp)) if ready is not None else bool(self.bank.have(sp))
+
+    # ------------------------------------------------------------------ timeline
+    def _warm_track(self, tr: Track) -> None:
+        self._warm.append(P.break_spec(tr.brk))
+        if tr.brk_top.get("name"):
+            self._warm.append(P.break_spec(tr.brk_top))
+        self._warm.extend(P.ir_specs(tr, tr.bpm if self.bpm_user is None else self.bpm_user).values())
+        del self._warm[:-40]
+
+    def _active(self, g: int) -> list[Place]:
+        return [p for p in self.places if p.g0 <= g and (p.g1 is None or g < p.g1)]
+
+    def _front(self, g: int) -> Place:
+        best = self.places[0]
+        for p in self.places:
+            if p.front_from() <= g and (p.g1 is None or g < p.g1 or p is self.places[-1]):
+                best = p
+        return best
+
+    def _trans_at(self, g: int) -> Trans | None:
+        for p in self.places:
+            t = p.tin
+            if t is not None and t.g0 <= g < t.g0 + t.bars:
+                return t
+        return None
+
+    def _nominal(self, g: int) -> float:
+        if self.bpm_user is not None:
+            return self.bpm_user
+        t = self._trans_at(g)
+        if t is not None:
+            d = t.bpm_b - t.bpm_a
+            i = g - t.g0
+            cap = float(SB.STREAM_RULES["tempo"]["ramp_max_bpm_per_bar"]) * t.bars
+            if abs(d) <= cap + 1e-9 and t.rec["id"] not in _JUMP:
+                return t.bpm_a + d * (i + 1) / t.bars
+            # a track that comes in on bar 1 (under the old one) takes the tempo over at the swap,
+            # when the old track's drums have gone
+            at = t.bstart or t.swap
+            if abs(d) <= cap + 1e-9 and at > 0:
+                return t.bpm_a + d * min(1.0, (i + 1) / at)
+            return t.bpm_b if i >= at else t.bpm_a
+        return self._front(g).tr.bpm
+
+    def _bpm(self, g: int) -> float:
+        """Tempo of bar ``g``: the nominal tempo, walked to at no more than 2 BPM per bar."""
+        cur = self._bpm_cur
+        step = float(SB.STREAM_RULES["tempo"]["step_max_bpm"])
+        for gg in range(self.bar, g + 1):
+            want = self._nominal(gg)
+            # the cut and the freeze bring the new track in on the bar after the recipe
+            t = self._trans_at(gg) or self._trans_at(gg - 1)
+            if self.bpm_user is None and t is not None and gg - t.g0 == (t.bstart or t.swap) \
+                    and t.rec["id"] in _JUMP:
+                cur = want
+            else:
+                cur += max(-step, min(step, want - cur))
+        return round(cur, 3)
+
+    # -- choosing the next track and how to mix it in
+    @staticmethod
+    def _recipe_ok(rec: dict, dist: int, dbpm: float, b: Track, cue: int) -> bool:
+        req = rec["requires"]
+        if dbpm > float(req.get("bpm_delta_max", 99.0)) + 1e-6:
+            return False
+        rel = set(req.get("key_rel", ("any",)))
+        maxd = 6 if "any" in rel else (2 if {"+2", "-2"} & rel else (1 if {"+7", "-7"} & rel else 0))
+        if dist > maxd:
+            return False
+        kinds = req.get("b_first_type")
+        if kinds and b.sec_at(cue)[0].kind not in kinds:
+            return False
+        return True
+
+    def _schedule(self, a: Place, g: int, soon: bool = False) -> None:
+        A = a.tr
+        idx = A.index + 1
+        B = design(idx, self.seed, self.style, self.mood, A, self.hist, bpm=self.bpm_user)
+        rng = rng_for("dj", self.seed, idx, int(soon), g if soon else 0)
+        mk = self.mood.key
+        dist = H.key_distance(A.tonic, A.mode, B.tonic, B.mode)
+        dbpm = abs(B.bpm - A.bpm) if self.bpm_user is None else 0.0     # a held tempo: both play at it
+        # a mix that was asked for starts as soon as the new track's break can be there
+        lead = 6
+        if soon and (not self.live or self.bank.n_workers <= 0 or self._ready(P.break_spec(B.brk))):
+            lead = 3
+        g_min = max(g + lead, a.tin.g0 + a.tin.bars if a.tin is not None else a.g0 + 8)
+        min_w = int(SB.STREAM_RULES["cue_rules"]["min_window_bars"])
+        lo, hi = SB.STREAM_RULES["pacing"]["dj_mix"]["window_bars"][mk]
+        want = int(rng.integers(lo, hi + 1))
+        cue_w = {"start": 0.6, "bassless": 0.15, "drop": 0.3}
+        options = []                                       # (weight, recipe, local out bar, B cue)
+        front0 = a.local(a.front_from())                   # from here on the listener follows this track
+
+        def b_cues(rec):
+            cs = [(c, k) for c, k in B.cue_in if k in rec["b_cue"]]
+            return [x for x in cs if B.bars - x[0] >= lo + 24] or [x for x in cs if B.bars - x[0] >= 64] or cs[:1]
+
+        def empty_run(rec, l_out, c):
+            """Longest run of bars of this mix in which neither track has drums, bass or music up."""
+            swap, bstart = int(rec["swap_bar"]) - 1, int(rec["b_start"]) - 1
+            pre = min(int(rec.get("b_preroll_bars", 0) or 0), c, bstart)
+            a_len = int(rec.get("a_len", rec["bars"]))
+            run = best = 0
+            for i in range(int(rec["bars"])):
+                up = i < a_len and _heard(rec["A"], i, A.sec_at(l_out - swap + i)[0].on)
+                if not up and i >= bstart - pre:
+                    up = _heard(rec["B"], i, B.sec_at(c - bstart + i)[0].on)
+                run = 0 if up else run + 1
+                best = max(best, run)
+            return best
+
+        def add(rec, l_out, w):
+            g0 = a.glob(l_out) - (int(rec["swap_bar"]) - 1)
+            if g0 < g_min or w <= 0.0:
+                return
+            # recipes that bring the new track in only after the old one has gone
+            gap = int(rec["b_start"]) > int(rec.get("a_len", rec["bars"]))
+            swap = int(rec["swap_bar"]) - 1
+            beatless = max(rec["B"].get("drums") or [0.0]) <= -90.0          # the new track's drums stay shut
+            first = A.sec_at(max(0, l_out - swap))[0]                        # where the old track is as the mix begins
+            fading = A.sec_at(max(0, min(A.bars, l_out) - 1))[0].on["breaks"] < 1.0
+            for c, k in b_cues(rec):
+                if self._recipe_ok(rec, dist, dbpm, B, c):
+                    # a late cue leaves the new track little time before it has to be mixed out again
+                    room = min(1.0, (B.bars - c) / (lo + 32.0)) ** 2
+                    # a fading tail handed to a beatless opening leaves a hole in the set
+                    hole = 0.08 if gap and fading and B.sec_at(c)[0].on["breaks"] <= 0.0 else 1.0
+                    # ... and so do bars in which the recipe has shut everything that either track plays
+                    if empty_run(rec, l_out, c) >= 3:
+                        hole *= 0.02
+                    # ... and a beatless hand-over that does not start in a groove with its pads up: the old
+                    # track's drums dissolve into its own chords, which then give way to the new ones. Out of a
+                    # tail that is drums only, or has thinned out already, it is one long lull
+                    if beatless and (fading or first.on["breaks"] < 1.0 or first.on["pad"] <= 0.0):
+                        hole *= 0.02
+                    options.append((w * cue_w.get(k, 0.3) * room * hole, rec, l_out, c))
+
+        for strict in (True, False):
+            if options:
+                break
+            for rec in SB.DJ_TRANSITIONS:
+                w = float(rec["moods"].get(mk, 0.0))
+                if not strict:
+                    w = 1.0 if rec["id"] in SB.STREAM_RULES["key"]["clash_fallback"] else 0.0
+                if soon:
+                    w = _SOON.get(rec["id"], 0.0) * (0.3 + w)
+                    s = int(rec["swap_bar"]) - 1
+                    l_first = a.local(g_min + s)
+                    sec, sb = A.sec_at(l_first)
+                    l_out = l_first + (-sb) % 4
+                    add(rec, l_out, w)
+                elif rec.get("a_cue") == "drop_start_plus_16":
+                    for sec in A.secs:
+                        if sec.kind in ("drop", "peak") and sec.bars >= 32 and sec.start - a.cue >= 32:
+                            add(rec, sec.start + 16, w * math.exp(-((sec.start + 16 - front0 - want) / 40.0) ** 2))
+                else:
+                    # at the end of a track it is the old track's part of the recipe that ends there,
+                    # not the swap: nothing of the track is left to play after its last bar
+                    tail = int(rec.get("a_len", rec["bars"])) - (int(rec["swap_bar"]) - 1)
+                    outs = [(l - tail if k == "end" else l, k) for l, k in A.cue_out]
+                    outs = [o for o in outs if o[0] - front0 >= lo] or [o for o in outs if o[0] - front0 >= min_w] \
+                        or [outs[-1]]
+                    for l_out, _k in outs:
+                        late = 0.3 if l_out - front0 > hi else 1.0          # past the mood's window
+                        add(rec, l_out, w * late * (0.05 + math.exp(-((l_out - front0 - want) / 36.0) ** 2)))
+        if not options:
+            # nothing fits (a very late request): echo the old track out at the first phrase line
+            rec = SB.DJ["echo_out_16"]
+            s = int(rec["swap_bar"]) - 1
+            l_first = a.local(g_min + s)
+            sec, sb = A.sec_at(l_first)
+            options.append((1.0, rec, l_first + (-sb) % (4 if soon else 8), B.cue_in[0][0]))
+        _w, rec, l_out, cue = wchoice(rng, options, [o[0] for o in options])
+        swap = int(rec["swap_bar"]) - 1
+        bstart = int(rec["b_start"]) - 1
+        g0 = a.glob(l_out) - swap
+        t = Trans(rec, g0, int(rec["bars"]), swap, bstart, int(rec.get("a_len", rec["bars"])), dist, A.bpm, B.bpm)
+        pre = min(int(rec.get("b_preroll_bars", 0) or 0), cue, bstart)
+        b = Place(B, g0 + bstart - pre, cue - pre, cue, None, t, None)
+        a.tout = t
+        a.g1 = g0 + t.a_len
+        self.places.append(b)
+        self._warm_track(B)
+
+    def _housekeeping(self, g: int) -> None:
+        for pl in self._active(g):
+            tr = pl.tr
+            if tr.brk_pending is not None and (not self.live or self.bank.n_workers <= 0
+                                               or self._ready(P.break_spec(tr.brk_pending))):
+                tr.brk, tr.brk_pending = tr.brk_pending, None     # live: the old break plays until the new one is ready
+            if tr.top_pending is not None and (not self.live or self.bank.n_workers <= 0
+                                               or self._ready(P.break_spec(tr.top_pending))):
+                tr.brk_top, tr.top_pending = tr.top_pending, None
+        last = self.places[-1]
+        if self._retarget:
+            running = self._trans_at(g) is not None or self._trans_at(g + 2) is not None
+            # (counted to the hand-over: a long blend that starts soon may still hand over late)
+            near = last.tin is not None and last.tin.g0 > g and last.tin.g0 + last.tin.swap <= g + 21
+            if self._retarget == "next" and (running or near):
+                # the next track is on its way in, or will be sooner than a new mix could start
+                self._retarget = ""
+            elif not running:
+                self._retarget = ""
+                if last.tin is not None and last.g0 > g + 1 and len(self.places) >= 2:
+                    # the next track was designed for the old style and has not been heard yet
+                    gone = self.places.pop().tr
+                    drop = [P.break_spec(d) for d in (gone.brk, gone.brk_top, gone.brk_pending, gone.top_pending)
+                            if d and d.get("name")]
+                    keys = {sp.key for sp in drop}
+                    self._warm = [sp for sp in self._warm if sp.key not in keys]
+                    self._cancel(drop)
+                    prev = self.places[-1]
+                    prev.tout, prev.g1 = None, None
+                    last = prev
+                    for k in ("templates", "progs", "hmoods", "breaks", "hooks", "titles"):
+                        if self.hist.get(k):
+                            self.hist[k].pop()
+                if last.tout is None:
+                    self._schedule(last, g, soon=True)
+                    self._bump()
+        last = self.places[-1]
+        if last.tout is None and g >= last.g0:
+            self._schedule(last, g)
+            self._bump()
+        while len(self.places) > 2 and self.places[0].g1 is not None and self.places[0].g1 + 24 < g:
+            self.places.pop(0)
+
+    # ------------------------------------------------------------------ one deck, one bar
+    def _devices(self, pl: Place, g: int, sec, sb: int, quiet: bool) -> tuple[dict, set]:
+        tr = pl.tr
+        devs: dict = {}
+        land: set = set()
+        mk = tr.mood.key
+        if not quiet:
+            r = sec.bars - sb
+            for name in sec.out:
+                d = SB.TRANSITIONS.get(name)
+                if d is None:
+                    continue
+                n = int(d["len_bars"])
+                if n <= 0 or r > n:
+                    continue
+                need = d.get("needs", "")
+                if need == "breaks" and sec.on["breaks"] <= 0.0:
+                    continue
+                if need == "bass" and sec.on["bass"] <= 0.0:
+                    continue
+                if name == "tape_stop" and mk != "rave":
+                    continue
+                devs[name] = r
+            if sb == 0:
+                prev = tr.prev_sec(sec)
+                if prev is not None:
+                    for name in prev.out:
+                        d = SB.TRANSITIONS.get(name)
+                        if d is None or not d.get("plus1"):
+                            continue
+                        need = d.get("needs", "")
+                        if need == "next:breaks" and sec.on["breaks"] <= 0.0:
+                            continue
+                        if need == "next:bass" and sec.on["bass"] <= 0.0:
+                            continue
+                        land.add(name)
+        for t, who in ((pl.tin, "B"), (pl.tout, "A")):
+            if t is None or not (t.g0 <= g < t.g0 + t.bars):
+                continue
+            i = g - t.g0 + 1                              # 1-based bar of the recipe
+            for first, name, whom in _DJ_FX.get(t.rec["id"], ()):
+                if who not in whom:
+                    continue
+                d = SB.TRANSITIONS[name]
+                n = int(d["len_bars"])
+                if n <= 0:
+                    if i == first:
+                        land.add(name)
+                elif first <= i < first + n:
+                    devs[name] = first + n - i
+        return devs, land
+
+    def _ctx(self, pl: Place, g: int, bpm: float, real: bool, front: bool) -> P.Ctx:
+        tr = pl.tr
+        local = pl.local(g)
+        sec, sb = tr.sec_at(local)
+        tin, tout = pl.tin, pl.tout
+        quiet = tout is not None and g >= tout.g0 + tout.swap
+        cap = None
+        for t in (tin, tout):
+            if t is not None and t.g0 <= g < t.g0 + t.bars:
+                c = int(H.BLEND_RULES[min(6, t.dist)]["pad_colour_max"])
+                cap = c if cap is None else min(cap, c)
+        devs, land = self._devices(pl, g, sec, sb, quiet)
+        fill = ""
+        f = self._fills.get(g, "")
+        if front and f:
+            if f == "land":
+                land |= {"crash", "sub_drop", "impact"}
+            else:
+                fill = f
+        ctx = P.Ctx(tr, tr.index % 2, local, sec, sb, bpm, tr.mood.key, self.bank, wait=real, live=self.live,
+                    entry=(g == pl.g0), devs=devs, land=frozenset(land), cap=cap, quiet=quiet, fill=fill)
+        return ctx
+
+    def _overlay(self, pl: Place, g: int, buses: dict, events: list | None, irs: dict) -> None:
+        """Lay the mixing recipe's curves over a deck's bus settings (and raise its sends)."""
+        for t, role in ((pl.tin, "B"), (pl.tout, "A")):
+            if t is None or not (t.g0 <= g < t.g0 + t.bars):
+                continue
+            rec, i, n = t.rec, g - t.g0, t.bars
+            cur = rec[role]
+            steps = set(rec.get("step", ()))
+            end_gain = 0.0 if role == "A" else 1.0
+            q = float(rec.get("fx", {}).get(f"{role}.hp_q", 0.0) or 0.0)
+            # A recipe that shuts the drums and the bass of both tracks leaves their pads to carry the set. A pad
+            # that was arranged to sit under a groove comes up there, to about the level it has in a breakdown
+            # of its own, and goes back under the drums as they return.
+            up0 = up1 = 1.0
+            sec = pl.tr.sec_at(pl.local(g))[0]
+            if rec.get("pads_up") and sec.on["breaks"] > 0.0:
+                tab = SB.ENERGY_MODEL["stem_trim_db"]["pad"]
+                up = float(rec["pads_up"]) * (SB.curve(tab, 0.25) - SB.curve(tab, sec.e) + 2.7
+                                              - (2.0 if pl.tr.mood.key == "focus" else 0.0))
+
+                def bare(k):
+                    if k <= 0 or k >= n:
+                        return 0.0
+                    rows = [r for r in (rec["A"].get("drums"), rec["B"].get("drums")) if r]
+                    return 1.0 - min(1.0, max((_lin(r[min(k, len(r) - 1)]) for r in rows), default=0.0))
+
+                if up > 0.0:
+                    up0, up1 = _lin(min(7.0, up) * bare(i)), _lin(min(7.0, up) * bare(i + 1))
+
+            def pair(name, lin=False, end=None):
+                arr = cur.get(name)
+                if not arr:
+                    return None
+                v0 = arr[min(i, len(arr) - 1)]
+                if f"{role}.{name}" in steps:
+                    v1 = v0
+                elif i + 1 < len(arr):
+                    v1 = arr[i + 1]
+                else:
+                    v1 = v0 if end is None else end
+                nxt = arr[i + 1] if i + 1 < len(arr) else None
+                return (_lin(v0), _lin(v1), nxt) if lin else (float(v0), float(v1), nxt)
+
+            gains = {}
+            for grp in ("drums", "low", "music", "atmos"):
+                p = pair(grp, lin=True)
+                if p is None:
+                    gains[grp] = (1.0, 1.0, False)
+                    continue
+                v0, v1, nxt = p
+                # the last bar brings the new track's groups up to full, except where the recipe is
+                # a cut: there a group that was shut stays shut until the bar line
+                if i + 1 >= n and f"{role}.{grp}" not in steps and (v0 > 0.0 or t.bstart < n):
+                    v1 = end_gain if role == "B" else v1
+                cut = f"{role}.{grp}" in steps and v0 > 0.0 and nxt is not None and nxt <= -90.0
+                gains[grp] = (v0, v1, cut)
+            hp = pair("hp_hz")
+            lp = pair("lp_hz", end=18000.0 if role == "B" else None)
+            llp = pair("low_lp_hz")
+            lhp = pair("low_hp_hz")
+            es = cur.get("echo_send")
+            rs = cur.get("reverb_send")
+            echo_on = bool(es) and any(v > -90.0 for v in es[:i + 1])
+            verb_on = bool(rs) and any(v > -90.0 for v in rs[:i + 1])
+            for stem, bus in buses.items():
+                grp = _GROUP[stem]
+                v0, v1, cut = gains[grp]
+                if stem in ("lead", "pad"):
+                    # two pitched parts share the air only for as long as their keys allow; past
+                    # that they change hands over the bar before the swap
+                    rule = H.BLEND_RULES[min(6, t.dist)]
+                    if rule["lead"] == "any" if stem == "lead" else rule["two_pads"]:
+                        half = 0.5 * float(rule["overlap_bars"][1])
+                        lo_x, hi_x = t.swap - half, t.swap + half
+                    else:
+                        lo_x, hi_x = t.swap - 1.0, float(t.swap)
+                    if role == "B":
+                        v0 *= min(1.0, max(0.0, i - lo_x))
+                        v1 *= min(1.0, max(0.0, i + 1 - lo_x))
+                    else:
+                        v0 *= min(1.0, max(0.0, hi_x - i))
+                        v1 *= min(1.0, max(0.0, hi_x - i - 1))
+                    if stem == "pad":
+                        v0, v1 = v0 * up0, v1 * up1
+                bus.gain = (bus.gain[0] * v0, bus.gain[1] * v1)
+                if cut:
+                    bus.mute = tuple(bus.mute) + ((3.9, 4.0),)
+                if grp == "low":
+                    if llp is not None and min(llp[0], llp[1]) < 17000.0:
+                        old = bus.lp or (20000.0, 20000.0)
+                        bus.lp = (min(old[0], llp[0]), min(old[1], llp[1]))
+                    if lhp is not None and max(lhp[0], lhp[1]) > 35.0:
+                        old = bus.hp or (10.0, 10.0)
+                        bus.hp = (max(old[0], lhp[0]), max(old[1], lhp[1]))
+                    continue
+                if hp is not None and max(hp[0], hp[1]) > 35.0:
+                    old = bus.hp or (10.0, 10.0)
+                    bus.hp = (max(old[0], hp[0]), max(old[1], hp[1]))
+                    if q > 0.0:
+                        bus.q = q
+                if lp is not None and min(lp[0], lp[1]) < 17000.0:
+                    old = bus.lp or (20000.0, 20000.0)
+                    bus.lp = (min(old[0], lp[0]), min(old[1], lp[1]))
+                if stem in _SEND_STEMS:
+                    if echo_on:
+                        bus.echo = irs["wash"]
+                    if verb_on:
+                        bus.space = irs["freeze"] if rec["id"] == "reverb_freeze_cut_8" else irs["long"]
+            if events is not None:
+                e_send = _lin(es[min(i, len(es) - 1)]) if es else 0.0
+                r_send = _lin(rs[min(i, len(rs) - 1)]) if rs else 0.0
+                if e_send > 0.0 or r_send > 0.0:
+                    for ev in events:
+                        if ev.stem in _SEND_STEMS:
+                            if e_send > 0.0:
+                                ev.echo = max(ev.echo, e_send)
+                            if r_send > 0.0:
+                                ev.space = max(ev.space, r_send)
+
+    def _deck(self, pl: Place, g: int, bpm: float, real: bool, front: bool, marks: Marks | None):
+        ctx = self._ctx(pl, g, bpm, real, front)
+        ctx.marks = marks
+        P.write_drums(ctx)
+        P.write_tops(ctx)
+        P.write_bass(ctx)
+        P.write_pads(ctx)
+        P.write_keys(ctx)
+        P.write_fx(ctx)
+        irs = P.ir_specs(pl.tr, pl.tr.bpm if self.bpm_user is None else self.bpm_user)
+        buses = P.track_buses(ctx, irs)
+        self._overlay(pl, g, buses, ctx.ev, irs)
+        if ctx.sec.on["breaks"] > 0.0 and ctx.sec.on["bass"] <= 0.0:
+            # drums on their own play hotter than drums under a bass line, as they do on a
+            # mastered record; the lift stays out of the way while two tracks are in the mix
+            a, b = _lin(_SOLO_DRUMS_DB * self._alone(pl, g)), _lin(_SOLO_DRUMS_DB * self._alone(pl, g + 1))
+            for stem in ("breaks", "kick", "grit"):
+                bus = buses[stem]
+                bus.gain = (bus.gain[0] * a, bus.gain[1] * b)
+        return ctx, buses
+
+    @staticmethod
+    def _alone(pl: Place, x: int) -> float:
+        """0 while a mixing recipe involves this deck, rising to 1 over the two bars around it."""
+        f = 1.0
+        if pl.tin is not None:
+            f = min(f, max(0.0, (x - (pl.tin.g0 + pl.tin.bars)) / 2.0))
+        if pl.tout is not None:
+            f = min(f, max(0.0, (pl.tout.g0 - x) / 2.0))
+        return f
+
+    def _closed(self, deck: int, g: int, bpm: float) -> dict:
+        """Settings for a deck nobody plays: shut, but with the last track's returns left as they
+        were while its echoes and reverb ring out."""
+        last = None
+        for p in self.places:
+            if p.tr.index % 2 == deck and p.g1 is not None and p.g1 <= g:
+                if last is None or p.g1 > last.g1:
+                    last = p
+        out = {}
+        if last is not None and g - last.g1 < 12:
+            gl = last.g1 - 1
+            ctx = self._ctx(last, gl, bpm, False, False)
+            irs = P.ir_specs(last.tr, last.tr.bpm if self.bpm_user is None else self.bpm_user)
+            buses = P.track_buses(ctx, irs)
+            self._overlay(last, gl, buses, None, irs)
+            for stem, b in buses.items():
+                out[stem] = Bus(gain=(0.0, 0.0), lp=(b.lp[1], b.lp[1]) if b.lp else None,
+                                hp=(b.hp[1], b.hp[1]) if b.hp else None, q=b.q, space=b.space, echo=b.echo)
+        else:
+            for stem in STEMS:
+                out[stem] = Bus(gain=(0.0, 0.0))
+        return out
+
+    # ------------------------------------------------------------------ one bar
+    def _make(self, g: int, bpm: float, real: bool):
+        active = self._active(g)
+        front = self._front(g)
+        if front not in active:
+            active = active + [front] if not active else active
+            front = active[-1] if front not in active else front
+        tr = front.tr
+        sec, sb = tr.sec_at(front.local(g))
+        # a track without a drop section has its drop where its fullest groove plays
+        full = [s.e for s in tr.secs if s.on["breaks"] > 0.0 and s.on["bass"] > 0.0]
+        top = sec.on["breaks"] > 0.0 and sec.on["bass"] > 0.0 and sec.kind in ("groove", "halftime") \
+            and sec.e >= min(0.55, max(full, default=1.0) - 0.04)
+        m = Marks(slice_count=16, section=sec.name.replace("_", " "), section_bar=sb,
+                  section_bars=sec.bars if sec.bars <= 999 else 0, phrase_bar=sb % 16,
+                  is_drop=sec.kind in ("drop", "peak", "switch") or top,
+                  is_breakdown=sec.kind in ("ambient", "rollout") or sec.role == "breakdown",
+                  intensity=float(sec.e), title=tr.title, key_name=tr.key_name, track_index=tr.index,
+                  genre=self.genre, variant=self.variant)
+        events: list = []
+        duck: list = []
+        buses: dict = {}
+        need: list = []
+        used = set()
+        chaos = 0.0
+        drums: list = []                                   # (place, its drum marks, its buses)
+        for pl in active:
+            dm = m if pl is front else Marks()
+            ctx, bs = self._deck(pl, g, bpm, real, pl is front, dm)
+            deck = pl.tr.index % 2
+            used.add(deck)
+            events.extend(ctx.ev)
+            duck.extend(ctx.duck)
+            need.extend(ctx.need)
+            for stem, b in bs.items():
+                buses[(deck, stem)] = b
+            drums.append((pl, dm, bs))
+            if pl is front:
+                chaos = ctx.chaos
+        self._heard_drums(m, front, drums)
+        for deck in (0, 1):
+            if deck not in used:
+                for stem, b in self._closed(deck, g, bpm).items():
+                    buses[(deck, stem)] = b
+        m.chaos = float(min(1.0, 0.12 + 0.75 * chaos + 0.25 * tr.mood.edits * (1.0 if sec.on["breaks"] else 0.0)))
+        on = sec.on
+        fdeck = tr.index % 2
+        m.layers = tuple(s for s, k in (("breaks", "breaks"), ("kick", "kick"), ("bass", "bass"), ("lead", "keys"),
+                                        ("pad", "pad"), ("fx", "atmos"), ("grit", "perc"))
+                         if on.get(k, 0.0) > 0.0 and ((fdeck, s) not in buses or max(buses[(fdeck, s)].gain) > 0.02))
+        # The master's loudness ride listens only where the track is at its fullest. Lighter grooves, half-time
+        # bridges, builds and rolls are meant to sit a little under those sections; as arranged, the sections
+        # with drums come out about twice as far under as intended, some much further, a few not at all. The
+        # master is told where each is meant to sit and how much make-up it may give to get it there.
+        lv = SB.ENERGY_MODEL["section_level_lu"]
+        under = SB.curve(lv, max(full, default=sec.e)) - SB.curve(lv, sec.e)
+        m.full = under <= 0.31 and "breaks" in m.layers and "bass" in m.layers
+        if under > 0.31 and sec.on["breaks"] > 0.0:
+            m.under = float(under)
+            m.lift = float(min(2.0, 1.5 * under))
+        # no drop is shown while the drums of the front deck are shut
+        if m.is_drop and "breaks" not in m.layers and "kick" not in m.layers:
+            m.is_drop = False
+        text = f"{tr.title}  ·  {tr.key_name}  ·  {bpm:.0f} BPM  ·  {m.section}"
+        t = self._trans_at(g)
+        if t is not None and len(active) > 1:
+            other = next((p for p in active if p is not front), None)
+            if other is not None:
+                m.mix_title = other.tr.title
+                m.mix_in = other.tr.index > tr.index
+                text += f"  ·  mixing {'into' if m.mix_in else 'out of'} {other.tr.title}"
+        m.text = text
+        return BarPlan(g, float(bpm), events, m, buses, duck), need
+
+    @staticmethod
+    def _heard_drums(m: Marks, front: Place, drums: list) -> None:
+        """Keep the drum marks to what is heard: none from a deck whose drum buses are shut (the
+        other deck's instead, if that one plays), none inside a muted span."""
+        def is_open(bs):
+            return max(bs["breaks"].gain + bs["kick"].gain) > 0.03
+
+        src = next(((dm, bs) for pl, dm, bs in drums if pl is front), None)
+        if src is None or not is_open(src[1]):
+            src = next(((dm, bs) for pl, dm, bs in drums if pl is not front and is_open(bs)), None)
+            if src is None:
+                m.kicks, m.snares, m.hats, m.slices = [], [], [], []
+                return
+            m.kicks, m.snares, m.hats, m.slices = src[0].kicks, src[0].snares, src[0].hats, src[0].slices
+        spans = tuple(src[1]["breaks"].mute)
+        if spans:
+            def heard(x):
+                return not any(b0 - 1e-6 <= x[0] < b1 for b0, b1 in spans)
+            m.kicks = [x for x in m.kicks if heard(x)]
+            m.snares = [x for x in m.snares if heard(x)]
+            m.hats = [x for x in m.hats if heard(x)]
+            m.slices = [x for x in m.slices if heard(x)]
+
+    def plan(self) -> BarPlan:
+        """The next bar, for real (may wait for sounds that are not ready yet)."""
+        g = self.bar
+        self._housekeeping(g)
+        bpm = self._bpm(g)
+        plan, _need = self._make(g, bpm, True)
+        self._bpm_cur = bpm
+        self.bar = g + 1
+        self._fills.pop(g - 1, None)
+        self._ahead.pop(g, None)
+        return plan
+
+    def upcoming(self) -> list[Spec]:
+        """Sounds the next few bars will need, nearest first (nothing here blocks or changes state)."""
+        out: list[Spec] = []
+        seen: set[str] = set()
+
+        def add(sp):
+            if isinstance(sp, Spec) and sp.key not in seen:
+                seen.add(sp.key)
+                out.append(sp)
+
+        for k in range(self.LOOKAHEAD):
+            g = self.bar + k
+            c = self._ahead.get(g)
+            if c is None or c[0] != self._ver or not c[2]:
+                try:
+                    plan, need = self._make(g, self._bpm(g), False)
+                except Exception:
+                    if k == 0:
+                        raise
+                    continue
+                specs = [ev.src for ev in plan.events]
+                for b in plan.buses.values():
+                    specs.append(b.space)
+                    specs.append(b.echo)
+                specs.extend(need)
+                c = (self._ver, specs, not need)
+                self._ahead[g] = c
+            for sp in c[1]:
+                add(sp)
+        for sp in self._warm:
+            add(sp)
+        if self.bar - self._bpm_at >= 1:
+            # breaks cut for a tempo that was held or released: asked for once the tempo has stood
+            # for a bar, so a sweep of the tempo keys does not queue a render for every step
+            for pl in self.places:
+                for d in (pl.tr.brk_pending, pl.tr.top_pending):
+                    if d:
+                        add(P.break_spec(d))
+        for g in [x for x in self._ahead if x < self.bar]:
+            del self._ahead[g]
+        return out
+
+    # ------------------------------------------------------------------ introspection (tests, tools)
+    def describe(self) -> dict:
+        g = self.bar
+        f = self._front(g)
+        sec, sb = f.tr.sec_at(f.local(g))
+        return {"bar": g, "track": f.tr.index, "title": f.tr.title, "key": f.tr.key_name, "bpm": self._bpm_cur,
+                "template": f.tr.tpl_id, "section": sec.name, "section_bar": sb, "energy": sec.e,
+                "next": [(p.tr.index, p.tr.title, p.g0, p.tin.rec["id"] if p.tin else "") for p in self.places
+                         if p.g0 > g]}

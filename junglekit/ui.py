@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Translucent HUD, live TidalCycles ticker, Stems Mixer, Pattern Editor, Help, Boot & Companion UI."""
+"""Translucent HUD, now-playing line, stem mixer, help, boot & companion UI."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ OK = (0.35, 1.0, 0.62)
 WARN = (1.0, 0.80, 0.32)
 ERR = (1.0, 0.38, 0.42)
 NEON_HI = (1.0, 1.0, 1.0)
-PANEL_BG = (0.025, 0.03, 0.05)
 PARTIAL = " ▏▎▍▌▋▊▉█"
 
 STEM_KEYS: tuple[str, ...] = ("breaks", "kick", "bass", "lead", "pad", "fx", "grit")
@@ -23,12 +22,17 @@ STEM_LABELS: dict[str, str] = {
     "breaks": "Breaks",
     "kick": "Kick",
     "bass": "Bass / Sub",
-    "lead": "Lead / Synth",
-    "pad": "Pad / Atmos",
-    "fx": "FX / Dub",
-    "grit": "Grit / Vinyl",
+    "lead": "Keys / Lead",
+    "pad": "Pads",
+    "fx": "Atmos / FX",
+    "grit": "Tops / Perc",
 }
-TIDAL_LAYERS: tuple[str, ...] = ("breaks", "bass", "lead", "pad", "fx")
+LAYER_TAGS: tuple[tuple[str, str], ...] = (
+    ("BRK", "breaks"), ("BAS", "bass"), ("KEY", "lead"), ("PAD", "pad"), ("FX", "fx"),
+)
+NOTE_NAMES: tuple[str, ...] = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B")
+SEP = "  ·  "
+CHORD_FLASH = 0.45      # seconds a new chord stays lit in the now-playing line
 
 
 def _a(c, alpha):
@@ -128,8 +132,13 @@ def _stem_env(telem, key: str) -> float:
     if key == "fx":
         return float(getattr(telem, "fx_env", 0.0))
     if key == "grit":
-        return min(1.0, float(getattr(telem, "hat_env", 0.0)) * 0.5 + 0.15)
+        return float(getattr(telem, "hat_env", 0.0))
     return 0.0
+
+
+def _tempo_text(app) -> str:
+    """The tempo that is playing; a held tempo carries an `=` mark."""
+    return f"{app.bpm:.0f} BPM" + (" =" if app.tempo_hold else "")
 
 
 def hud_bottom_rows(cv, app, alpha) -> int:
@@ -140,7 +149,7 @@ def hud_bottom_rows(cv, app, alpha) -> int:
 
 
 # =============================================================================
-# HUD (Top bar + Bottom TidalCycles Live Ticker & Key Hints)
+# HUD (top bar, now-playing line & key hints)
 # =============================================================================
 def draw_hud(cv, app, alpha, now=None):
     if alpha <= 0.02:
@@ -166,63 +175,66 @@ def draw_hud(cv, app, alpha, now=None):
     # Build right-side items first so scene title cleanly fills remaining space
     right: list[tuple[str, tuple[float, float, float], str]] = []
 
-    genre_name = str(getattr(app, "genre", getattr(telem, "genre", "jungle"))).upper()
-    gvar = int(getattr(app, "genre_variant", getattr(telem, "genre_variant", 0))) + 1
-    lock_tag = " [L]" if getattr(app, "genre_locked", False) else ""
-    right.append((f"{genre_name}·{gvar}{lock_tag}", acc2, "genre"))
+    style = app.style_title.upper()
+    lock_tag = " [L]" if app.genre_locked else ""
+    right.append((f"{style}·{app.mood_label.upper()}{lock_tag}", acc2, "style"))
 
-    bpm = float(getattr(telem, "bpm", getattr(app, "bpm", 170.0)))
-    right.append((f"{bpm:.0f} BPM", TEXT, "bpm"))
+    right.append((_tempo_text(app), WARN if app.tempo_hold else TEXT, "bpm"))
 
     bar_i = int(getattr(telem, "bar_index", 0)) + 1
-    cyc_i = int(getattr(telem, "cycle", 0.0)) + 1
-    right.append((f"B{bar_i:02d}·c{cyc_i:02d}", DIM, "counter"))
+    beat_i = int(getattr(telem, "beat_index", 0)) % 4 + 1
+    right.append((f"B{bar_i:02d}·{beat_i}", DIM, "counter"))
 
+    # The breakdown flag is also up through the quiet opening and closing bars of a track
+    section = str(getattr(telem, "section", "") or "").lower()
     if getattr(telem, "is_drop", False):
         right.append(("DROP!", ERR, "state"))
-    elif getattr(telem, "is_breakdown", False):
-        right.append(("BRK", WARN, "state"))
+    elif getattr(telem, "is_breakdown", False) and not section.startswith(("intro", "outro", "lead")):
+        right.append(("BREAKDOWN", WARN, "state"))
 
-    # Reserve an optional 6-cell energy meter slot
-    show_energy = w >= 96
-    energy_w = 6 if show_energy else 0
-
-    if getattr(app, "osc_active", False):
-        right.append(("OSC", OK, "osc"))
     if getattr(app, "autocycle", False):
         right.append(("⟳", DIM, "auto"))
 
-    au = app.audio
-    if getattr(app, "audio_enabled", False) and au is not None:
-        if getattr(app, "muted", False):
-            right.append(("♪ muted", DIM, "audio"))
-        elif getattr(au, "error", None):
-            right.append(("♪ err", ERR, "audio"))
-        else:
-            right.append((f"♪ {int(round(getattr(app, 'master', 0.82) * 100))}%", DIM, "audio"))
-    else:
+    if not app.audio_enabled:
         right.append(("♪ off", FAINT, "audio"))
+    elif app.audio_error:
+        right.append(("♪ err", ERR, "audio"))
+    elif app.muted:
+        right.append(("♪ muted", DIM, "audio"))
+    else:
+        right.append((f"♪ {int(round(app.master * 100))}%", DIM, "audio"))
 
     mode_tag = "HI-RES" if app.mode == "blocks" else "ASCII"
     right.append((mode_tag, acc if app.mode == "blocks" else DIM, "mode"))
 
-    # Progressively shed lower-priority right badges on narrower terminals
-    drop_order = ("osc", "auto", "counter", "audio", "mode", "state")
-    for tag in drop_order:
+    # Shed until the scene title fits beside the badges: the 6-cell energy meter first, then
+    # the lower-priority badges; "mood" shortens the mood name in the style badge to its number.
+    n_scenes = max(1, len(app.scene_classes))
+    idx_str = f"{app.scene_idx + 1}/{n_scenes}"
+    title_room = min(len(idx_str) + len(scene.title) + 2, 28)
+    show_energy = w >= 96
+    energy_w = 6
+    for tag in ("energy", "auto", "counter", "state", "mode", "mood", "audio"):
         need_r = sum(len(s) + 2 for s, _, _ in right) + (energy_w + 4 if show_energy else 0)
-        if need_r <= max(10, w - x - 14):
+        if need_r <= max(10, w - 1 - x - title_room):
             break
-        if show_energy:
+        if tag == "energy":
             show_energy = False
-            energy_w = 0
-            continue
-        right = [r for r in right if r[2] != tag]
+        elif tag == "mood":
+            right[0] = (f"{style}·{app.genre_variant + 1}{lock_tag}", acc2, "style")
+        else:
+            right = [r for r in right if r[2] != tag]
 
+    # What is left goes in from the right edge; the style badge is cut rather than left out
     rx = w - 1
-    for s, col, _ in reversed(right):
+    for s, col, tag in reversed(right):
+        room = rx - x
+        if tag == "style" and len(s) > room:
+            s = _fit(style, room) if room >= 5 else ""
+        if not s or len(s) > room:
+            continue
         rx -= len(s)
-        if rx > x + 4:
-            cv.text(rx, 0, s, _a(col, alpha))
+        cv.text(rx, 0, s, _a(col, alpha))
         rx -= 2
 
     if show_energy and rx - (energy_w + 5) > x + 12:
@@ -232,41 +244,96 @@ def draw_hud(cv, app, alpha, now=None):
         cv.put(rx + 1 + energy_w, 0, "]", _a(FAINT, alpha))
         rx -= 2
 
-    # Left-middle: scene index, scene title, variant
-    n_scenes = max(1, len(app.scene_classes))
-    idx_str = f"{app.scene_idx + 1}/{n_scenes}"
-    if x + len(idx_str) + 1 + 6 <= rx:
+    # Left-middle: scene index, scene title, variant (nothing when the title would be a stub)
+    least = min(len(scene.title), 8)
+    if rx - x - 1 - (len(idx_str) + 1) >= least:
         cv.text(x, 0, idx_str, _a(DIM, alpha))
         x += len(idx_str) + 1
-    avail_title = max(0, rx - x - 1)
-    title = _fit(scene.title, avail_title)
-    if title:
+    avail_title = rx - x - 1
+    if avail_title >= least:
+        title = _fit(scene.title, avail_title)
         cv.text(x, 0, title, _a(TEXT, alpha))
         x += len(title) + 1
-    vname = getattr(scene, "variant_name", "")
-    if not vname and getattr(scene, "variants", ()):
-        vi = getattr(scene, "variant", 0) % len(scene.variants)
-        labels = getattr(scene, "variant_labels", ())
-        vname = labels[vi] if labels and vi < len(labels) else scene.variants[vi]
-    if vname and rx - x > 6:
-        sub = _fit(f"· {vname}", rx - x - 1)
-        if sub:
-            cv.text(x, 0, sub, _a(DIM, alpha))
+        vname = getattr(scene, "variant_name", "")
+        if not vname and getattr(scene, "variants", ()):
+            vi = getattr(scene, "variant", 0) % len(scene.variants)
+            labels = getattr(scene, "variant_labels", ())
+            vname = labels[vi] if labels and vi < len(labels) else scene.variants[vi]
+        if vname and rx - x > 6:
+            sub = _fit(f"· {vname}", rx - x - 1)
+            if sub:
+                cv.text(x, 0, sub, _a(DIM, alpha))
 
     # --- Bottom bar(s) ---
     rows = hud_bottom_rows(cv, app, alpha)
     if rows == 2:
-        _draw_tidal_ticker(cv, app, h - 2, alpha)
+        _draw_now_playing(cv, app, h - 2, alpha, now)
         _draw_key_hints(cv, app, h - 1, alpha, now)
     elif rows == 1:
-        if w >= 56:
-            _draw_tidal_ticker(cv, app, h - 1, alpha)
+        # One row: what is playing, or the key hints on a narrow terminal and while a key's tag is up
+        if w >= 56 and app.flash_until <= now:
+            _draw_now_playing(cv, app, h - 1, alpha, now)
         else:
             _draw_key_hints(cv, app, h - 1, alpha, now)
 
 
-def _draw_tidal_ticker(cv, app, y: int, alpha: float):
-    """Draw the live TidalCycles mini-notation ticker with active_spans neon highlighting."""
+def _now_playing(app, alpha: float, now: float) -> list[list[tuple]]:
+    """The now-playing line as parts, most important first: track, section, key, chord.
+
+    Each part is a list of (text, fg, bg) runs. Without a track title the engine's ready-made
+    one-line description stands in for all of them."""
+    telem = app.telem
+    acc, acc2 = app.companion.accent, app.companion.accent2
+    text, dim = _a(TEXT, alpha), _a(DIM, alpha)
+    lit = (_a(NEON_HI, alpha), _a(scale(acc2, 0.36), alpha))
+
+    title = str(getattr(telem, "track_title", "") or "")
+    if not title:
+        line = str(getattr(telem, "pattern_text", "") or "")
+        return [[(line, text, None)]] if line else []
+
+    other = str(getattr(telem, "mix_title", "") or "")
+    if other:
+        # Two tracks in the mix read "outgoing » incoming"; the one in front is the brighter
+        pair = [(title, text, None), (other, dim, None)]
+        if not getattr(telem, "mix_in", False):
+            pair.reverse()
+        parts = [[pair[0], (" » ", _a(acc2, alpha), None), pair[1]]]
+    else:
+        parts = [[(title, text, None)]]
+
+    section = str(getattr(telem, "section", "") or "")
+    if section:
+        bar = int(getattr(telem, "section_bar", 0))
+        bars = int(getattr(telem, "section_bars", 0))
+        count = f" {bar + 1:02d}/{bars:02d}" if 0 < bars < 100 else f" {bar + 1:02d}"
+        name = lit if bar == 0 else (_a(acc, alpha), None)      # lit during its first bar
+        parts.append([(section.upper(), *name), (count, dim, None)])
+
+    key = str(getattr(telem, "key_name", "") or "")
+    if key:
+        parts.append([(key, dim, None)])
+
+    chord = NOTE_NAMES[int(getattr(telem, "chord_root_midi", 0)) % 12] + str(getattr(telem, "chord_quality", ""))
+    changed = now - app.chord_at < CHORD_FLASH
+    parts.append([(chord, *(lit if changed else (text, None)))])
+    return parts
+
+
+def _draw_runs(cv, x: int, y: int, runs, room: int, cut_fg):
+    """Write (text, fg, bg) runs from `x`, cut to `room` cells with an ellipsis."""
+    end = x + max(0, room)
+    total = sum(len(s) for s, _, _ in runs)
+    for s, fg, bg in runs:
+        s = s[:end - x]
+        cv.text(x, y, s, fg, bg)
+        x += len(s)
+    if total > room > 0:
+        cv.put(end - 1, y, "…", cut_fg)
+
+
+def _draw_now_playing(cv, app, y: int, alpha: float, now: float):
+    """Beat dot, NOW, slice badge, then track · section · key · chord, and the layer tags."""
     w = cv.w
     comp = app.companion
     acc, acc2 = comp.accent, comp.accent2
@@ -287,7 +354,7 @@ def _draw_tidal_ticker(cv, app, y: int, alpha: float):
     cv.put(x, y, dot, _a(dot_col, alpha))
     x += 2
 
-    tag = "TIDAL"
+    tag = "NOW"
     cv.text(x, y, tag, _a(acc, alpha))
     x += len(tag) + 1
 
@@ -304,8 +371,7 @@ def _draw_tidal_ticker(cv, app, y: int, alpha: float):
     rx = w - 1
     if w >= 96:
         active_set = set(getattr(telem, "active_layers", ()) or ())
-        layer_tags = [("BRK", "breaks"), ("BAS", "bass"), ("LED", "lead"), ("PAD", "pad"), ("FX", "fx")]
-        for lbl, key in reversed(layer_tags):
+        for lbl, key in reversed(LAYER_TAGS):
             env = _stem_env(telem, key)
             lit = (key in active_set) or (env > 0.25)
             rx -= len(lbl)
@@ -315,58 +381,17 @@ def _draw_tidal_ticker(cv, app, y: int, alpha: float):
             rx -= 1
         rx -= 1
 
-    # Pattern text + active_spans highlighting
-    pat = getattr(telem, "pattern_text", "") or ""
-    if not pat:
-        pat = app.get_display_pattern()
-    spans = tuple(getattr(telem, "active_spans", ()) or ())
-
-    avail = max(0, rx - x)
-    if avail <= 0 or not pat:
-        return
-
-    # Window into `pat` if longer than `avail`, keeping the first active span visible
-    start_off = 0
-    if len(pat) > avail:
-        anchor = 0
-        for s0, _ in spans:
-            if 0 <= s0 < len(pat):
-                anchor = s0
-                break
-        start_off = max(0, min(len(pat) - avail, anchor - avail // 3))
-
-    visible = pat[start_off:start_off + avail]
-    # Build per-char active mask
-    active_chars = [False] * len(visible)
-    for sp in spans:
-        if not isinstance(sp, (tuple, list)) or len(sp) != 2:
-            continue
-        s0, s1 = int(sp[0]), int(sp[1])
-        if s1 <= s0:
-            s1 = s0 + 1
-        lo = max(0, s0 - start_off)
-        hi = min(len(visible), s1 - start_off)
-        for i in range(lo, hi):
-            active_chars[i] = True
-
-    hi_fg = _a(NEON_HI, alpha)
-    hi_bg = _a(scale(acc2, 0.36), alpha)
-    base_fg = _a(TEXT, alpha)
-    punct_fg = _a(DIM, alpha)
-
-    for i, ch in enumerate(visible):
-        px = x + i
-        if active_chars[i]:
-            cv.put(px, y, ch, hi_fg, hi_bg)
-        elif ch in "[]<>(),*~/@!?|":
-            cv.put(px, y, ch, punct_fg)
-        else:
-            cv.put(px, y, ch, base_fg)
-
-    if start_off > 0:
-        cv.put(x, y, "…", _a(DIM, alpha))
-    if start_off + avail < len(pat):
-        cv.put(x + avail - 1, y, "…", _a(DIM, alpha))
+    # Parts leave from the right until the line fits; the last one standing is cut
+    parts = _now_playing(app, alpha, now)
+    room = rx - x
+    while len(parts) > 1 and sum(len(s) for p in parts for s, _, _ in p) + len(SEP) * (len(parts) - 1) > room:
+        parts.pop()
+    runs = []
+    for part in parts:
+        if runs:
+            runs.append((SEP, _a(FAINT, alpha), None))
+        runs += part
+    _draw_runs(cv, x, y, runs, room, _a(DIM, alpha))
 
 
 def _draw_key_hints(cv, app, y: int, alpha: float, now: float | None = None):
@@ -378,32 +403,42 @@ def _draw_key_hints(cv, app, y: int, alpha: float, now: float | None = None):
 
     hints = [
         ("←→", "scene"),
-        ("v", "var"),
-        ("g", "genre"),
-        ("b", "beat"),
-        ("<>", "bpm"),
-        ("spc", "fill"),
-        ("t", "tidal"),
+        ("g", "style"),
+        ("b", "mood"),
+        ("n", "next"),
+        ("spc", "drop"),
+        ("f", "fill"),
+        ("<>", "tempo"),
         ("m", "mixer"),
+        ("v", "var"),
         ("r", "mode"),
         ("l", "lock"),
         ("c", "talk"),
-        ("?", "help"),
-        ("q", "quit"),
     ]
+    last = [("?", "help"), ("q", "quit")]
 
-    right_tag = ""
-    right_col = FAINT
-    if getattr(app, "fill_flash_until", 0.0) > now:
-        right_tag = "» FILL! «"
+    def cells(items):
+        return sum(len(k) + len(label) + 3 for k, label in items)
+
+    if app.flash_until > now:
+        right_tag = f"» {app.flash_tag} «"
         right_col = acc2
-    elif getattr(app, "genre_locked", False):
-        right_tag = "GENRE LOCK"
+    else:
+        if app.genre_locked and app.tempo_hold:
+            right_tag = "LOCK · HOLD"
+        else:
+            right_tag = "STYLE LOCK" if app.genre_locked else ("TEMPO HOLD" if app.tempo_hold else "")
         right_col = WARN
+        # The top bar marks both as well, so the reminder gives way before help and quit do
+        if 1 + cells(last) > w - (len(right_tag) + 3):
+            right_tag = ""
 
+    # Help and quit always close the row; the other hints take the room in front of them
     max_x = w - (len(right_tag) + 3 if right_tag else 1)
+    while hints and 1 + cells(hints) + cells(last) > max_x:
+        hints.pop()
     x = 1
-    for k, label in hints:
+    for k, label in hints + last:
         need = len(k) + len(label) + 3
         if x + need > max_x:
             break
@@ -588,23 +623,51 @@ def draw_speech(cv, app, now, bottom_offset=1):
 
 
 # =============================================================================
-# Stems & FX Mixer Overlay (`m`)
+# Stem Mixer Overlay (`m`)
 # =============================================================================
+STEM_LABEL_W = max(len(v) for v in STEM_LABELS.values())
+MIXER_KEYS: tuple[str, ...] = (
+    "↑ ↓ k j tab stem", "← → h l - + = level", "pgdn pgup level -20 / +20",
+    "0 mute stem", "M mute all", "R r reset faders", "esc m q ctrl-c close",
+)
+MIXER_KEYS_SHORT: tuple[str, ...] = ("↑↓ stem", "←→ level", "0 mute", "M mute all", "R reset", "esc close")
+
+
+def _flow(items, width: int, gap: str = "   ") -> list[str]:
+    """Set `items` on as few lines of at most `width` cells as their order allows."""
+    lines: list[str] = []
+    for item in items:
+        if lines and len(lines[-1]) + len(gap) + len(item) <= width:
+            lines[-1] += gap + item
+        else:
+            lines.append(item)
+    return lines
+
+
 def draw_mixer(cv, app):
     acc, acc2 = app.companion.accent, app.companion.accent2
     telem = app.telem
     rows = ["master"] + list(STEM_KEYS)
-    compact = cv.h < len(rows) + 10
-    inner_h = len(rows) + (3 if compact else 7)
-    x, y, w, h = _center_box(cv, 78, inner_h + 2)
-    panel(cv, x, y, w, h, acc, title="♪ STEMS & FX MIXER")
 
-    # Header strip with current genre / variant / BPM
+    # The footer lists every mixer key when the terminal is tall enough for the full layout.
+    # A short terminal gets the main ones, on one line unless more leave every fader on screen.
+    text_w = min(78, cv.w - 2) - 6
+    hints = _flow(MIXER_KEYS, text_w)
+    compact = cv.h < len(rows) + 8 + len(hints)
+    if compact:
+        hints = _flow(MIXER_KEYS_SHORT, text_w, gap="  ")
+        if len(hints) > cv.h - 4 - len(rows):
+            hints = ["  ".join(MIXER_KEYS_SHORT)]
+    inner_h = len(rows) + len(hints) + (2 if compact else 5)
+    x, y, w, h = _center_box(cv, 78, inner_h + 2)
+    panel(cv, x, y, w, h, acc, title="♪ STEM MIXER")
+    hy = y + h - 1 - len(hints)
+
+    # Header strip with the current style, mood and tempo
     yy_top = y + 1
     if not compact:
-        vlabel = getattr(app, "genre_variant_label", "")
-        vpart = f" · {vlabel}" if vlabel else f" · variant {app.genre_variant + 1}/3"
-        g_info = f"genre: {app.genre.upper()}{vpart} ({app.genre_variant + 1}/3) · {app.bpm:.0f} BPM"
+        g_info = (f"style: {app.style_title.upper()} · {app.mood_label} ({app.genre_variant + 1}/3)"
+                  f" · {_tempo_text(app)}")
         cv.text(x + 3, yy_top, _fit(g_info, w - 6), acc2)
         yy_top += 1
         cv.text(x + 2, yy_top, "─" * max(0, w - 4), FAINT)
@@ -613,13 +676,14 @@ def draw_mixer(cv, app):
     sel = app.mixer_sel % len(rows)
     show_vu = w >= 58
     vu_w = 8 if show_vu else 0
-    meter_w = max(8, w - 30 - (vu_w + 3 if show_vu else 0))
+    mx = x + 5 + STEM_LABEL_W
+    meter_w = max(8, w - 16 - STEM_LABEL_W - (vu_w + 3 if show_vu else 0))
 
     # MASTER pinned at top of list; stems scroll if terminal is very short
     master_y = yy_top
     ly = master_y + (1 if compact else 2)
     nl = len(rows) - 1
-    max_vis = max(1, y + h - (2 if compact else 3) - ly)
+    max_vis = max(1, hy - (0 if compact else 1) - ly)
     nvis = min(nl, max_vis)
     first = max(0, min(sel - 1 - nvis // 2, nl - nvis))
     shown = [(0, master_y)] + [(i + 1, ly + i - first) for i in range(first, first + nvis)]
@@ -635,259 +699,106 @@ def draw_mixer(cv, app):
         if selected:
             cv.fill(x + 1, yy, w - 2, 1, " ", None, scale(acc, 0.17))
             cv.put(x + 2, yy, "▸", acc)
-        cv.text(x + 4, yy, _fit(label, 14), col)
-        mx = x + 19
+        cv.text(x + 4, yy, label, col)
         meter(cv, mx, yy, meter_w, level, scale(acc, 0.82), acc2)
         pct = f"{int(round(level * 100)):3d}%"
         cv.text(mx + meter_w + 1, yy, pct, col)
         if show_vu:
-            vx = mx + meter_w + 6
-            env = _stem_env(telem, key)
-            if vx + vu_w < x + w - 1:
-                meter(cv, vx, yy, vu_w, env, OK, acc2, FAINT)
+            meter(cv, mx + meter_w + 6, yy, vu_w, _stem_env(telem, key), OK, acc2, FAINT)
 
     if first > 0 and ly < y + h - 1:
         cv.put(x + w - 1, ly, "▲", acc2)
     if first + nvis < nl and ly + nvis - 1 < y + h - 1:
         cv.put(x + w - 1, ly + nvis - 1, "▼", acc2)
 
-    # Status + hint footer
-    hy = y + h - 2
-    au = app.audio
-    if not app.audio_enabled or au is None:
-        status = "audio disabled (--no-audio) · synthetic reactive telemetry"
+    # Status line (when a row is free for it) + key hints
+    for i, hint in enumerate(hints):
+        cv.text(x + 3, hy + i, _fit(hint, w - 6), DIM)
+
+    err = app.audio_error
+    if not app.audio_enabled:
+        status = "audio is off · the visuals follow a built-in pulse"
+    elif err:
+        status = f"no sound: {err}"
     elif app.muted:
-        status = "MUTED (press M to unmute)"
-    elif getattr(au, "error", None):
-        status = f"audio error: {au.error}"
+        status = "muted · press M for sound"
+    elif app.audio.backend_name:
+        status = f"playing through {app.audio.backend_name}"
     else:
-        bname = getattr(au, "backend_name", None) or "initializing"
-        status = f"streaming via {bname} · 48 kHz"
-        if getattr(app, "osc_out", None):
-            status += f" · OSC→{app.osc_out}"
-    if not compact and hy - 1 > ly:
-        cv.text(x + 3, hy - 1, _fit(status, w - 6), ERR if (au and getattr(au, "error", None)) else FAINT)
-
-    hint = "↑↓ select  ←→ level  0 mute  M mute all  R reset genre  esc close"
-    cv.text(x + 3, hy, _fit(hint, w - 6), DIM)
-
-
-# =============================================================================
-# Live TidalCycles Pattern Editor Overlay (`t`)
-# =============================================================================
-def draw_tidal_editor(cv, app, now=None):
-    now = time.time() if now is None else now
-    acc, acc2 = app.companion.accent, app.companion.accent2
-    telem = app.telem
-    compact = cv.h < 22
-    desired_h = 11 if compact else 17
-    x, y, w, h = _center_box(cv, min(92, cv.w - 4), desired_h)
-    panel(cv, x, y, w, h, acc, title="◈ LIVE TIDAL PATTERN EDITOR", shade=0.14)
-
-    layers = TIDAL_LAYERS
-    cur_layer = layers[app.tidal_layer_idx % len(layers)]
-
-    # Row y+1: Layer tabs + Genre/BPM badge
-    tx = x + 3
-    ty = y + 1
-    for i, lyr in enumerate(layers):
-        active = (i == app.tidal_layer_idx % len(layers))
-        dirty = (app.tidal_buffers.get(lyr, "") != app.tidal_applied.get(lyr, ""))
-        mark = "*" if dirty else ""
-        pill = f" {lyr.upper()}{mark} "
-        if tx + len(pill) + 1 >= x + w - 2:
-            break
-        if active:
-            cv.text(tx, ty, pill, (0.04, 0.05, 0.08), bg=acc)
-        else:
-            env = _stem_env(telem, lyr)
-            cv.text(tx, ty, pill, acc2 if env > 0.35 else DIM)
-        tx += len(pill) + 1
-
-    meta = f"{app.genre.upper()}·{app.genre_variant + 1} · {app.bpm:.0f} BPM"
-    if x + w - 3 - len(meta) > tx + 1:
-        cv.text(x + w - 3 - len(meta), ty, meta, DIM)
-
-    # Input editor box (rows y+2 .. y+4)
-    box_y = y + 2
-    box_w = max(10, w - 4)
-    if box_y + 2 < y + h - 2:
-        border_col = ERR if app.tidal_error else (WARN if app.tidal_dirty else acc2)
-        _draw_box(cv, x + 2, box_y, box_w, 3, border_col, style="thin",
-                  title=f"{cur_layer} mini-notation", title_fg=acc2)
-        buf = app.tidal_buffers.get(cur_layer, "")
-        cursor = max(0, min(len(buf), app.tidal_cursor))
-        inner_w = max(1, box_w - 4)
-        # Keep cursor inside horizontal viewport
-        scroll = getattr(app, "tidal_scroll", 0)
-        if cursor < scroll:
-            scroll = cursor
-        elif cursor >= scroll + inner_w:
-            scroll = cursor - inner_w + 1
-        app.tidal_scroll = max(0, scroll)
-        visible = buf[scroll:scroll + inner_w]
-
-        ix, iy = x + 4, box_y + 1
-        cv.fill(ix, iy, inner_w, 1, " ", None, PANEL_BG)
-        for i, ch in enumerate(visible):
-            col = acc2 if ch in "[]<>(),*~/@!?|:" else TEXT
-            cv.put(ix + i, iy, ch, col, PANEL_BG)
-        # Blinking block cursor
-        cx = cursor - scroll
-        if 0 <= cx < inner_w:
-            blink = int(now * 2.5) % 2 == 0
-            ch_at = visible[cx] if cx < len(visible) else " "
-            if blink:
-                cv.put(ix + cx, iy, ch_at, (0.04, 0.05, 0.08), acc2)
-            else:
-                cv.put(ix + cx, iy, ch_at if ch_at != " " else "▏", acc2, PANEL_BG)
-        if scroll > 0:
-            cv.put(x + 3, iy, "◂", DIM)
-        if scroll + inner_w < len(buf):
-            cv.put(x + 2 + box_w - 2, iy, "▸", DIM)
-
-    # Status / error line (row y+5)
-    sy = box_y + 3
-    if sy < y + h - 2:
-        if app.tidal_error:
-            msg = f"[ERR] SYNTAX ERROR: {app.tidal_error}"
-            cv.text(x + 3, sy, _fit(msg, w - 6), ERR)
-        elif app.tidal_dirty:
-            cv.text(x + 3, sy, _fit("[MOD] EDITED — press Enter to hot-apply · Ctrl-R to reset layer", w - 6), WARN)
-        else:
-            cyc = float(getattr(telem, "cycle", 0.0))
-            msg = f"[LIVE] {cur_layer} active · cycle {cyc:.1f}"
-            if not app.audio_enabled:
-                msg += " · dry-run validation"
-            cv.text(x + 3, sy, _fit(msg, w - 6), OK)
-
-    # Multi-layer overview (rows y+7 .. y+11 when room allows)
-    ov_y = sy + 2
-    if not compact and ov_y + len(layers) <= y + h - 3:
-        cv.text(x + 3, ov_y - 1, _fit("ACTIVE PATTERN STACK", w - 6), FAINT)
-        for i, lyr in enumerate(layers):
-            ry = ov_y + i
-            if ry >= y + h - 3:
-                break
-            is_cur = (lyr == cur_layer)
-            if is_cur:
-                cv.fill(x + 2, ry, w - 4, 1, " ", None, scale(acc, 0.12))
-            cv.put(x + 3, ry, "▸" if is_cur else " ", acc)
-            cv.text(x + 5, ry, f"{lyr:<6}", acc2 if is_cur else DIM)
-            meter(cv, x + 12, ry, 5, _stem_env(telem, lyr), acc, acc2, FAINT)
-            ptxt = app.tidal_applied.get(lyr, "") or "~"
-            cv.text(x + 19, ry, _fit(ptxt, max(0, w - 22)), TEXT if is_cur else DIM)
-
-    # Cheat sheet line + controls footer
-    hy = y + h - 2
-    if not compact and hy - 1 > sy + 1:
-        cheat = "~ rest · [a b] sub · <a b> alt · *n /n · (k,n) euclid · | fast rev chop stut jux"
-        cv.text(x + 3, hy - 1, _fit(cheat, w - 6), FAINT)
-    hint = "enter apply  tab layer  ←→ cursor  ctrl-r reset layer  ctrl-x reset all  esc close"
-    cv.text(x + 3, hy, _fit(hint, w - 6), DIM)
+        status = "audio is starting"
+    if hy - 1 >= ly + nvis:
+        cv.text(x + 3, hy - 1, _fit(status, w - 6), ERR if err else FAINT)
 
 
 # =============================================================================
 # Help Overlay (`?`)
 # =============================================================================
 HELP_KEYS: list[tuple[str, str]] = [
-    ("← →  1–7", "switch scene (auto-sets genre)"),
-    ("v / V", "next / previous scene variant"),
-    ("g / G", "next / previous genre"),
-    ("b / B", "next / previous genre beat variant"),
-    ("< ,  > .", "nudge BPM -2 / +2"),
-    ("space / f", "trigger live breakbeat fill / drop"),
-    ("t", "live TidalCycles pattern editor"),
-    ("m", "stems & FX mixer"),
-    ("r", "ASCII ⇄ HI-RES half-block mode"),
-    ("[  ]", "dim / brighten screen"),
-    ("- + / M", "master volume / mute all"),
-    ("l", "lock/unlock genre on scene change"),
-    ("a", "toggle auto-cycling scenes"),
-    ("c / C / s", "companion talk / switch / pin"),
-    ("i / tab", "cycle HUD (auto / pinned / hidden)"),
-    ("ctrl-l", "force full redraw"),
-    ("? / q esc", "help / quit"),
+    ("← → pgup pgdn 1–7", "scene (its style comes along)"),
+    ("v V", "scene variant: next / previous"),
+    ("g G", "style: next / previous"),
+    ("b B", "mood: next / previous"),
+    ("< ,  > .", "tempo -2 / +2 BPM, then held"),
+    ("/", "release the held tempo"),
+    ("space", "drop after a one-bar build"),
+    ("f", "drum fill on the next bar"),
+    ("n", "mix in the next track now"),
+    ("m", "stem mixer (shows its own keys)"),
+    ("r", "ASCII ⇄ hi-res blocks"),
+    ("[ ]", "dim / brighten the screen"),
+    ("- _  + =  M", "volume down / up, mute"),
+    ("l", "keep the style on scene changes"),
+    ("a", "auto-cycle scenes on / off"),
+    ("c C s", "companion: talk, switch, pin"),
+    ("i tab", "HUD: auto / pinned / hidden"),
+    ("? f1  ctrl-l", "this help / redraw the screen"),
+    ("q esc ctrl-c ctrl-d", "quit"),
 ]
-
-TIDAL_CHEAT: list[tuple[str, str]] = [
-    ("a b c", "sequence over 1 cycle"),
-    ("~", "rest / silence"),
-    ("[a b]", "subdivide step into sub-sequence"),
-    ("<a b c>", "slowcat: alternate 1 item/cycle"),
-    ("a, b", "stack / play simultaneously"),
-    ("*n  /n", "speed up ×n / slow down ÷n"),
-    ("!n  @n", "repeat n times / weight n"),
-    ("?  ?0.3", "degrade (50% or custom drop prob)"),
-    ("(k,n,r)", "Bjorklund Euclidean rhythm"),
-    ("{a b}%n", "polymeter stepped to n"),
-    ("a|b|c", "random choice per cycle"),
-    ("amen:3", "break slice / sample index"),
-    ("| fast 2", "pipe combinators: fast slow rev"),
-    ("| chop 8", "slice/chop/striate/hurry/linger"),
-    ("| stut 4", "stut N gain time · jux rev"),
-]
+HELP_KEY_W = max(len(k) for k, _ in HELP_KEYS)
 
 
 def draw_help(cv, app):
     acc, acc2 = app.companion.accent, app.companion.accent2
-    two_col = cv.w >= 96 and cv.h >= 22
-    if two_col:
-        rows = max(len(HELP_KEYS), len(TIDAL_CHEAT))
-        x, y, w, h = _center_box(cv, 102, rows + 6)
-        panel(cv, x, y, w, h, acc, title="? JUNGLEKIT CONTROLS & TIDAL CHEAT SHEET")
-        mid = x + w // 2
-        cv.text(x + 3, y + 1, "KEYBINDINGS", acc)
-        cv.text(mid + 2, y + 1, "TIDAL MINI-NOTATION", acc2)
-        for yy in range(y + 1, y + h - 2):
-            cv.put(mid, yy, "│", FAINT)
-        for i, (k, d) in enumerate(HELP_KEYS):
-            ry = y + 3 + i
-            if ry >= y + h - 2:
-                break
-            cv.text(x + 3, ry, _fit(k, 11), acc2)
-            cv.text(x + 15, ry, _fit(d, mid - x - 16), TEXT)
-        for i, (k, d) in enumerate(TIDAL_CHEAT):
-            ry = y + 3 + i
-            if ry >= y + h - 2:
-                break
-            cv.text(mid + 2, ry, _fit(k, 10), acc)
-            cv.text(mid + 13, ry, _fit(d, x + w - mid - 15), TEXT)
-    else:
-        x, y, w, h = _center_box(cv, 68, len(HELP_KEYS) + 6)
-        panel(cv, x, y, w, h, acc, title="? JUNGLEKIT CONTROLS")
-        for i, (k, d) in enumerate(HELP_KEYS):
-            ry = y + 2 + i
-            if ry >= y + h - 2:
-                break
-            cv.text(x + 3, ry, _fit(k, 11), acc2)
-            cv.text(x + 15, ry, _fit(d, w - 18), TEXT)
+    n = len(HELP_KEYS)
+    # A blank line above and below the list once the box clears the HUD rows with them
+    pad = 1 if cv.h >= n + 8 else 0
+    x, y, w, h = _center_box(cv, HELP_KEY_W + 40, n + 2 + 2 * pad)
+    panel(cv, x, y, w, h, acc, title="? JUNGLEKIT CONTROLS")
+    shown = max(0, min(n, h - 2 - 2 * pad))
+    for i, (k, d) in enumerate(HELP_KEYS[:shown]):
+        ry = y + 1 + pad + i
+        cv.text(x + 3, ry, k, acc2)
+        cv.text(x + 5 + HELP_KEY_W, ry, _fit(d, w - 8 - HELP_KEY_W), TEXT)
 
-    footer = f"companion: {app.companion.name} · genre: {app.genre} ({app.bpm:.0f} BPM) · press any key"
-    cv.text(x + 3, y + h - 2, _fit(footer, w - 6), DIM)
+    # The closing hint sits in the bottom border, the way the title sits in the top one
+    footer = "press any key to close"
+    if shown < n:
+        footer = f"{n - shown} more on a taller terminal · " + footer
+    cv.text(x + 2, y + h - 1, f" {_fit(footer, w - 6)} ", DIM)
 
 
 # =============================================================================
 # Boot Sequence Overlay
 # =============================================================================
 def boot_lines(app):
-    au = app.audio
-    if not app.audio_enabled or au is None:
-        audio = "disabled (synthetic)"
-    elif getattr(au, "error", None):
-        audio = "unavailable"
-    elif getattr(au, "backend_name", None):
-        audio = f"online · {au.backend_name}"
-    else:
-        audio = "warming up"
-
     mode_str = "hi-res blocks" if app.mode == "blocks" else "truecolor ascii"
-    return [
-        ("Terminal display", f"{app.cv.w}x{app.cv.h} · {mode_str}"),
-        ("Tidal pattern engine", "rational clock · ready"),
-        ("Virtual break buffers", "amen · think · apache · 2step · phonk"),
-        ("Procedural DSP core", f"6 genres · {app.genre} @ {app.bpm:.0f} BPM"),
-        ("Audio sink", audio),
+    lines = [("Terminal display", f"{app.cv.w}x{app.cv.h} · {mode_str}")]
+    if app.audio is not None:
+        lines += [
+            ("Composer", "writes and mixes an endless set"),
+            ("Studio", "breaks · 808/909 · synths · reverb"),
+        ]
+    if not app.audio_enabled:
+        audio = "off · visuals only"
+    elif app.audio_error:
+        audio = app.audio_error
+    elif app.audio.backend_name:
+        audio = f"online · {app.audio.backend_name}"
+    else:
+        audio = "starting"
+    return lines + [
+        ("Style", f"{app.style_title} · {app.mood_label}"),
+        ("Audio output", audio),
         ("Visual decks", f"{len(app.scene_classes)} procedural scenes"),
         ("Companion link", f"{app.companion.name.upper()} online"),
     ]
@@ -920,7 +831,7 @@ def draw_boot(cv, app, now):
             cv.text(x + 2, yy, f"[ {spin}  ]", DIM)
             cv.text(x + 10, yy, _fit(lbl, w - 12), DIM)
         else:
-            is_warn = (val == "unavailable")
+            is_warn = val == app.audio_error
             cv.text(x + 2, yy, "[WARN]" if is_warn else "[ OK ]", WARN if is_warn else OK)
             lbl_fit = _fit(lbl, max(4, w - 14))
             cv.text(x + 10, yy, lbl_fit, TEXT)
@@ -932,7 +843,7 @@ def draw_boot(cv, app, now):
                 cv.text(x + w - 2 - len(val_fit), yy, val_fit, WARN if is_warn else acc2)
     done_t = 0.30 + len(lines) * step
     if el > done_t and y + h - 2 > y + 2:
-        msg = "decks armed · press any key to drop in"
+        msg = "ready · press any key"
         cv.text(x + max(2, (w - len(msg)) // 2), y + h - 2, _fit(msg, w - 4),
                 DIM if int(now * 2.0) % 2 else acc)
     return done_t

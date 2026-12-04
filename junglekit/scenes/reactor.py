@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Bass Reactor — 3D raymarched plasma torus, Lissajous scope & Tidal Euclidean ring."""
+"""Bass Reactor — 3D raymarched plasma torus, Lissajous scope & Euclidean beat ring."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def _draw_scope_poly(px: np.ndarray, xs_pts: np.ndarray, ys_pts: np.ndarray,
 class ReactorScene(Scene):
     key = "reactor"
     title = "Bass Reactor"
-    subtitle = "3D plasma torus, Lissajous scope & Tidal beat ring"
+    subtitle = "3D plasma torus, Lissajous scope & beat ring"
     default_genre = "drill"
     kind = "pixels"
     ramp = "classic"
@@ -391,7 +391,7 @@ class ReactorScene(Scene):
             img[active_mask] += col_act
 
         # ------------------------------------------------------------------
-        # 3. Concentric Geometric Tidal Cycle & Euclidean Beat Ring
+        # 3. Concentric Geometric Bar Clock & Euclidean Beat Ring
         # ------------------------------------------------------------------
         ring_r = 0.77
         ring_w = max(0.016, 1.15 / self._scale)
@@ -400,7 +400,7 @@ class ReactorScene(Scene):
         ring_base = np.exp(-((r_scr - ring_r) / ring_w) ** 2)
         img += P["ring"] * (ring_base * (0.28 + 0.18 * beat_phase))[..., None]
 
-        # Tidal Cycle sweeping progress arc (0 .. cycle_phase * 2*pi)
+        # Bar progress arc sweeping round the ring (0 .. cycle_phase * 2*pi)
         sweep_end = max(0.02, cycle_phase * math.tau)
         in_sweep = ang <= sweep_end
         arc_bright = np.exp(-((r_scr - ring_r) / (ring_w * 1.45)) ** 2) * in_sweep.astype(np.float32)

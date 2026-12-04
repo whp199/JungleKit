@@ -117,33 +117,33 @@ happy = """
 greeting = [
   "Evening, {human}. {name} on the midnight selector—sub-bass warm, neon sharp, breaks locked.",
   "Welcome to the 3 AM frequency, {human}. Gemma left the faders pinned to red, so I smoothed the filter out for us.",
-  "Tokyo highway neon, 174 BPM liquid chords, and clean procedural DSP. Let's ride.",
-]
-boot = [
-  "Synchronizing the rational Tidal clock and warming the tape delay lines...",
-  "Lighting up the midnight spectrum in cyan and magenta.",
+  "Tokyo highway neon, liquid chords at 172 BPM, and a studio made of nothing but math. Let's ride.",
 ]
 idle = [
-  "There's a calm inside 174 BPM—when the drums move fast enough, the chords feel weightless.",
-  "Gemma insists breakcore is 'relaxing.' I prefer liquid D&B over a rainy waterfront, personally.",
-  "Open [t] to reshape the live pattern in real time. Even a single `~` rest changes the whole pocket.",
+  "There's a calm inside 170 BPM—when the drums move fast enough, the chords feel weightless.",
+  "Gemma insists Drumfunk is 'relaxing.' I prefer Liquid over a rainy waterfront, personally.",
+  "Press [n] when you want a new track. I'll wait for the phrase to turn and bring it in from there.",
   "Watch the sub-bass envelope bend the perspective lines. Everything here is listening to the mix.",
 ]
 talk = [
-  "Press [g] to drift between genres, or [l] to lock your favorite groove while exploring every visual.",
-  "In Phonk, the cowbell's hypnotic edge comes from two detuned square waves at a 1 : 1.4815 ratio.",
+  "Press [g] to drift between styles, or [l] to lock your favorite one while exploring every visual.",
+  "A reese bass is a few detuned saws drifting in and out of phase. That slow beating is why Techstep seems to breathe.",
   "Try [r] to switch between crisp ASCII glyphs and velvety half-block pixels—both have their own charm.",
-  "Press [space] whenever you want a live fill or drop transition right on the next beat.",
+  "Press [space] whenever you want a drop: one bar of build, then the crash on the next downbeat. [f] is the gentler fill.",
 ]
 mixer = [
-  "Every stem sits on its own fader. Try pulling back the lead and letting the Rhodes and sub breathe.",
-]
-editor = [
-  "Tidal mini-notation is pure rhythm geometry. Try `<0 1 2 3>` or `euclid` patterns like `bd(3,8)`.",
+  "Every stem sits on its own fader. Try easing the breaks back and letting the pads and sub breathe.",
 ]
 fill = [
-  "Clean transition into the drop. Feel the room open up.",
-  "Cueing the fill right on the phrase boundary.",
+  "Clean turn into the next bar. Feel the room open up.",
+  "Cued for the next bar. Listen for where the drums land.",
+]
+next = [
+  "Next track. I'll bring it in at the turn of the phrase.",
+  "Changing the record, {human}. A few more bars of this one, then the new one takes the room.",
+  "Something new on the second deck. Let it rise through the mix.",
+  "Moving on. Every track in this set is played once, then it's gone.",
+  "Mixing forward. Watch the title on the now-playing line change hands.",
 ]
 quit = [
   "Fading out the midnight broadcast. Catch you on the next late-night drive, {human}.",
@@ -151,18 +151,18 @@ quit = [
 ]
 
 [lines.genre]
-liquid = ["Liquid D&B—warm maj9 voicings gliding over a rolling two-step break. My favorite hour."]
-jungle = ["Classic jungle chops and dub delay. Gemma's grinning ear to ear right now."]
-breakcore = ["196 BPM breakcore. Controlled demolition—just keep an eye on the chaos gauge."]
-phonk = ["Memphis tape grit and midnight drift bass. Built for the Wangan expressway."]
-atmospheric = ["High-altitude atmospheric D&B. Pure horizon light and drifting pads."]
-drill = ["Drill 'n' Bass—fractal polyrhythms and acidic 303 resonance."]
+liquid = ["Liquid—jazzy keys and warm ninths gliding over a rolling break. My favorite hour."]
+jungle = ["Jungle. Chopped breaks, deep sub, mist on the pads. Gemma's grinning ear to ear right now."]
+breakcore = ["Drumfunk. Intricate edits over almost no harmony. Controlled demolition—just keep an eye on the chaos gauge."]
+phonk = ["Halftime. Slow-motion breaks, dub echoes, tape haze. Built for the Wangan expressway."]
+atmospheric = ["High-altitude Atmospheric. Deep pads, distant bells, pure horizon light."]
+drill = ["Techstep—a cold two-step, a low reese, and city lights where the chords should be."]
 
 [lines.scene]
 rave = ["My little sister really owns that booth. Look at the crowd moving in sync with the sub."]
-highway = ["Wangan midnight. Tail-lights trailing through the mist, streetlights strobing to the cowbell."]
+highway = ["Wangan midnight. Tail-lights trailing through the mist, streetlights pulsing with every note of the keys."]
 jets = ["Supersonic echelon cruising through twilight clouds. Clean lines, hot afterburners."]
-breakmatrix = ["Every break slice mapped straight into cyberspace. Watch the waveform tear on the rush."]
+breakmatrix = ["Every break slice mapped straight into cyberspace. Watch the waveform tear when the edits get busy."]
 canopy = ["Bioluminescent monsoon rainforest—electric rain on the hi-hats, thunder on the snares."]
 skyline = ["Liquid Horizon—a whole waterfront skyline acting as our 16-band spectrum analyzer."]
-reactor = ["Bass Reactor. Pure geometry spinning in lockstep with the rational cycle clock."]
+reactor = ["Bass Reactor. A ring of light sweeps once around with every bar, and each snare gives the torus a push."]

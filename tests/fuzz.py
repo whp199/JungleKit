@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Extreme terminal-size scene soak, performance check, and headless App fuzzer.
+"""Synthetic telemetry sweep, extreme terminal-size scene soak, performance check, headless App fuzzer
+(with the built-in pulse and with an engine client stand-in), the tempo a session starts with and CLI
+smoke test.
 
-Runs completely isolated with temp XDG_* directories and a fake clock.
+Runs completely isolated with temp XDG_* directories and a fake clock, and never starts a sound player.
 Run with: python3 -I tests/fuzz.py
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
+import wave
 from pathlib import Path
 
 # Isolate XDG directories BEFORE importing junglekit!
@@ -18,6 +24,8 @@ _TMP_XDG = tempfile.TemporaryDirectory(prefix="junglekit_fuzz_")
 os.environ["XDG_CONFIG_HOME"] = str(Path(_TMP_XDG.name) / "config")
 os.environ["XDG_STATE_HOME"] = str(Path(_TMP_XDG.name) / "state")
 os.environ["XDG_CACHE_HOME"] = str(Path(_TMP_XDG.name) / "cache")
+# The sound cache follows XDG_CACHE_HOME unless this variable names another directory
+os.environ.pop("JUNGLEKIT_BANK_DIR", None)
 
 import numpy as np
 
@@ -27,11 +35,32 @@ if str(ROOT) not in sys.path:
 
 from junglekit.canvas import AnsiEncoder, Canvas
 from junglekit.scenes import SCENES
-from junglekit.telemetry import Telemetry
+from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
 EXPECTED_SCENES = ["rave", "highway", "jets", "breakmatrix", "canopy", "skyline", "reactor"]
+STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
+                "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
+MOOD_LABELS = ["Focus", "Cruise", "Rave"]
+STEM_LABELS = {"breaks": "Breaks", "kick": "Kick", "bass": "Bass / Sub", "lead": "Keys / Lead", "pad": "Pads",
+               "fx": "Atmos / FX", "grit": "Tops / Perc"}
+STEM_KEYS = list(STEM_LABELS)
 SIZES = [(16, 8), (40, 12), (80, 24), (140, 44), (240, 70)]
+
+# Telemetry fields that are plain floats in 0..1
+UNIT_FIELDS = ("cycle_phase", "beat_phase", "phrase_phase", "kick_env", "snare_env", "hat_env", "break_env",
+               "sub_env", "bass_env", "lead_env", "pad_env", "fx_env", "l_rms", "r_rms", "stereo_width",
+               "energy", "flux", "chaos")
+SWEEP_SECONDS = 600.0
+SWEEP_STEP = 0.47       # seconds; out of step with the bar, so the samples land all over it
+
+# Now-playing texts far longer than the composer's, and the separator between their parts
+LONG_TITLE = "Lanterns Drifting Over A Flooded Car Park Before Sunrise (Dubplate)"
+LONG_MIX_TITLE = "Seven Minutes Of Rain Against The Window Of The Last Night Bus Home"
+LONG_SECTION = "second breakdown with the long swell"
+LONG_KEY = "C# minor leaning to phrygian colours"
+SEP = "  ·  "
+HEAD = 16               # leading characters of a text that have to show wherever its line is drawn
 
 
 def _encode(enc: AnsiEncoder, cv: Canvas) -> str:
@@ -39,22 +68,29 @@ def _encode(enc: AnsiEncoder, cv: Canvas) -> str:
     return out.decode("utf-8") if isinstance(out, bytes) else out
 
 
+def _colours_ok(cv: Canvas) -> bool:
+    """Every colour on the canvas is finite and inside [0,1]."""
+    return all(np.all(np.isfinite(a)) and a.min() >= -1e-4 and a.max() <= 1.001 for a in (cv.fg, cv.bg))
+
+
 def _extreme_telemetries(genre: str) -> list[Telemetry]:
     t_zero = Telemetry(genre=genre, bpm=170.0)
+    # Every level at its top, in the last bar of a phrase, with the counters of a set that has played for weeks
     t_max = Telemetry(
         genre=genre,
-        bpm=220.0,
-        cps=220.0 / 240.0,
-        cycle=15.99,
+        genre_variant=2,
+        bpm=240.0,
+        cps=1.0,
+        cycle=999_999.99,
         cycle_phase=0.99,
         beat_index=3,
         beat_phase=0.95,
-        bar_index=15,
+        bar_index=999_999,
         phrase_phase=0.99,
         kick_env=1.0,
-        kick_hits=64,
+        kick_hits=4_000_000,
         snare_env=1.0,
-        snare_hits=32,
+        snare_hits=2_000_000,
         hat_env=1.0,
         break_env=1.0,
         break_slice_idx=7,
@@ -67,8 +103,8 @@ def _extreme_telemetries(genre: str) -> list[Telemetry]:
         lead_env=1.0,
         lead_pitch_hz=880.0,
         pad_env=1.0,
-        chord_root_midi=60,
-        chord_quality="min9",
+        chord_root_midi=61,
+        chord_quality="maj9#11",
         fx_env=1.0,
         fft_bands=np.ones(16, dtype=np.float32),
         fft_peaks=np.ones(16, dtype=np.float32),
@@ -81,20 +117,106 @@ def _extreme_telemetries(genre: str) -> list[Telemetry]:
         chaos=1.0,
         is_drop=True,
         is_breakdown=False,
-        pattern_text="amen:0*4 [~ amen:3] | chop 16",
-        active_spans=((0, 6),),
-        active_layers=("breaks", "bass", "lead"),
+        pattern_text=SEP.join((LONG_TITLE, LONG_SECTION, LONG_KEY, "C#maj9#11", f"mixing into {LONG_MIX_TITLE}")),
+        active_spans=((0, len(LONG_TITLE)),),
+        active_layers=tuple(STEM_KEYS),
+        track_title=LONG_TITLE,
+        track_index=15_624,
+        section=LONG_SECTION,
+        section_bar=998,
+        section_bars=999,
+        key_name=LONG_KEY,
     )
+    t_mix = dataclasses.replace(t_max, section_bar=98, section_bars=99, mix_title=LONG_MIX_TITLE, mix_in=True)
     t_break = Telemetry.synthetic(12.5, genre=genre)
     t_break.is_breakdown = True
     t_break.is_drop = False
+    t_break.section = "breakdown"
     return [
         Telemetry.synthetic(0.0, genre=genre),
         Telemetry.synthetic(4.37, genre=genre),
         t_zero,
         t_max,
+        t_mix,
         t_break,
     ]
+
+
+def test_synthetic_telemetry():
+    from junglekit.audio import harmony, styles
+
+    assert list(GENRE_DEFAULT_BPMS) == list(styles.STYLE_ORDER) == list(STYLE_TITLES), (
+        f"style tables out of step: {list(GENRE_DEFAULT_BPMS)} vs {list(styles.STYLE_ORDER)}"
+    )
+    blank = Telemetry()
+    field_types = {f.name: type(getattr(blank, f.name)) for f in dataclasses.fields(blank)}
+    n_samples = int(SWEEP_SECONDS / SWEEP_STEP) + 1
+
+    for genre in STYLE_TITLES:
+        style = styles.STYLES[genre]
+        for mood in styles.MOODS:
+            prev = None
+            titles = set()
+            for i in range(n_samples):
+                tm = Telemetry.synthetic(i * SWEEP_STEP, genre=genre, genre_variant=mood.index)
+                at = f"{genre} mood {mood.index} at {i * SWEEP_STEP:.2f} s"
+                for name, kind in field_types.items():
+                    assert type(getattr(tm, name)) is kind, f"{at}: {name} is a {type(getattr(tm, name)).__name__}"
+                for name in UNIT_FIELDS:
+                    assert 0.0 <= getattr(tm, name) <= 1.0, f"{at}: {name} out of [0,1]: {getattr(tm, name)}"
+                for arr, size in ((tm.fft_bands, 16), (tm.fft_peaks, 16), (tm.waveform, 64)):
+                    assert arr.shape == (size,) and arr.dtype == np.float32 and np.all(np.isfinite(arr)), at
+                assert tm.fft_bands.min() >= 0.0 and np.all(tm.fft_bands <= tm.fft_peaks), at
+                assert tm.fft_peaks.max() <= 1.0 and np.abs(tm.waveform).max() <= 1.0, at
+
+                assert (tm.genre, tm.genre_variant) == (genre, mood.index), at
+                assert tm.bpm == style.default_bpm + mood.bpm_offset, f"{at}: {tm.bpm} BPM"
+                assert abs(tm.cps - tm.bpm / 240.0) < 1e-9 and tm.bar_index == int(tm.cycle), at
+                assert 0 <= tm.beat_index <= 3, at
+                assert tm.break_slice_count in (8, 16) and 0 <= tm.break_slice_idx < tm.break_slice_count, at
+                assert 0.5 <= abs(tm.break_speed) <= 2.0 and (tm.break_speed < 0.0) == tm.break_reversed, at
+                assert 40.0 <= tm.bass_pitch_hz <= 200.0 and tm.lead_pitch_hz > tm.bass_pitch_hz, at
+                assert 0 <= tm.chord_root_midi <= 127 and tm.chord_quality in harmony.QUALITIES, at
+                assert set(tm.active_layers) <= set(styles.STEM_KEYS), f"{at}: {tm.active_layers}"
+
+                # The section says what the flags say: a drop, a breakdown (the last one is the outro) or a build
+                flags = (tm.section.startswith("drop"), tm.section in ("breakdown", "outro"))
+                assert (tm.is_drop, tm.is_breakdown) == flags, f"{at}: section {tm.section!r}"
+                assert tm.track_title and tm.section and 0 <= tm.section_bar < tm.section_bars, at
+                assert tm.key_name.split()[0] in harmony.NOTE_NAMES, f"{at}: key {tm.key_name!r}"
+                assert bool(tm.mix_title) == tm.mix_in and tm.mix_title != tm.track_title, at
+                for part in (tm.track_title, tm.section, tm.key_name, tm.mix_title):
+                    assert part in tm.pattern_text, f"{at}: {part!r} not in {tm.pattern_text!r}"
+                assert all(0 <= a < b <= len(tm.pattern_text) for a, b in tm.active_spans), at
+
+                if prev is not None:
+                    assert tm.cycle > prev.cycle and tm.bar_index >= prev.bar_index, at
+                    assert tm.kick_hits >= prev.kick_hits and tm.snare_hits >= prev.snare_hits, f"{at}: a counter fell"
+                    assert tm.track_index >= prev.track_index, at
+                    if tm.track_index == prev.track_index:
+                        assert tm.track_title == prev.track_title and tm.key_name == prev.key_name, at
+                    else:
+                        assert tm.track_title == prev.mix_title, f"{at}: {prev.mix_title!r} was in the mix"
+                    if (tm.track_index, tm.section) == (prev.track_index, prev.section):
+                        assert tm.section_bar >= prev.section_bar, at
+                    else:
+                        assert tm.section_bar == 0, f"{at}: {tm.section!r} starts at bar {tm.section_bar}"
+                titles.add(tm.track_title)
+                prev = tm
+            assert prev.kick_hits > 0 and prev.snare_hits > 0 and len(titles) > 1, f"{genre} mood {mood.index}"
+
+    # A held tempo wins over the home tempo; an unknown style and any mood number fall back like the engine's
+    assert Telemetry.synthetic(3.0, genre="liquid", bpm=181.5).bpm == 181.5
+    fallback = Telemetry.synthetic(3.0, genre="polka", genre_variant=7)
+    assert (fallback.genre, fallback.genre_variant) == ("atmospheric", 1)
+
+    # The module has to work where the audio package cannot be imported
+    probe = ("import sys; sys.modules['junglekit.audio'] = None; "
+             "from junglekit.telemetry import Telemetry; Telemetry.synthetic(1.0)")
+    res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=20,
+                         env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert res.returncode == 0, f"junglekit.telemetry needs junglekit.audio: {res.stderr}"
+    print(f"  [ok] synthetic telemetry: {len(STYLE_TITLES)} styles x {len(styles.MOODS)} moods x {n_samples} samples")
 
 
 def test_scene_registry_and_soak():
@@ -168,37 +290,24 @@ def test_scene_performance():
 
 
 class FakeTerminal:
-    """In-memory Terminal double for headless App interaction fuzzing."""
+    """In-memory Terminal double for headless App interaction fuzzing.
 
-    def __init__(self, key_batches: list[list[str]], size=(120, 36)):
+    `on_read(n)` is called before key batch `n` is handed out, when the frame of batch `n - 1` is finished."""
+
+    def __init__(self, key_batches: list[list[str]], size=(120, 36), on_read=None):
         self._batches = list(key_batches)
         self._size = size
+        self._on_read = on_read
+        self.reads = 0
         self.frames: list[str] = []
-        self.resized = False
-        self.entered = False
-        self.exited = False
-
-    def __enter__(self):
-        self.entered = True
-        return self
-
-    def __exit__(self, *exc):
-        self.exited = True
-        return False
 
     def size(self) -> tuple[int, int]:
         return self._size
 
-    def set_size(self, w: int, h: int):
-        self._size = (w, h)
-        self.resized = True
-
-    def consume_resize(self) -> bool:
-        r = self.resized
-        self.resized = False
-        return r
-
     def read_keys(self, timeout: float = 0.0) -> list[str]:
+        if self._on_read is not None:
+            self._on_read(self.reads)
+        self.reads += 1
         if self._batches:
             batch = self._batches.pop(0)
             # Special resize directive in our script
@@ -206,7 +315,7 @@ class FakeTerminal:
             for item in batch:
                 if item.startswith("__RESIZE__:"):
                     w_s, h_s = item.split(":")[1].split("x")
-                    self.set_size(int(w_s), int(h_s))
+                    self._size = (int(w_s), int(h_s))
                 else:
                     out.append(item)
             return out
@@ -217,8 +326,39 @@ class FakeTerminal:
             data = data.decode("utf-8", errors="replace")
         self.frames.append(data)
 
-    def flush(self):
-        pass
+
+@contextlib.contextmanager
+def _fake_clock():
+    """Swap the clocks the App reads for one that moves on at every call, so each key batch gets one frame."""
+    clock = [1700000000.0]
+
+    def fake_time() -> float:
+        clock[0] += 1.0 / 30.0
+        return clock[0]
+
+    def fake_perf() -> float:
+        clock[0] += 1.0 / 25.0
+        return clock[0]
+
+    real = time.time, time.perf_counter, time.monotonic
+    time.time, time.perf_counter, time.monotonic = fake_time, fake_perf, fake_perf
+    try:
+        yield
+    finally:
+        time.time, time.perf_counter, time.monotonic = real
+
+
+@contextlib.contextmanager
+def _no_sound_players():
+    """Leave nothing but an empty directory on PATH: an engine that got started would find no player to run."""
+    empty = Path(_TMP_XDG.name) / "no_players"
+    empty.mkdir(exist_ok=True)
+    real = os.environ.get("PATH", os.defpath)
+    os.environ["PATH"] = str(empty)
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = real
 
 
 def test_headless_app_fuzz():
@@ -234,11 +374,14 @@ def test_headless_app_fuzz():
         ["right"], ["right"], ["left"], # scene switching
         ["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"],
         ["v"], ["V"],                   # scene variants
-        ["l"], ["1"], ["l"],            # genre lock toggle + switch
-        ["g"], ["G"],                   # genre cycle
-        ["b"], ["B"],                   # genre variant cycle
-        ["<"], [">"], [","], ["."],     # BPM nudges
-        [" "], ["f"],                   # fills
+        ["l"], ["1"], ["l"],            # style lock toggle + switch
+        ["g"], ["G"],                   # style cycle
+        ["b"], ["B"],                   # mood cycle
+        ["<"], [">"], [","], ["."],     # tempo nudges (the tempo is held)
+        ["/"],                          # tempo released
+        ["space"], ["f"],               # drop & fill
+        ["n"],                          # next track
+        ["t"],                          # bound to nothing
         ["r"], ["r"],                   # ascii/blocks toggle
         ["["], ["]"],                   # brightness
         ["-"], ["+"], ["M"], ["M"],     # volume & mute
@@ -246,22 +389,9 @@ def test_headless_app_fuzz():
         ["c"], ["C"], ["s"],            # companion talk/switch/pin
         ["i"], ["tab"], ["i"],          # HUD modes
         ["?"], [], ["esc"],             # help overlay open, draw & close
-        ["m"], [], ["down"], ["right"], ["left"], ["r"], ["esc"],  # mixer overlay
-        # Live Tidal Pattern Editor: open, switch layer, type valid, Enter, type invalid, Enter, backspace, Ctrl-R, Esc
-        ["t"],
-        [],
-        ["tab"],
-        ["a", "m", "e", "n", ":", "0", "*", "2"],
-        ["enter"],
-        [],
-        ["[", "[", "["],
-        ["enter"],
-        [],
-        ["backspace"], ["backspace"], ["backspace"],
-        ["ctrl-r"],
-        ["esc"],
+        ["m"], [], ["down"], ["right"], ["left"], ["0"], ["0"], ["R"], ["esc"],  # mixer overlay
         ["__RESIZE__:40x12"],
-        [],
+        ["m"], ["esc"], ["?"], ["esc"], # both overlays in a small terminal
         ["__RESIZE__:16x8"],
         [],
         ["__RESIZE__:140x44"],
@@ -269,28 +399,7 @@ def test_headless_app_fuzz():
         ["q"],
     ]
 
-    fake_clock = [1700000000.0]
-
-    def fake_time() -> float:
-        fake_clock[0] += 1.0 / 30.0
-        return fake_clock[0]
-
-    def fake_perf() -> float:
-        fake_clock[0] += 1.0 / 25.0
-        return fake_clock[0]
-
-    orig_time = app_mod.time.time
-    orig_perf = app_mod.time.perf_counter
-    orig_mono = app_mod.time.monotonic
-    try:
-        app_mod.time.time = fake_time
-        app_mod.time.perf_counter = fake_perf
-        app_mod.time.monotonic = fake_perf
-
-        cfg = load_config()
-        if isinstance(cfg, tuple):
-            cfg = cfg[0]
-        state = load_state()
+    with _fake_clock():
         opts = SimpleNamespace(
             no_audio=True,
             mute=False,
@@ -300,26 +409,318 @@ def test_headless_app_fuzz():
             genre=None,
             genre_variant=None,
             bpm=None,
+            seed=None,
             mode="ascii",
             fps=30,
             companion="gemma",
             show_companion=True,
-            osc_out="",
-            osc_in=0,
         )
-        fake_term = FakeTerminal(scripted_batches, size=(120, 36))
-        application = app_mod.App(cfg, state, opts)
+        off_colour: list[int] = []
+
+        def on_read(n: int):
+            if n and not _colours_ok(application.cv):
+                off_colour.append(n - 1)
+
+        fake_term = FakeTerminal(scripted_batches, size=(120, 36), on_read=on_read)
+        application = app_mod.App(load_config(), load_state(), opts)
         application.run(term=fake_term)
         farewell = application.farewell()
         assert isinstance(farewell, str) and len(farewell) > 0
-    finally:
-        app_mod.time.time = orig_time
-        app_mod.time.perf_counter = orig_perf
-        app_mod.time.monotonic = orig_mono
 
+    assert fake_term.reads == len(scripted_batches), (
+        f"the session read {fake_term.reads} key batches of {len(scripted_batches)}: it did not end at the last q"
+    )
+    assert not off_colour, f"colours out of [0,1] in the frames of key batches {off_colour}"
     assert len(fake_term.frames) >= 20, f"App emitted too few frames: {len(fake_term.frames)}"
     assert Path(state_path()).exists(), "App shutdown did not persist state.json in temp XDG dir"
+    saved = load_state()
+    assert saved.get("scene") in EXPECTED_SCENES and saved.get("genre") in STYLE_TITLES, f"saved state: {saved}"
     print(f"  [ok] headless App interaction fuzzing ({len(fake_term.frames)} frames, state persisted, zero crashes)")
+
+
+class FakeAudio:
+    """Silent stand-in for the engine client, with the constructor and the methods of the real one.
+
+    Every script step has a Telemetry (or None) for the App to poll; calls are logged with the step number.
+    At a step that has LOST instead, the client finds its audio process gone, without an error message."""
+
+    LOST = object()
+
+    def __init__(self, genre="jungle", variant=0, bpm=None, volumes=None, master=0.82, muted=False,
+                 backend="auto", enabled=True, seed=None):
+        self.init = dict(genre=genre, variant=variant, bpm=bpm, volumes=volumes, master=master, muted=muted,
+                         backend=backend, enabled=enabled, seed=seed)
+        self.backend_name = "fake"
+        self.error = None
+        self.status = "on"
+        self.plan: list[Telemetry | None] = []
+        self.step = 0
+        self.calls: list[tuple] = []
+
+    def _log(self, *call):
+        self.calls.append((self.step, *call))
+
+    def start(self):
+        self._log("start")
+
+    def stop(self):
+        self._log("stop")
+
+    def poll_telemetry(self):
+        telem = self.plan[self.step] if self.step < len(self.plan) else None
+        if telem is self.LOST:
+            self.status = "stopped"
+            return None
+        return telem
+
+    def set_genre(self, genre, variant=0):
+        self._log("set_genre", genre, variant)
+
+    def set_bpm(self, bpm):
+        self._log("set_bpm", bpm)
+
+    def set_layer_volume(self, layer, val):
+        self._log("set_layer_volume", layer, val)
+
+    def set_master(self, val):
+        self._log("set_master", val)
+
+    def set_muted(self, muted):
+        self._log("set_muted", muted)
+
+    def trigger_fill(self, kind="fill"):
+        self._log("trigger_fill", kind)
+
+    def send_event(self, event, **kw):
+        self._log("send_event", event, kw)
+
+
+def _now_playing(rows: list[str]) -> str | None:
+    """What the HUD's now-playing line shows after its NOW tag (None: the HUD has no such line)."""
+    for row in rows[-2:]:
+        if " NOW " in row:
+            return row.split(" NOW ", 1)[1]
+    return None
+
+
+def test_headless_app_engine_client():
+    from types import SimpleNamespace
+    from junglekit import app as app_mod, ui
+    from junglekit.audio import engine, harmony, styles
+    from junglekit.config import load_config, load_state
+
+    steady = Telemetry.synthetic(20.0, genre="liquid", genre_variant=1)
+
+    def playing(bpm: float) -> Telemetry:
+        return dataclasses.replace(steady, bpm=bpm, cps=bpm / 240.0)
+
+    def one_fader(calls) -> bool:
+        return len(calls) == 1 and calls[0][0] == "set_layer_volume" and calls[0][1] in STEM_KEYS
+
+    # One step per frame: the keys, the Telemetry the engine reports, the engine calls the keys have to cause
+    steps: list[tuple] = []
+
+    def step(keys: list[str], telem: Telemetry | None, calls=()) -> int:
+        steps.append((keys, telem, calls))
+        return len(steps) - 1
+
+    step([], None, [("start",)])                                # nothing to poll yet: the built-in pulse stands in
+    waiting = step(["i"], None)                                 # HUD pinned
+
+    # Every size shows every extreme telemetry under the HUD, then the mixer with all meters full
+    first, later, t_zero, t_max, t_mix, t_break = _extreme_telemetries("liquid")
+    soak = {"first": first, "later": later, "zero": t_zero, "max": t_max, "mix in": t_mix, "breakdown": t_break,
+            "mix out": dataclasses.replace(t_mix, mix_in=False),
+            "untitled": dataclasses.replace(t_max, track_title="")}
+    soaked = {}
+    mixers = {}
+    for w, h in SIZES:
+        resize = [f"__RESIZE__:{w}x{h}"]
+        for name, tm in soak.items():
+            soaked[step(resize, tm)] = (w, h, name, tm)
+            resize = []
+        mixers[step(["m"], t_max)] = (w, h)
+        step(["esc"], t_max)
+    for _ in range(6):
+        step([], None)                                          # a stall: the last frame stays, then the pulse returns
+
+    step(["__RESIZE__:120x36"], playing(172.0))
+    free = step([], playing(172.0))
+    step([">"], playing(172.0), [("set_bpm", 174.0)])           # 2 BPM up from the tempo that is playing, and held
+    for _ in range(9):
+        step([], playing(172.0))                                # the tag of the key fades
+    held = step([], playing(172.0))                             # the mark of the hold stays
+    step([], playing(174.0))                                    # the engine has arrived at the held tempo
+    step([">"], playing(176.0), [("set_bpm", 176.0)])
+    step(["<"], playing(174.0), [("set_bpm", 174.0)])
+    step(["/"], playing(172.0), [("set_bpm", None)])            # released: the set follows its own tempo again
+
+    step(["m"], playing(172.0))
+    step(["down"], playing(172.0))                              # a row down: a stem's fader, not the master's
+    moved = step(["right"], playing(172.0), one_fader)
+    step(["esc"], playing(172.0))
+    step([">"], playing(174.0), [("set_bpm", 174.0)])
+    # A style change sends no tempo of its own and leaves the faders and the held tempo alone; so does a mood
+    # change. Only "/" lets go of a tempo.
+    restyled = step(["g"], playing(174.0), [("set_genre", "jungle", 1)])
+    step([">"], playing(174.0), [("set_bpm", 176.0)])
+    step(["b"], playing(176.0), [("set_genre", "jungle", 2)])
+    step(["/"], playing(166.0), [("set_bpm", None)])
+
+    step(["space"], playing(166.0), [("trigger_fill", "drop")])
+    step(["f"], playing(166.0), [("trigger_fill", "fill")])
+    step(["n"], playing(166.0), [("send_event", "next", {})])
+    unbound = step(["t"], playing(166.0))
+    step(["M"], playing(166.0), [("set_muted", True)])
+    step(["M"], playing(166.0), [("set_muted", False)])
+    step(["m"], playing(166.0))
+    step(["R"], playing(166.0), [("set_layer_volume", k, styles.STYLES["jungle"].volumes[k]) for k in STEM_KEYS])
+    step(["esc"], playing(166.0))
+
+    step([], FakeAudio.LOST)                                    # the audio process goes away without a word
+    for _ in range(8):
+        step([], None)
+    stopped = step(["m"], None)                                 # the HUD and the mixer say that there is no sound
+    step(["esc"], None)
+    step(["q"], None, [("stop",)])
+
+    shots: dict[int, list[str]] = {}
+    seen: dict[int, tuple] = {}
+
+    def on_read(n: int):
+        if n:
+            shots[n - 1] = ["".join(row) for row in application.cv.ch]
+            seen[n - 1] = (_colours_ok(application.cv), application.panel, dict(application.volumes))
+        audio.step = n
+
+    with _fake_clock(), _no_sound_players():
+        opts = SimpleNamespace(
+            no_audio=False,
+            mute=False,
+            no_boot=True,
+            screensaver=False,
+            scene="rave",
+            genre="liquid",
+            genre_variant=1,
+            bpm=None,
+            seed=7,
+            mode="blocks",
+            fps=30,
+            companion="neon",
+            show_companion=True,
+        )
+        real_client = engine.AudioClient
+        engine.AudioClient = FakeAudio
+        try:
+            application = app_mod.App(load_config(), {}, opts)
+        finally:
+            engine.AudioClient = real_client
+        audio = application.audio
+        assert isinstance(audio, FakeAudio), "the App did not build its client from junglekit.audio.engine.AudioClient"
+        audio.plan = [telem for _keys, telem, _calls in steps]
+        fake_term = FakeTerminal([keys for keys, _telem, _calls in steps], size=(120, 36), on_read=on_read)
+        application.run(term=fake_term)
+
+    assert fake_term.reads == len(steps), f"the session read {fake_term.reads} key batches of {len(steps)}"
+    assert len(fake_term.frames) >= 20, f"App emitted too few frames: {len(fake_term.frames)}"
+    off_colour = [n for n, (ok, _panel, _volumes) in seen.items() if not ok]
+    assert not off_colour, f"colours out of [0,1] in the frames of steps {off_colour}"
+
+    # The client gets the style, mood and seed of the command line, no held tempo and a fader for every stem
+    init = audio.init
+    assert (init["genre"], init["variant"], init["bpm"], init["seed"]) == ("liquid", 1, None, 7), init
+    assert sorted(init["volumes"]) == sorted(STEM_KEYS) and not init["muted"], init
+
+    for n, (keys, _telem, want) in enumerate(steps):
+        got = [call[1:] for call in audio.calls if call[0] == n]
+        ok = want(got) if callable(want) else sorted(got, key=repr) == sorted(want, key=repr)
+        assert ok, f"step {n} {keys}: engine calls {got}" + ("" if callable(want) else f", expected {list(want)}")
+
+    # Until the engine reports, the HUD says what it waits for and marks no drop
+    assert "building the first track" in _now_playing(shots[waiting]), f"start-up line: {shots[waiting][-2:]}"
+    assert "DROP!" not in shots[waiting][0], f"a drop before the first track: {shots[waiting][0]!r}"
+
+    # Now-playing line: track · SECTION bar/bars · key · chord, cut from the right; "outgoing » incoming" in a mix
+    for n, (w, h, name, tm) in soaked.items():
+        if w < 80 or h < 16:
+            continue
+        at = f"{w}x{h}, {name} telemetry"
+        shown = _now_playing(shots[n])
+        assert shown is not None, f"{at}: the HUD has no now-playing line"
+        if not tm.track_title:
+            assert tm.pattern_text[:HEAD] in shown, f"{at}: no fallback to pattern_text in {shown!r}"
+        elif tm.mix_title:
+            front, back = (tm.track_title, tm.mix_title) if tm.mix_in else (tm.mix_title, tm.track_title)
+            assert front[:HEAD] in shown, f"{at}: {shown!r}"
+            if w >= 240:
+                assert re.search(re.escape(front[:HEAD]) + ".* » " + re.escape(back[:HEAD]), shown), f"{at}: {shown!r}"
+        else:
+            assert tm.track_title[:HEAD] in shown, f"{at}: {shown!r}"
+            chord = harmony.NOTE_NAMES[tm.chord_root_midi % 12] + tm.chord_quality
+            if w >= 240:
+                for part in (tm.section.upper(), tm.key_name, chord):
+                    assert part in shown, f"{at}: {part!r} not in {shown!r}"
+            if w >= 240 and name == "max":
+                assert shown.rstrip().endswith("BRK BAS KEY PAD FX"), f"{at}: no layer tags in {shown!r}"
+            if w >= 140 and name in ("first", "later"):
+                count = f"{tm.section_bar + 1:02d}/{tm.section_bars:02d}"
+                line = SEP.join((tm.track_title, f"{tm.section.upper()} {count}", tm.key_name, chord))
+                assert line in shown, f"{at}: {line!r} not in {shown!r}"
+
+    # The mixer names every stem
+    for n, (w, h) in mixers.items():
+        if w >= 140:
+            missing = [label for label in STEM_LABELS.values() if not any(label in row for row in shots[n])]
+            assert seen[n][1] == "mixer" and not missing, f"{w}x{h}: the mixer does not show {missing}"
+
+    # A held tempo is marked in the HUD: the same telemetry gives other HUD rows than without the hold
+    assert [shots[held][y] for y in (0, -2, -1)] != [shots[free][y] for y in (0, -2, -1)], "a held tempo is not marked"
+    assert seen[unbound][1] is None, f"t opened the {seen[unbound][1]} panel"
+    assert seen[moved][2] != seen[moved - 1][2], "the mixer did not move a fader"
+    assert seen[restyled][2] == seen[moved][2], "a style change moved the faders"
+
+    # Without its audio process the App goes on with the built-in pulse and names the fault
+    assert "♪ err" in shots[stopped][0], f"no error badge in {shots[stopped][0]!r}"
+    assert any("no sound: the audio process stopped" in row for row in shots[stopped]), "the mixer names no fault"
+    assert steady.track_title[:HEAD] not in _now_playing(shots[stopped]), "the last live track is still shown"
+    assert ("Audio output", "the audio process stopped") in ui.boot_lines(application), "the start-up list names no fault"
+
+    saved = load_state()
+    assert (saved.get("genre"), saved.get("genre_variant")) == ("jungle", 2), f"saved state: {saved}"
+    print(f"  [ok] headless App with an engine client ({len(steps)} frames, {len(soaked)} of them soaking the HUD, "
+          f"{len(audio.calls)} engine calls)")
+
+
+def test_tempo_at_start():
+    from types import SimpleNamespace
+    from junglekit import app as app_mod
+    from junglekit.audio import styles
+    from junglekit.config import DEFAULTS, load_state
+
+    low, high = styles.TEMPO_HOLD
+
+    def start(cli=None, config=0.0, state=None):
+        opts = SimpleNamespace(no_audio=True, no_boot=True, scene="rave", bpm=cli)
+        return app_mod.App({**DEFAULTS, "bpm": config}, state or {}, opts)
+
+    # The command line goes before config.toml, 0 follows the set, and a tempo to hold is brought into
+    # the range the engine holds one in
+    asked = {(None, 0.0): None, (None, 170.0): 170.0, (150.0, 170.0): 150.0, (0.0, 170.0): None,
+             (90.0, 0.0): low, (None, 240.0): high, (float("nan"), 0.0): None}
+    for (cli, config), hold in asked.items():
+        application = start(cli, config)
+        assert application.tempo_hold == hold, f"--bpm {cli}, config bpm {config}: holds {application.tempo_hold}"
+        assert application.telem.bpm == (hold or styles.STYLES["jungle"].default_bpm + styles.MOODS[0].bpm_offset)
+
+    # A hold lasts for the session at most: the next start goes by config.toml again
+    with _fake_clock():
+        application = start(config=170.0)
+        application.run(term=FakeTerminal([[">"], ["q"]]))
+    assert application.tempo_hold == 172.0, application.tempo_hold
+    saved = load_state()
+    assert "tempo_hold" not in saved, f"saved state: {saved}"
+    assert start(config=170.0, state=saved).tempo_hold == 170.0 and start(state=saved).tempo_hold is None
+    print(f"  [ok] tempo at start ({len(asked)} pairs of --bpm and config bpm, a hold is not saved)")
 
 
 def test_cli_smoke():
@@ -329,11 +730,26 @@ def test_cli_smoke():
 
     for args in (
         [py, "-m", "junglekit", "--version"],
-        [py, "-m", "junglekit", "--list"],
         [py, "-m", "junglekit", "--init-config"],
     ):
         res = subprocess.run(args, capture_output=True, text=True, env=env, timeout=20)
         assert res.returncode == 0, f"CLI {' '.join(args)} failed ({res.returncode}): {res.stderr}"
+
+    # --list shows every style with its title and home tempo, the three moods and the stems
+    res_list = subprocess.run([py, "-m", "junglekit", "--list"], capture_output=True, text=True, env=env, timeout=20)
+    assert res_list.returncode == 0, f"CLI --list failed ({res_list.returncode}): {res_list.stderr}"
+    rows = [line.split() for line in res_list.stdout.splitlines()]
+    for key, title in STYLE_TITLES.items():
+        assert any(row[:2] == [key, title] and f"{GENRE_DEFAULT_BPMS[key]:.0f}" in row for row in rows), (
+            f"--list has no row for the style {key} ({title}, {GENRE_DEFAULT_BPMS[key]:.0f} BPM):\n{res_list.stdout}"
+        )
+    for label in MOOD_LABELS:
+        assert any(label in row for row in rows), f"--list does not show the mood {label}:\n{res_list.stdout}"
+    for key, label in STEM_LABELS.items():
+        assert [key, *label.split()] in rows, f"--list does not show the stem {key} as {label}:\n{res_list.stdout}"
+
+    res_help = subprocess.run([py, "-m", "junglekit", "--help"], capture_output=True, text=True, env=env, timeout=20)
+    assert res_help.returncode == 0 and "--seed" in res_help.stdout, f"CLI --help failed: {res_help.stderr}"
 
     # Verify bin/junglekit launcher works directly
     launcher = ROOT / "bin" / "junglekit"
@@ -341,26 +757,29 @@ def test_cli_smoke():
     res_bin = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, env=env, timeout=20)
     assert res_bin.returncode == 0, f"bin/junglekit --version failed: {res_bin.stderr}"
 
-    # Verify --snapshot and --export-audio into temp dir
-    snap_path = Path(_TMP_XDG.name) / "smoke_snap.png"
-    res_snap = subprocess.run(
-        [
-            py, "-m", "junglekit",
-            "--snapshot", "rave",
-            "--out", str(snap_path),
-            "--size", "100x32",
-            "--at", "2.0",
-            "--mode", "blocks",
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=30,
-    )
-    assert res_snap.returncode == 0 and snap_path.exists(), (
-        f"--snapshot failed ({res_snap.returncode}): {res_snap.stderr}"
-    )
+    # Verify --snapshot (a bare scene, and one under the HUD) and --export-audio into temp dir
+    for name, extra in (("smoke_snap.png", ["--mode", "blocks"]), ("smoke_hud.png", ["--hud"])):
+        snap_path = Path(_TMP_XDG.name) / name
+        res_snap = subprocess.run(
+            [
+                py, "-m", "junglekit",
+                "--snapshot", "rave",
+                "--out", str(snap_path),
+                "--size", "100x32",
+                "--at", "2.0",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        assert res_snap.returncode == 0 and snap_path.exists(), (
+            f"--snapshot {' '.join(extra)} failed ({res_snap.returncode}): {res_snap.stderr}"
+        )
 
+    # The sound cache of this run is empty, so the export builds its sounds first: a few seconds on
+    # several cores, several times that on a single one
     wav_path = Path(_TMP_XDG.name) / "smoke_export.wav"
     res_wav = subprocess.run(
         [
@@ -372,20 +791,28 @@ def test_cli_smoke():
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=120,
     )
     assert res_wav.returncode == 0 and wav_path.exists(), (
         f"--export-audio failed ({res_wav.returncode}): {res_wav.stderr}"
     )
-    print("  [ok] CLI smoke (--version, --list, --init-config, bin/junglekit, --snapshot, --export-audio)")
+    with wave.open(str(wav_path), "rb") as wf:
+        shape = (wf.getnchannels(), wf.getsampwidth(), wf.getframerate())
+        assert shape == (2, 2, 48000) and wf.getnframes() >= 0.03 * 60 * 48000, (
+            f"--export-audio wrote {wf.getnframes()} frames of {shape}"
+        )
+    print("  [ok] CLI smoke (--version, --list, --help, --init-config, bin/junglekit, --snapshot, --export-audio)")
 
 
 def main() -> int:
     print("Running fuzz.py ...")
     try:
+        test_synthetic_telemetry()
         test_scene_registry_and_soak()
         test_scene_performance()
         test_headless_app_fuzz()
+        test_headless_app_engine_client()
+        test_tempo_at_start()
         test_cli_smoke()
         print("ALL fuzz TESTS PASSED")
         return 0

@@ -36,47 +36,66 @@ def parse_size(s: str) -> tuple[int, int]:
     return w, h
 
 
-def parse_osc_out(s: str) -> str:
-    """Validate HOST:PORT string for --osc-out."""
-    raw = str(s).strip()
-    if ":" not in raw:
-        raise argparse.ArgumentTypeError(f"bad --osc-out {s!r}: expected HOST:PORT (e.g. 127.0.0.1:57120)")
-    host, port_s = raw.rsplit(":", 1)
+def parse_mood(s: str) -> int:
+    """'2' -> 2, 'rave' -> 2: a mood by number or by name."""
+    from .app import style_registry
+
+    moods = style_registry().MOODS
+    q = str(s).strip().lower()
     try:
-        port = int(port_s)
+        return int(q) % len(moods)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"bad port in --osc-out {s!r}") from None
-    if not (1 <= port <= 65535):
-        raise argparse.ArgumentTypeError(f"port out of range in --osc-out {s!r} (1..65535)")
-    return f"{host or '127.0.0.1'}:{port}"
+        pass
+    for m in moods:
+        if q in (m.key, m.label.lower()):
+            return m.index
+    names = ", ".join(m.key for m in moods)
+    raise argparse.ArgumentTypeError(f"unknown mood {s!r} (use 0, 1, 2 or {names})")
+
+
+def pick_style(name, fallback=None) -> str:
+    """The style key for --genre, or for `fallback` without the flag; exits on an unknown name."""
+    from .app import DEFAULT_STYLE, resolve_style
+
+    if name:
+        key = resolve_style(name)
+        if key is None:
+            sys.exit(f"unknown style {name!r}; try --list")
+        return key
+    return resolve_style(fallback) or DEFAULT_STYLE
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="junglekit",
         description=(
-            "JungleKit — procedural ASCII/half-block terminal visuals & TidalCycles-inspired "
-            "Liquid D&B, Jungle, Breakcore & Phonk audio engine."
+            "JungleKit plays an endless, generated DJ set of atmospheric jungle and drum & bass "
+            "in the terminal, with visuals that follow the music. A composer writes each track "
+            "and mixes it into the next one; the set never repeats and never stops."
         ),
     )
     p.add_argument("-s", "--scene", help="start on this scene (key or number 1–7, see --list)")
-    p.add_argument("-g", "--genre", help="audio genre (liquid, jungle, breakcore, phonk, atmospheric, drill)")
-    p.add_argument("--genre-variant", type=int, help="genre musical variant (0, 1, or 2)")
-    p.add_argument("--bpm", type=float, help="override starting BPM (60..240)")
+    p.add_argument("-g", "--genre", metavar="STYLE",
+                   help="style of the set: atmospheric, liquid, jungle, breakcore, phonk or drill (see --list)")
+    p.add_argument("--genre-variant", type=parse_mood, metavar="MOOD",
+                   help="mood of the set: focus, cruise or rave (or 0, 1, 2)")
+    p.add_argument("--bpm", type=float,
+                   help="hold this tempo instead of following the set (the engine plays 120..200); "
+                        "0 follows the set")
+    p.add_argument("--seed", type=int, metavar="N",
+                   help="replay set N: the same tracks in the same order "
+                        "(default: a different set on every start; --export-audio uses 42)")
     p.add_argument("--mode", choices=("ascii", "blocks"), help="render mode (ascii or hi-res blocks)")
     p.add_argument("--fps", type=int, help="frames per second (4..60, default 30)")
     p.add_argument("-c", "--companion", help="companion id (gemma, neon, claude, or custom)")
     p.add_argument("--show-companion", action="store_true", help="always show the companion portrait")
-    p.add_argument("--no-audio", action="store_true", help="disable audio engine (use synthetic reactive telemetry)")
+    p.add_argument("--no-audio", action="store_true",
+                   help="run without sound (the visuals follow a built-in pulse)")
     p.add_argument("--mute", action="store_true", help="start with audio muted")
     p.add_argument("--no-boot", action="store_true", help="skip the startup boot sequence")
     p.add_argument("--screensaver", action="store_true",
                    help="no HUD or chatter, auto-cycle scenes, any key exits")
-    p.add_argument("--osc-out", type=parse_osc_out, metavar="HOST:PORT",
-                   help="send Tidal events as SuperDirt OSC /dirt/play to HOST:PORT")
-    p.add_argument("--osc-in", type=int, metavar="PORT",
-                   help="listen for incoming SuperDirt OSC /dirt/play events on UDP PORT")
-    p.add_argument("--list", action="store_true", help="list scenes, genres, companions and stem layers")
+    p.add_argument("--list", action="store_true", help="list scenes, styles, moods, companions and stems")
     p.add_argument("--init-config", action="store_true",
                    help="write an example ~/.config/junglekit/config.toml")
     p.add_argument("--snapshot", metavar="VIEW", help="render a scene to a PNG instead of running interactively")
@@ -84,77 +103,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--size", type=parse_size, default=(140, 44),
                    help="snapshot size in cells, e.g. 140x44 or 160x48")
     p.add_argument("--at", type=float, default=12.0, help="snapshot time in seconds (default 12.0)")
-    p.add_argument("--variant", help="variant for --snapshot (scene variant name/number) or --export-audio (0..2)")
+    p.add_argument("--variant",
+                   help="scene variant for --snapshot (name or number), or the mood for --export-audio")
     p.add_argument("--hud", action="store_true", help="include the HUD overlay in --snapshot")
-    p.add_argument("--overlay", choices=("hud", "mixer", "tidal", "help", "boot"),
+    p.add_argument("--overlay", choices=("hud", "mixer", "help", "boot"),
                    help="draw a specific UI overlay in --snapshot")
     p.add_argument("--export-audio", metavar="FILE.wav",
-                   help="render procedural breakbeat audio offline to a stereo 16-bit WAV file")
+                   help="render the set offline to a 48 kHz stereo 16-bit WAV file")
     p.add_argument("--minutes", type=parse_minutes, default=1.0,
                    help="duration for --export-audio (e.g. 1, 2m, 30s; default 1m)")
+    p.add_argument("--start", choices=("top", "drop"), default="top",
+                   help="where --export-audio begins: at the top of a track (default) or at its first drop")
     p.add_argument("--version", action="version", version=f"JungleKit {__version__}")
     return p
 
 
 def cmd_list() -> None:
+    from .app import style_registry
     from .companion import load_all
     from .scenes import SCENES
-    from .telemetry import GENRE_DEFAULT_BPMS
     from .ui import STEM_KEYS, STEM_LABELS
 
     print("SCENES")
     for i, s in enumerate(SCENES, 1):
-        dgen = getattr(s, "default_genre", "jungle")
+        dgen = pick_style(None, getattr(s, "default_genre", None))
         sub = getattr(s, "subtitle", "")
         print(f"  {i:>2}. {s.key:<13} {s.title:<26} [{dgen}]  {sub}")
         variants = getattr(s, "variants", ())
         if len(variants) > 1:
             print(f"      {'':<13} variants: {', '.join(variants)}")
 
-    print("\nGENRES")
-    genres_reg = None
-    try:
-        from .audio.presets import GENRES
-        genres_reg = GENRES
-    except Exception:
-        pass
+    reg = style_registry()
+    print("\nSTYLES")
+    for key in reg.STYLE_ORDER:
+        style = reg.STYLES[key]
+        print(f"  {key:<13} {style.title:<13} {style.default_bpm:>3.0f} BPM  {style.subtitle}".rstrip())
 
-    if isinstance(genres_reg, dict):
-        items = list(genres_reg.items())
-    elif isinstance(genres_reg, (list, tuple)):
-        items = [
-            ((g.get("key") if isinstance(g, dict) else getattr(g, "key", "")), g)
-            for g in genres_reg
-        ]
-    else:
-        items = [(k, {"title": k.title(), "default_bpm": bpm, "subtitle": ""})
-                 for k, bpm in GENRE_DEFAULT_BPMS.items()]
-
-    for key, spec in items:
-        if isinstance(spec, dict):
-            title = spec.get("title", key.title())
-            bpm = spec.get("default_bpm", GENRE_DEFAULT_BPMS.get(key, 170))
-            sub = spec.get("subtitle", "")
-            vlabels = spec.get("variant_labels", ())
-            nvar = len(spec.get("variants", ())) or 3
-        else:
-            title = getattr(spec, "title", key.title())
-            bpm = getattr(spec, "default_bpm", GENRE_DEFAULT_BPMS.get(key, 170))
-            sub = getattr(spec, "subtitle", "")
-            vlabels = getattr(spec, "variant_labels", ())
-            nvar = len(getattr(spec, "variants", ())) or 3
-        print(f"  {key:<13} {title:<18} {bpm:>5.0f} BPM  {sub}")
-        if vlabels:
-            vstr = ", ".join(f"{i}:{lbl}" for i, lbl in enumerate(vlabels))
-            print(f"                variants: {vstr}")
-        elif nvar:
-            print(f"                variants: 0..{nvar - 1}")
+    print("\nMOODS")
+    for mood in reg.MOODS:
+        print(f"  {mood.index:<13} {mood.label:<13} {mood.blurb}".rstrip())
 
     print("\nCOMPANIONS")
     for cid, d in sorted(load_all().items()):
         print(f"  {cid:<13} {d.get('name', cid)} - {d.get('title', '')}  ({d.get('_path', '')})")
 
-    print("\nSTEM LAYERS")
+    print("\nSTEMS")
     for key in STEM_KEYS:
         print(f"  {key:<13} {STEM_LABELS.get(key, key.title())}")
 
@@ -179,10 +172,26 @@ def pick_scene_variant(cls, name: str) -> int:
     sys.exit(f"unknown variant {name!r} for {cls.key}; choose one of: {known}")
 
 
+def write_png(cv, path: str) -> None:
+    """Save a snapshot; exits with the reason when the file cannot be written."""
+    from .canvas import save_png
+
+    try:
+        save_png(cv, path)
+    except ImportError:
+        sys.exit("--snapshot needs the Pillow package to write images")
+    except OSError as e:
+        sys.exit(f"can't write {path}: {e.strerror or e}")
+    except ValueError:
+        sys.exit(f"can't write {path}: use a file name that ends in .png")
+    print(f"wrote {path}")
+
+
 def cmd_snapshot(args) -> None:
-    from .canvas import Canvas, save_png
+    from .app import App, held_tempo
+    from .canvas import Canvas
     from .scenes import get_scene_class
-    from .telemetry import GENRE_DEFAULT_BPMS, Telemetry
+    from .telemetry import Telemetry
 
     w, h = args.size
     cls = get_scene_class(args.snapshot)
@@ -191,22 +200,19 @@ def cmd_snapshot(args) -> None:
     if not math.isfinite(args.at) or args.at < 0:
         sys.exit("--at needs a finite non-negative number of seconds")
 
-    genre = (args.genre or getattr(cls, "default_genre", "jungle")).lower()
-    if genre not in GENRE_DEFAULT_BPMS:
-        sys.exit(f"unknown genre {args.genre!r}; try --list")
-    gvar = int(args.genre_variant or 0) % 3
-    bpm = float(args.bpm) if args.bpm and args.bpm > 0 else GENRE_DEFAULT_BPMS[genre]
+    style = pick_style(args.genre, getattr(cls, "default_genre", None))
+    mood = args.genre_variant or 0
+    hold = held_tempo(args.bpm)
     mode = args.mode or "ascii"
 
     if args.hud or args.overlay:
-        from .app import App
         from .config import DEFAULTS
 
         snap_opts = argparse.Namespace(
             scene=cls.key,
-            genre=genre,
-            genre_variant=gvar,
-            bpm=bpm,
+            genre=style,
+            genre_variant=mood,
+            bpm=hold,
             mode=mode,
             fps=30,
             companion=args.companion,
@@ -215,8 +221,6 @@ def cmd_snapshot(args) -> None:
             mute=False,
             no_boot=True,
             screensaver=False,
-            osc_out=None,
-            osc_in=None,
         )
         cfg = dict(DEFAULTS)
         cfg["audio"] = False
@@ -235,16 +239,13 @@ def cmd_snapshot(args) -> None:
         app.hud_pin = True
         if args.overlay == "mixer":
             app.panel = "mixer"
-        elif args.overlay == "tidal":
-            app._open_tidal_editor()
         elif args.overlay == "help":
             app.panel = "help"
         elif args.overlay == "boot":
             app.panel = "boot"
             app.boot_t0 = now - 3.5
         app.draw(now)
-        save_png(app.cv, args.out)
-        print(f"wrote {args.out}")
+        write_png(app.cv, args.out)
         return
 
     try:
@@ -260,20 +261,19 @@ def cmd_snapshot(args) -> None:
     dt = 1.0 / 30.0
     steps = max(1, int(args.at / dt))
     t = 0.0
-    telem = Telemetry.synthetic(0.0, genre=genre, bpm=bpm, genre_variant=gvar)
+    telem = Telemetry.synthetic(0.0, genre=style, bpm=hold, genre_variant=mood)
     for _ in range(steps):
         t += dt
-        telem = Telemetry.synthetic(t, genre=genre, bpm=bpm, genre_variant=gvar)
+        telem = Telemetry.synthetic(t, genre=style, bpm=hold, genre_variant=mood)
         sc.update(dt, telem)
     sc.render(cv, mode, telem)
-    save_png(cv, args.out)
-    print(f"wrote {args.out}")
+    write_png(cv, args.out)
 
 
 def cmd_export(args) -> None:
-    from .audio.dsp import SR
+    from .app import held_tempo, style_registry
+    from .audio.core import SR
     from .audio.engine import render_wav
-    from .telemetry import GENRE_DEFAULT_BPMS
 
     secs = args.minutes * 60.0
     if not math.isfinite(secs) or secs <= 0:
@@ -283,34 +283,39 @@ def cmd_export(args) -> None:
         lim = int(max_samples / SR / 60)
         sys.exit(f"--minutes {args.minutes:g} exceeds WAV limit ({lim} minutes)")
 
-    genre = (args.genre or "jungle").lower()
-    if genre not in GENRE_DEFAULT_BPMS:
-        sys.exit(f"unknown genre {args.genre!r}; try --list")
-
+    style = pick_style(args.genre)
     if args.variant is not None:
         try:
-            variant = int(args.variant) % 3
-        except ValueError:
-            sys.exit(f"for --export-audio, --variant must be 0, 1, or 2 (got {args.variant!r})")
-    elif args.genre_variant is not None:
-        variant = int(args.genre_variant) % 3
+            mood = parse_mood(args.variant)
+        except argparse.ArgumentTypeError as e:
+            sys.exit(f"--variant: {e}")
     else:
-        variant = 0
+        mood = args.genre_variant or 0
 
-    bpm = float(args.bpm) if args.bpm and args.bpm > 0 else None
+    reg = style_registry()
+    what = f"{reg.STYLES[style].title} · {reg.MOODS[mood].label}"
+
+    shown = False
 
     def prog(frac: float) -> None:
-        print(f"\r  rendering {genre} (v{variant})… {frac * 100:5.1f}%", end="", file=sys.stderr, flush=True)
+        nonlocal shown
+        shown = True
+        print(f"\r  rendering {what}… {frac * 100:5.1f}%", end="", file=sys.stderr, flush=True)
 
-    render_wav(
-        args.export_audio,
-        genre=genre,
-        variant=variant,
-        minutes=args.minutes,
-        bpm=bpm,
-        progress_cb=prog,
-    )
-    print(f"\r  wrote {args.export_audio} ({genre} v{variant}, {args.minutes:g} min)          ", file=sys.stderr)
+    try:
+        render_wav(
+            args.export_audio,
+            genre=style,
+            variant=mood,
+            minutes=args.minutes,
+            bpm=held_tempo(args.bpm),
+            seed=42 if args.seed is None else args.seed,
+            start="drop" if args.start == "drop" else None,
+            progress_cb=prog,
+        )
+    except OSError as e:
+        sys.exit(("\n" if shown else "") + f"can't write {args.export_audio}: {e.strerror or e}")
+    print(f"\r  wrote {args.export_audio} ({what}, {args.minutes:g} min)          ", file=sys.stderr)
 
 
 def main(argv=None) -> None:
@@ -336,10 +341,18 @@ def main(argv=None) -> None:
         return
 
     from .app import App
+    from .companion import load_all
     from .config import load_config, load_state
+    from .scenes import get_scene_class
 
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("JungleKit needs an interactive terminal (or use --snapshot / --export-audio / --list).")
+    if args.genre:
+        args.genre = pick_style(args.genre)
+    if args.scene and get_scene_class(args.scene) is None:
+        sys.exit(f"unknown scene {args.scene!r}; try --list")
+    if args.companion and args.companion not in load_all():
+        sys.exit(f"unknown companion {args.companion!r}; try --list")
 
     cfg = load_config()
     app = App(cfg, load_state(), args)

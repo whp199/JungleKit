@@ -494,7 +494,7 @@ class BreakMatrixScene(Scene):
         # Place crisp technical status strip immediately above the slice grid
         y_row = max(2, min(cv.h - 4, int(cv.h * 0.61) - 1))
         x_left = max(2, int(cv.w * 0.07))
-        tag_mode = "BREAKDOWN // WIREFRAME" if is_bd else ("REV << SLICER" if brk_rev else "FWD >> SLICER")
+        tag_mode = "DRIFT // WIREFRAME" if is_bd else ("REV << SLICER" if brk_rev else "FWD >> SLICER")
         label = f"[{tag_mode}]  SLICE {s_idx + 1:02d}/{n_slices:02d}  SPD {brk_spd:+.2f}x  CHAOS {int(chaos * 100):02d}%"
         if x_left + len(label) < cv.w - 2:
             col = tuple(float(v) for v in (c_hot if brk_rev else (c_wave if is_bd else c_pri)))

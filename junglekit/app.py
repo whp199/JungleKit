@@ -3,78 +3,33 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import random
 import signal
 import sys
 import time
+from types import SimpleNamespace
 
 from . import ui
 from .canvas import AnsiEncoder, Canvas
 from .companion import Companion, load_all
-from .config import clean_config, clean_state, config_snapshot, resolve_state, save_state
+from .config import clean_config, clean_state, clean_value, config_snapshot, resolve_state, save_state
 from .scenes import SCENES, resolve_scene_index
 from .telemetry import GENRE_DEFAULT_BPMS, Telemetry
 from .term import Terminal
 
-GENRE_ORDER: tuple[str, ...] = ("liquid", "jungle", "breakcore", "phonk", "atmospheric", "drill")
+DEFAULT_STYLE = "atmospheric"
+MOOD_COUNT = 3
 IDLE_GAP = {1: (480, 900), 2: (200, 420), 3: (90, 180)}
 SCENE_LINE_P = {0: 0.0, 1: 0.30, 2: 0.65, 3: 0.95}
-
-_FALLBACK_PATTERNS: dict[str, dict[str, str]] = {
-    "liquid": {
-        "breaks": "twostep:0 ~ [twostep:2 twostep:3] twostep:4 ~ twostep:5 [twostep:6 ~] twostep:7",
-        "bass": "f2 ~ ~ [f2 g2] c2 ~ [eb2 d2] ~",
-        "lead": "f4 ~ a4 c5 ~ [g4 f4] e4 ~",
-        "pad": "f3 ~ ~ ~ c3 ~ ~ ~",
-        "fx": "~ ~ ~ ~ ~ ~ ~ <riser ~>",
-    },
-    "jungle": {
-        "breaks": "amen:0 amen:1 [amen:2 amen:3] amen:4 [amen:5*2] amen:6 <amen:7 amen:3>",
-        "bass": "c2 ~ c2 [~ g1] bb1 ~ eb2 c2",
-        "lead": "c4 ~ ~ eb4 ~ g4 ~ ~",
-        "pad": "c3 ~ ~ ~ bb2 ~ ~ ~",
-        "fx": "~ ~ ~ siren ~ ~ ~ ~",
-    },
-    "breakcore": {
-        "breaks": "amen:0*2 [amen:4*4] amen:2 [amen:7/2 amen:5*3] ~ [amen:3*4]",
-        "bass": "a1 a2 [bb1 a1] ~ c2 g#1 a1 e2",
-        "lead": "a4 [bb4 c5] ~ e5 a5 ~ [bb4 a4] ~",
-        "pad": "a2 ~ ~ ~ ~ ~ ~ ~",
-        "fx": "~ ~ glitch ~ ~ ~ siren ~",
-    },
-    "phonk": {
-        "breaks": "phonk:0 ~ phonk:2 phonk:3 ~ phonk:4 [phonk:5 phonk:6] phonk:7",
-        "bass": "f1 ~ f1 f#1 ~ c2 bb1 f1",
-        "lead": "c5 ~ eb5 c5 ~ f5 [f#5 f5] eb5",
-        "pad": "f2 ~ ~ ~ ~ ~ ~ ~",
-        "fx": "~ ~ ~ ~ ~ ~ riser ~",
-    },
-    "atmospheric": {
-        "breaks": "apache:0 ~ apache:2 [~ apache:3] apache:4 ~ apache:6 [apache:7 ~]",
-        "bass": "d2 ~ ~ ~ g2 ~ f2 c2",
-        "lead": "a4 ~ d5 ~ e5 ~ a5 ~",
-        "pad": "d3 ~ ~ ~ g3 ~ f3 ~",
-        "fx": "~ ~ ~ ~ ~ ~ ~ shimmer",
-    },
-    "drill": {
-        "breaks": "think:0 [think:1*3] ~ think:4 [think:5 think:2*2] think:6 [think:7*2]",
-        "bass": "a1 [a2 d2] ~ a1 b1 c2 e2 a1",
-        "lead": "a4 c5 [e5 g5] ~ d5 b4 a4 ~",
-        "pad": "a2 ~ ~ ~ d3 ~ ~ ~",
-        "fx": "~ ~ ~ ~ siren ~ ~ ~",
-    },
-}
-
-_FALLBACK_VOLUMES: dict[str, float] = {
-    "breaks": 0.85,
-    "kick": 0.82,
-    "bass": 0.85,
-    "lead": 0.72,
-    "pad": 0.65,
-    "fx": 0.55,
-    "grit": 0.35,
-}
+FLASH_SECS = 1.0    # how long the HUD shows the tag of a fill, drop, next-track or tempo key
+LIVE_GRACE = 0.5    # seconds the last live telemetry stands in for frames that get no new block
+# What the engine says is playing; the built-in pulse leaves these alone while it bridges a gap
+NOW_PLAYING_FIELDS = (
+    "track_title", "track_index", "section", "section_bar", "section_bars", "key_name", "mix_title",
+    "mix_in", "chord_root_midi", "chord_quality", "is_drop", "is_breakdown", "pattern_text",
+)
 
 
 def _units(n: int, unit: str) -> str:
@@ -91,83 +46,43 @@ def human_duration(minutes: float) -> str:
     return _units(h, "hour") + (f" {_units(m, 'minute')}" if m else "")
 
 
-def parse_osc_target(spec: str | tuple | None) -> tuple[str, int] | None:
-    """Parse 'HOST:PORT' string (or tuple) into (host, port)."""
-    if not spec:
-        return None
-    if isinstance(spec, (tuple, list)) and len(spec) == 2:
-        return str(spec[0]), int(spec[1])
-    s = str(spec).strip()
-    if ":" not in s:
-        return None
-    host, port_s = s.rsplit(":", 1)
+@functools.cache
+def style_registry():
+    """The engine's styles and moods, or a plain stand-in when the audio package cannot be imported."""
     try:
-        port = int(port_s)
-    except ValueError:
-        return None
-    if not (1 <= port <= 65535):
-        return None
-    return host or "127.0.0.1", port
-
-
-def _extract_preset_data(genre: str, variant: int = 0) -> tuple[float, dict[str, float], dict[str, str]]:
-    """Return (default_bpm, stem_volumes, tidal_patterns) for (genre, variant)."""
-    g = genre if genre in GENRE_DEFAULT_BPMS else "jungle"
-    v_idx = int(variant) % 3
-    try:
-        from .audio.presets import get_genre
-        preset, var = get_genre(g, v_idx)
-        bpm = float(preset.default_bpm + var.bpm_offset)
-        vols = {k: max(0.0, min(1.0, float(var.volumes.get(k, _FALLBACK_VOLUMES[k])))) for k in ui.STEM_KEYS}
-        pats = {k: str(var.patterns.get(k, "~")) for k in ui.TIDAL_LAYERS}
-        return bpm, vols, pats
+        from .audio import styles
+        return styles
     except Exception:
-        pass
-
-    bpm = float(GENRE_DEFAULT_BPMS[g])
-    vols = dict(_FALLBACK_VOLUMES)
-    pats = dict(_FALLBACK_PATTERNS.get(g, _FALLBACK_PATTERNS["jungle"]))
-    return bpm, vols, pats
-
-
-def _get_genre_variant_label(genre: str, variant: int = 0) -> str:
-    try:
-        from .audio.presets import get_genre
-        _, var = get_genre(genre, variant)
-        return str(var.label)
-    except Exception:
-        return f"v{int(variant) % 3 + 1}"
+        return SimpleNamespace(
+            STYLE_ORDER=tuple(GENRE_DEFAULT_BPMS),
+            STYLES={k: SimpleNamespace(key=k, title=k.title(), subtitle="", default_bpm=bpm, volumes={})
+                    for k, bpm in GENRE_DEFAULT_BPMS.items()},
+            MOODS=tuple(SimpleNamespace(index=i, key=f"mood{i + 1}", label=f"Mood {i + 1}", blurb="")
+                        for i in range(MOOD_COUNT)),
+            ALIASES={},
+            TEMPO_HOLD=(120.0, 200.0),
+        )
 
 
-def _validate_tidal_line(text: str, layer: str) -> str | None:
-    """Validate a Tidal mini-notation line locally; return None if OK or error string."""
-    s = text.strip()
-    if not s or s == "~":
-        return None
-    try:
-        from fractions import Fraction
-        from .audio import tidal
-        from .audio.presets import compile_layer_pattern
-        pat = compile_layer_pattern(layer, s)
-        pat.query(tidal.Arc(Fraction(0), Fraction(1)))
-        return None
-    except Exception as e:
-        return str(e)
+def resolve_style(name) -> str | None:
+    """The style key for a key, a title or an older name; None when there is no such style."""
+    reg = style_registry()
+    key = str(name or "").strip().lower()
+    key = reg.ALIASES.get(key, key)
+    return key if key in reg.STYLES else None
 
 
-def _token_spans(text: str) -> list[tuple[int, int]]:
-    spans = []
-    i, n = 0, len(text)
-    while i < n:
-        while i < n and text[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        start = i
-        while i < n and not text[i].isspace():
-            i += 1
-        spans.append((start, i))
-    return spans
+def style_volumes(key: str) -> dict[str, float]:
+    """The stem mix a style starts from (a fader is at unity gain at 0.8)."""
+    vols = style_registry().STYLES[key].volumes
+    return {k: max(0.0, min(1.0, float(vols.get(k, 0.8)))) for k in ui.STEM_KEYS}
+
+
+def held_tempo(bpm) -> float | None:
+    """`bpm` as a tempo inside the range the engine holds one in; None when it means "follow the set"."""
+    bpm = clean_value("bpm", bpm)
+    lo, hi = style_registry().TEMPO_HOLD
+    return min(hi, max(lo, bpm)) if bpm else None
 
 
 class App:
@@ -212,73 +127,35 @@ class App:
             raw_fps = cfg.get("fps", 30)
         self.fps = max(4, min(60, int(raw_fps)))
 
-        # Genre, musical variant, BPM & stem volumes
+        # Style, mood, tempo & stem volumes
         self.genre_locked = bool(state.get("genre_lock", cfg.get("genre_lock", False)))
-        cli_genre = getattr(opts, "genre", None)
-        cfg_genre = cfg.get("start_genre", "")
-        scene_default_genre = getattr(SCENES[self.scene_idx], "default_genre", "jungle") if SCENES else "jungle"
-        if cli_genre and str(cli_genre).lower() in GENRE_ORDER:
-            self.genre = str(cli_genre).lower()
-        elif cfg_genre and str(cfg_genre).lower() in GENRE_ORDER:
-            self.genre = str(cfg_genre).lower()
-        elif self.genre_locked and state.get("genre") in GENRE_ORDER:
-            self.genre = state["genre"]
-        elif scene_default_genre in GENRE_ORDER:
-            self.genre = scene_default_genre
-        else:
-            self.genre = state.get("genre") if state.get("genre") in GENRE_ORDER else "jungle"
+        saved_style = resolve_style(state.get("genre"))
+        scene_style = resolve_style(getattr(SCENES[self.scene_idx], "default_genre", None)) if SCENES else None
+        self.genre = (resolve_style(getattr(opts, "genre", None))
+                      or resolve_style(cfg.get("start_genre"))
+                      or (saved_style if self.genre_locked else None)
+                      or scene_style
+                      or saved_style
+                      or DEFAULT_STYLE)
+        cli_mood = getattr(opts, "genre_variant", None)
+        self.genre_variant = int(state.get("genre_variant", 0) if cli_mood is None else cli_mood) % MOOD_COUNT
 
-        self.genre_variants: dict[str, int] = dict(state.get("genre_variants", {}))
-        cli_gvar = getattr(opts, "genre_variant", None)
-        if cli_gvar is not None:
-            self.genre_variant = int(cli_gvar) % 3
-        elif self.genre in self.genre_variants:
-            self.genre_variant = int(self.genre_variants[self.genre]) % 3
-        else:
-            self.genre_variant = int(state.get("genre_variant", 0)) % 3
-        self.genre_variants[self.genre] = self.genre_variant
-
-        preset_bpm, preset_vols, preset_pats = _extract_preset_data(self.genre, self.genre_variant)
+        # A held tempo (None = the set follows the tempo of each track); it lasts for this session at most
         cli_bpm = getattr(opts, "bpm", None)
-        cfg_bpm = float(cfg.get("bpm", 0.0) or 0.0)
-        if cli_bpm is not None and float(cli_bpm) > 0:
-            self.bpm = max(60.0, min(260.0, float(cli_bpm)))
-        elif cfg_bpm >= 60.0:
-            self.bpm = max(60.0, min(260.0, cfg_bpm))
-        else:
-            self.bpm = preset_bpm
+        self.tempo_hold = held_tempo(cfg.get("bpm") if cli_bpm is None else cli_bpm)
 
-        self.volumes: dict[str, float] = dict(preset_vols)
-        saved_vols = state.get("volumes") or state.get("levels")
-        if isinstance(saved_vols, dict):
-            for k in ui.STEM_KEYS:
-                if k in saved_vols and isinstance(saved_vols[k], (int, float)):
-                    self.volumes[k] = max(0.0, min(1.0, float(saved_vols[k])))
+        self.volumes: dict[str, float] = style_volumes(self.genre)
+        self.volumes.update(state.get("volumes", {}))
 
         self.master = max(0.0, min(1.0, float(state.get("master", cfg.get("master_volume", 0.82)))))
         self._cli_mute = bool(getattr(opts, "mute", False))
         self._mute_toggled = False
         self.muted = bool(self._cli_mute or state.get("muted", False))
 
-        # OSC bridge
-        self.osc_out = getattr(opts, "osc_out", None) or cfg.get("osc_out") or None
-        osc_in_raw = getattr(opts, "osc_in", None)
-        if osc_in_raw is None:
-            osc_in_raw = cfg.get("osc_in") or None
-        self.osc_in = int(osc_in_raw) if osc_in_raw else None
-        self.osc_active = bool(self.osc_out or self.osc_in)
-
-        # Live Tidal Pattern Editor buffers
-        self.tidal_layer_idx = 0
-        self.tidal_applied: dict[str, str] = dict(preset_pats)
-        self.tidal_buffers: dict[str, str] = dict(preset_pats)
-        self.tidal_cursor = len(self.tidal_buffers.get(ui.TIDAL_LAYERS[0], ""))
-        self.tidal_scroll = 0
-        self.tidal_error = ""
-
         # Audio engine client
         self.audio_enabled = bool(cfg.get("audio", True)) and not bool(getattr(opts, "no_audio", False))
         self.audio = None
+        self._audio_fault: str | None = None
         if self.audio_enabled:
             self._init_audio_client()
 
@@ -301,35 +178,42 @@ class App:
         self.sim_time = 0.0
         self.next_idle = self.started + self._idle_gap()
         self.cycle_at = self.started + self._cycle_secs()
-        self.fill_flash_until = 0.0
+        self.flash_tag = ""
+        self.flash_until = 0.0
         self._fill_boost_until = 0.0
-        self.telem = Telemetry.synthetic(0.0, genre=self.genre, bpm=self.bpm, genre_variant=self.genre_variant)
+        self._live: Telemetry | None = None  # the last telemetry the engine sent
+        self._live_at = -math.inf
+        self.telem = Telemetry.synthetic(0.0, genre=self.genre, bpm=self.tempo_hold,
+                                         genre_variant=self.genre_variant)
+        self.bpm = float(self.telem.bpm)     # the tempo that is playing
+        self._chord = (self.telem.chord_root_midi, self.telem.chord_quality)
+        self.chord_at = -math.inf            # when the chord last changed
 
     def _init_audio_client(self):
         try:
             from .audio.engine import AudioClient
-        except Exception:
-            self.audio = None
+        except Exception as e:
+            self._audio_fault = f"the audio engine failed to load ({e})"
             return
-        osc_out_arg = parse_osc_target(self.osc_out) if self.osc_out else None
-        kwargs = dict(
+        self.audio = AudioClient(
             genre=self.genre,
             variant=self.genre_variant,
-            bpm=self.bpm,
+            bpm=self.tempo_hold,
             volumes=dict(self.volumes),
             master=self.master,
             muted=self.muted,
-            osc_out=osc_out_arg,
-            osc_in=self.osc_in,
+            backend=self.cfg.get("audio_backend") or "auto",
+            seed=getattr(self.opts, "seed", None),
         )
-        backend = self.cfg.get("audio_backend")
-        if backend and backend != "auto":
-            try:
-                self.audio = AudioClient(**kwargs, backend=backend)
-                return
-            except TypeError:
-                pass
-        self.audio = AudioClient(**kwargs)
+
+    @property
+    def audio_error(self) -> str | None:
+        """Why there is no sound although audio is on, or None."""
+        if self.audio is None:
+            return self._audio_fault
+        if self.audio.error is None and self.audio.status == "stopped":
+            return "the audio process stopped"      # it went away without a last word
+        return self.audio.error
 
     # ------------------------------------------------------------------ scenes
     @property
@@ -376,51 +260,69 @@ class App:
         sc = self.scene
         sc.on_enter()
         if not self.genre_locked:
-            target_genre = getattr(sc, "default_genre", None)
-            if target_genre in GENRE_ORDER and target_genre != self.genre:
-                gvar = int(self.genre_variants.get(target_genre, 0)) % 3
-                self.set_genre(target_genre, variant=gvar, announce=False, now=now)
+            target = resolve_style(getattr(sc, "default_genre", None))
+            if target and target != self.genre:
+                self.set_genre(target, announce=False, now=now)
         self.cycle_at = now + self._cycle_secs()
         p = SCENE_LINE_P.get(int(self.cfg.get("chattiness", 2)), 0.6) * (1.0 if by_user else 0.5)
         if not self.screensaver and random.random() < p:
             self.say(f"scene.{sc.key}", now=now)
 
-    # ------------------------------------------------------------------ audio / genre / tidal
-    def set_genre(self, genre: str, variant: int = 0, announce: bool = True, now: float | None = None):
-        if genre not in GENRE_ORDER:
+    # ------------------------------------------------------------------ style, mood, tempo & mixer
+    @property
+    def style_title(self) -> str:
+        return style_registry().STYLES[self.genre].title
+
+    @property
+    def mood_label(self) -> str:
+        return style_registry().MOODS[self.genre_variant].label
+
+    def set_genre(self, genre: str, variant: int | None = None, announce: bool = True,
+                  now: float | None = None):
+        """Steer the set to a style (and to a mood; `variant` None keeps the current one).
+
+        The music does not restart: the composer brings in a track in the new style within a
+        few bars. The stem faders stay where they are, and so does a held tempo (only `/` lets
+        go of it), so a tempo given on the command line outlasts every change of scene."""
+        key = resolve_style(genre)
+        if key is None:
             return
-        self.genre = genre
-        self.genre_variant = int(variant) % 3
-        self.genre_variants[self.genre] = self.genre_variant
-        preset_bpm, preset_vols, preset_pats = _extract_preset_data(self.genre, self.genre_variant)
-        self.bpm = preset_bpm
-        self.volumes = dict(preset_vols)
-        self.tidal_applied = dict(preset_pats)
-        self.tidal_buffers = dict(preset_pats)
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        self.tidal_cursor = len(self.tidal_buffers.get(cur, ""))
-        self.tidal_scroll = 0
-        self.tidal_error = ""
+        self.genre = key
+        if variant is not None:
+            self.genre_variant = int(variant) % MOOD_COUNT
         if self.audio is not None:
             self.audio.set_genre(self.genre, self.genre_variant)
-            self.audio.set_bpm(self.bpm)
-            for k, v in self.volumes.items():
-                self.audio.set_layer_volume(k, v)
         if announce and not self.screensaver and random.random() < 0.45:
             self.say(f"genre.{self.genre}", now=now)
 
     def cycle_genre(self, step: int = 1, now: float | None = None):
-        i = GENRE_ORDER.index(self.genre) if self.genre in GENRE_ORDER else 0
-        nxt = GENRE_ORDER[(i + step) % len(GENRE_ORDER)]
-        self.set_genre(nxt, variant=0, now=now)
+        order = style_registry().STYLE_ORDER
+        i = order.index(self.genre) if self.genre in order else 0
+        self.set_genre(order[(i + step) % len(order)], now=now)
 
     def cycle_genre_variant(self, step: int = 1, now: float | None = None):
-        self.set_genre(self.genre, variant=(self.genre_variant + step) % 3, announce=False, now=now)
+        self.set_genre(self.genre, variant=self.genre_variant + step, announce=False, now=now)
 
-    def nudge_bpm(self, delta: float):
-        self.bpm = max(60.0, min(260.0, round(self.bpm + delta, 1)))
+    def _hold_tempo(self, bpm: float | None):
+        self.tempo_hold = held_tempo(bpm)
         if self.audio is not None:
-            self.audio.set_bpm(self.bpm)
+            self.audio.set_bpm(self.tempo_hold)
+
+    def nudge_bpm(self, delta: float, now: float | None = None):
+        """Hold a tempo `delta` BPM away from the one that is playing.
+
+        The engine walks to a held tempo over a few bars; further nudges move the held tempo,
+        so that quick presses add up."""
+        base = round(self.bpm) if self.tempo_hold is None else self.tempo_hold
+        self._hold_tempo(base + delta)
+        self._flash(f"HOLD {self.tempo_hold:.0f} BPM", time.time() if now is None else now)
+
+    def release_tempo(self) -> bool:
+        """Let the set follow the tempo of its tracks again; False when no tempo was held."""
+        if self.tempo_hold is None:
+            return False
+        self._hold_tempo(None)
+        return True
 
     def set_master(self, val: float):
         self.master = max(0.0, min(1.0, round(float(val), 3)))
@@ -440,97 +342,32 @@ class App:
             self.audio.set_muted(self.muted)
 
     def reset_mixer_to_genre(self):
-        _, preset_vols, _ = _extract_preset_data(self.genre, self.genre_variant)
-        self.volumes = dict(preset_vols)
+        self.volumes = style_volumes(self.genre)
         if self.audio is not None:
             for k, v in self.volumes.items():
                 self.audio.set_layer_volume(k, v)
 
+    def _flash(self, tag: str, now: float):
+        self.flash_tag = tag
+        self.flash_until = now + FLASH_SECS
+
     def trigger_fill(self, kind: str = "fill", now: float | None = None):
         now = time.time() if now is None else now
-        self.fill_flash_until = now + 1.0
+        self._flash("DROP!" if kind == "drop" else "FILL!", now)
         self._fill_boost_until = now + 1.25
         if self.audio is not None:
             self.audio.trigger_fill(kind)
         if not self.screensaver and random.random() < 0.35:
             self.say("fill", happy=True, now=now)
 
-    def get_display_pattern(self) -> str:
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        return self.tidal_applied.get("breaks") or self.tidal_applied.get(cur) or ""
-
-    @property
-    def tidal_dirty(self) -> bool:
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        return self.tidal_buffers.get(cur, "") != self.tidal_applied.get(cur, "")
-
-    def _sync_patterns_from_audio(self):
-        if self.audio is None:
-            return
-        active = getattr(self.audio, "active_patterns", None)
-        if isinstance(active, dict) and active:
-            for lyr in ui.TIDAL_LAYERS:
-                if lyr in active and isinstance(active[lyr], str):
-                    self.tidal_applied[lyr] = active[lyr]
-
-    def _open_tidal_editor(self, now: float | None = None):
-        self._sync_patterns_from_audio()
-        self.tidal_buffers = dict(self.tidal_applied)
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        self.tidal_cursor = len(self.tidal_buffers.get(cur, ""))
-        self.tidal_scroll = 0
-        self.tidal_error = ""
-        self.panel = "tidal"
-        if not self.screensaver and random.random() < 0.35:
-            self.say("editor", now=now)
-
-    def _select_tidal_layer(self, idx: int):
-        self.tidal_layer_idx = idx % len(ui.TIDAL_LAYERS)
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx]
-        self.tidal_cursor = len(self.tidal_buffers.get(cur, ""))
-        self.tidal_scroll = 0
-        self.tidal_error = ""
-
-    @property
-    def genre_variant_label(self) -> str:
-        return _get_genre_variant_label(self.genre, self.genre_variant)
-
-    def _apply_tidal_layer(self):
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        text = self.tidal_buffers.get(cur, "").strip()
-        err = _validate_tidal_line(text, cur)
-        if err:
-            self.tidal_error = err
-            return False
+    def next_track(self, now: float | None = None):
+        """Ask the composer to mix the next track in now."""
+        now = time.time() if now is None else now
+        self._flash("NEXT TRACK", now)
         if self.audio is not None:
-            aerr = self.audio.set_pattern(cur, text)
-            if aerr:
-                self.tidal_error = str(aerr)
-                return False
-        self.tidal_error = ""
-        self.tidal_applied[cur] = text
-        self.tidal_buffers[cur] = text
-        self.tidal_cursor = min(self.tidal_cursor, len(text))
-        return True
-
-    def _reset_tidal_layer(self, reset_all: bool = False):
-        _, _, preset_pats = _extract_preset_data(self.genre, self.genre_variant)
-        if reset_all:
-            self.tidal_applied = dict(preset_pats)
-            self.tidal_buffers = dict(preset_pats)
-            if self.audio is not None:
-                self.audio.reset_patterns()
-        else:
-            cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-            default_pat = preset_pats.get(cur, "~")
-            self.tidal_applied[cur] = default_pat
-            self.tidal_buffers[cur] = default_pat
-            if self.audio is not None:
-                self.audio.set_pattern(cur, default_pat)
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        self.tidal_cursor = len(self.tidal_buffers.get(cur, ""))
-        self.tidal_scroll = 0
-        self.tidal_error = ""
+            self.audio.send_event("next")
+        if not self.screensaver and random.random() < 0.35:
+            self.say("next", now=now)
 
     # ------------------------------------------------------------------ speech
     def say(self, category: str, happy: bool | None = None, now: float | None = None, **kw):
@@ -541,7 +378,7 @@ class App:
             text = self.companion.line("talk", **kw)
         if text:
             if happy is None:
-                happy = category in ("greeting", "fill", "drop", "quit")
+                happy = category == "greeting"
             t_now = time.time() if now is None else now
             self.speech = ui.Speech(text, t_now, self.companion.cps, happy=happy)
         return text
@@ -567,9 +404,6 @@ class App:
             return
         if self.panel == "mixer":
             self._key_mixer(k)
-            return
-        if self.panel == "tidal":
-            self._key_tidal(k)
             return
 
         self.hud_until = now + float(self.cfg.get("hud_seconds", 8.0))
@@ -598,13 +432,16 @@ class App:
         elif k == "B":
             self.cycle_genre_variant(-1, now=now)
         elif k in ("<", ","):
-            self.nudge_bpm(-2.0)
+            self.nudge_bpm(-2.0, now=now)
         elif k in (">", "."):
-            self.nudge_bpm(2.0)
+            self.nudge_bpm(2.0, now=now)
+        elif k == "/":
+            if self.release_tempo():
+                self._flash("TEMPO RELEASED", now)
         elif k in ("space", "f"):
             self.trigger_fill("drop" if k == "space" else "fill", now=now)
-        elif k == "t":
-            self._open_tidal_editor(now=now)
+        elif k == "n":
+            self.next_track(now=now)
         elif k == "m":
             self.panel = "mixer"
             if random.random() < 0.35:
@@ -672,7 +509,7 @@ class App:
                 self._mixer_mem[key] = level
                 setv(0.0)
             else:
-                setv(self._mixer_mem.get(key, 0.75))
+                setv(self._mixer_mem.get(key, 0.8))
         elif k == "M":
             self.toggle_mute()
         elif k in ("R", "r"):
@@ -681,98 +518,50 @@ class App:
             self.panel = None
             self._save()
 
-    def _key_tidal(self, k: str):
-        cur = ui.TIDAL_LAYERS[self.tidal_layer_idx % len(ui.TIDAL_LAYERS)]
-        buf = self.tidal_buffers.get(cur, "")
-        pos = max(0, min(len(buf), self.tidal_cursor))
-
-        if k in ("esc", "ctrl-c"):
-            self.panel = None
-            self.tidal_error = ""
-            return
-        if k in ("tab", "down"):
-            self._select_tidal_layer(self.tidal_layer_idx + 1)
-            return
-        if k in ("shift-tab", "up"):
-            self._select_tidal_layer(self.tidal_layer_idx - 1)
-            return
-        if k == "enter":
-            self._apply_tidal_layer()
-            return
-        if k == "ctrl-r":
-            self._reset_tidal_layer(reset_all=False)
-            return
-        if k == "ctrl-x":
-            self._reset_tidal_layer(reset_all=True)
-            return
-        if k == "left":
-            self.tidal_cursor = max(0, pos - 1)
-            return
-        if k == "right":
-            self.tidal_cursor = min(len(buf), pos + 1)
-            return
-        if k in ("home", "ctrl-a"):
-            self.tidal_cursor = 0
-            return
-        if k in ("end", "ctrl-e"):
-            self.tidal_cursor = len(buf)
-            return
-        if k == "ctrl-u":
-            self.tidal_buffers[cur] = ""
-            self.tidal_cursor = 0
-            self.tidal_scroll = 0
-            self.tidal_error = ""
-            return
-        if k == "backspace":
-            if pos > 0:
-                self.tidal_buffers[cur] = buf[:pos - 1] + buf[pos:]
-                self.tidal_cursor = pos - 1
-                self.tidal_error = ""
-            return
-        if k == "delete":
-            if pos < len(buf):
-                self.tidal_buffers[cur] = buf[:pos] + buf[pos + 1:]
-                self.tidal_error = ""
-            return
-        if k == "space":
-            ch = " "
-        elif len(k) == 1 and ord(k) >= 32 and ord(k) != 127:
-            ch = k
-        else:
-            return
-
-        if len(buf) < 240:
-            self.tidal_buffers[cur] = buf[:pos] + ch + buf[pos:]
-            self.tidal_cursor = pos + 1
-            self.tidal_error = ""
-
     # ------------------------------------------------------------------ frame
     def _update_telemetry(self, now: float):
         live = None
-        if self.audio is not None and self.audio_enabled and not self.muted:
+        if self.audio is not None:
+            # The engine meters the set before the listener's volume, so this is real while muted too.
             try:
                 live = self.audio.poll_telemetry()
             except Exception:
                 live = None
-            perr = getattr(self.audio, "pattern_error", None)
-            if perr and not self.tidal_error:
-                self.tidal_error = str(perr)
 
         if live is not None:
-            self.telem = live
-            if getattr(live, "bpm", 0) > 0:
-                self.bpm = float(live.bpm)
+            self._live, self._live_at = live, now
+            telem = live
+        elif now - self._live_at < LIVE_GRACE:
             return
+        else:
+            telem = self._synthetic_telemetry(now)
 
-        # Graceful synthetic reactive telemetry fallback (--no-audio, muted, or warming up)
-        syn = Telemetry.synthetic(self.sim_time, genre=self.genre, bpm=self.bpm, genre_variant=self.genre_variant)
-        # Reflect live edited breaks pattern in synthetic ticker too
-        custom_pat = self.tidal_applied.get("breaks", "")
-        if custom_pat:
-            syn.pattern_text = custom_pat
-            spans = _token_spans(custom_pat)
-            if spans:
-                syn.active_spans = (spans[int(syn.cycle_phase * len(spans)) % len(spans)],)
+        self.telem = telem
+        if 0 < telem.bpm < math.inf:
+            self.bpm = float(telem.bpm)
+        chord = (telem.chord_root_midi, telem.chord_quality)
+        if chord != self._chord:
+            self._chord = chord
+            self.chord_at = now
+
+    def _synthetic_telemetry(self, now: float) -> Telemetry:
+        """A built-in pulse for the visuals while no live telemetry arrives.
+
+        Without sound the pulse sketches a set of its own. While the engine runs it only bridges
+        a gap: it keeps the tempo and leaves what is playing to the engine's last word."""
+        engine_on = self.audio is not None and not self.audio_error
+        last = self._live if engine_on else None
+        syn = Telemetry.synthetic(self.sim_time, genre=self.genre,
+                                  bpm=self.tempo_hold if last is None else self.bpm,
+                                  genre_variant=self.genre_variant)
+        if last is not None:
+            for name in NOW_PLAYING_FIELDS:
+                setattr(syn, name, getattr(last, name))
+        elif engine_on:
+            # Nothing plays yet: the pulse names no track and marks no drop
+            syn.track_title = syn.mix_title = ""
+            syn.pattern_text = "building the first track"
+            syn.is_drop = syn.is_breakdown = False
         # Apply live fill / drop boost pulse if user pressed space/f
         if now < self._fill_boost_until:
             rem = max(0.0, min(1.0, (self._fill_boost_until - now) / 1.25))
@@ -782,7 +571,7 @@ class App:
             syn.chaos = min(1.0, syn.chaos + 0.35 * rem)
             syn.is_drop = True
             syn.is_breakdown = False
-        self.telem = syn
+        return syn
 
     def step(self, dt: float, now: float):
         dt = max(0.0, float(dt))
@@ -861,7 +650,7 @@ class App:
     def hud_alpha(self, now: float) -> float:
         if self.screensaver or self.hud_pin is False:
             return 0.0
-        if self.hud_pin or self.panel in ("mixer", "tidal", "help"):
+        if self.hud_pin or self.panel in ("mixer", "help"):
             return 1.0
         return max(0.0, min(1.0, (self.hud_until - now) / 0.8))
 
@@ -880,7 +669,7 @@ class App:
         else:
             cv.clear()
 
-        if self.panel == "boot":
+        if self.panel == "boot" and cv.w >= 32 and cv.h >= 10:
             cv.scale(0.42)
             ui.draw_boot(cv, self, now)
 
@@ -891,13 +680,11 @@ class App:
                 ui.draw_hud(cv, self, a, now=now)
                 bottom_off = ui.hud_bottom_rows(cv, self, a)
 
-        if self.panel not in ("mixer", "tidal", "help") and cv.w >= 32 and cv.h >= 10:
+        if self.panel not in ("mixer", "help") and cv.w >= 32 and cv.h >= 10:
             ui.draw_speech(cv, self, now, bottom_offset=bottom_off)
 
         if self.panel == "mixer" and cv.w >= 32 and cv.h >= 10:
             ui.draw_mixer(cv, self)
-        elif self.panel == "tidal" and cv.w >= 32 and cv.h >= 10:
-            ui.draw_tidal_editor(cv, self, now)
         elif self.panel == "help" and cv.w >= 32 and cv.h >= 10:
             ui.draw_help(cv, self)
 
@@ -914,7 +701,6 @@ class App:
             scene=SCENES[self.scene_idx].key if SCENES else "rave",
             genre=self.genre,
             genre_variant=self.genre_variant,
-            genre_variants=dict(self.genre_variants),
             genre_lock=self.genre_locked,
             mode=self.mode,
             always_show_companion=(
@@ -1004,5 +790,6 @@ class App:
         r, g, b = (int(v * 255) for v in self.companion.accent)
         mins = (time.time() - self.started) / 60.0
         s = f"\x1b[38;2;{r};{g};{b}m{self.companion.name}\x1b[0m: {line}" if line else ""
-        s += f"\n\x1b[2m  set {human_duration(mins) if mins >= 1 else 'under a minute'} · {self.genre} @ {self.bpm:.0f} BPM\x1b[0m"
+        s += (f"\n\x1b[2m  set {human_duration(mins) if mins >= 1 else 'under a minute'}"
+              f" · {self.style_title} · {self.mood_label} · {self.bpm:.0f} BPM\x1b[0m")
         return s

@@ -7,49 +7,98 @@ import math
 import numpy as np
 
 
+# Home tempo of each style, in step with junglekit.audio.styles.STYLES.
 GENRE_DEFAULT_BPMS = {
-    "liquid": 174.0,
-    "jungle": 166.0,
-    "breakcore": 196.0,
-    "phonk": 134.0,
-    "atmospheric": 170.0,
-    "drill": 182.0,
+    "atmospheric": 166.0,
+    "liquid": 172.0,
+    "jungle": 164.0,
+    "breakcore": 170.0,
+    "phonk": 160.0,
+    "drill": 172.0,
 }
 
-_SYNTH_PATTERNS = {
-    "liquid": "twostep:0 ~ [twostep:2 twostep:3] twostep:4 ~ twostep:5 [twostep:6 ~] twostep:7",
-    "jungle": "amen:0 amen:1 [amen:2 amen:3] amen:4 [amen:5*2] amen:6 <amen:7 amen:3>",
-    "breakcore": "amen:0*2 [amen:4*4] amen:2 [amen:7/2 amen:5*3] ~ [amen:3*4]",
-    "phonk": "cb:0 ~ cb:3 cb:0 ~ cb:5 [cb:6 cb:5] cb:3",
-    "atmospheric": "apache:0 ~ apache:2 [~ apache:3] apache:4 ~ apache:6 [apache:7 ~]",
-    "drill": "think:0 [think:1*3] ~ think:4 [think:5 think:2*2] think:6 [think:7*2]",
+# Tempo offset of the three moods (Focus, Cruise, Rave).
+_SYNTH_MOOD_BPMS = (-2.0, 0.0, 2.0)
+
+_NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B")
+
+# A synthetic track lasts four 16-bar phrases, each with a drop of its own name; the next track is in
+# the mix during the last 8 bars.
+_SYNTH_TRACK_BARS = 64
+_SYNTH_MIX_BARS = 8
+_SYNTH_DROP_NAMES = ("drop 1", "drop 1b", "drop 2", "drop 2b")
+
+# Invented track titles per style, each with the pitch class of its minor key (A .. D).
+_SYNTH_TRACKS = {
+    "atmospheric": (("Glass Lanterns", 9), ("Lilac Estuary", 2), ("Weightless Rooms", 11),
+                    ("Pastel Orbit", 0), ("Paper Lagoon", 10), ("Morning Sounding", 1)),
+    "liquid": (("Amber Balcony", 0), ("Velvet Quarter", 9), ("Late Sketch", 2),
+               ("Loose Avenue", 10), ("Quiet Standard", 11), ("Smoked Corner", 1)),
+    "jungle": (("Buried Lagoon", 10), ("Strange Reef", 0), ("Rain Archive", 9),
+               ("Hollow Swell", 1), ("Outer Canopy", 2), ("Deep Lantern", 11)),
+    "breakcore": (("Buried Cipher", 11), ("Brushed Algebra", 9), ("Second Sketch", 0),
+                  ("Crooked Metronome", 10), ("Half Archive", 2), ("Rimshot Atlas", 1)),
+    "phonk": (("Half Tunnel", 9), ("Slow Aperture", 0), ("Dub Stairwell", 10),
+              ("Molasses Signal", 2), ("Low Sounding", 11), ("Warped Reel", 1)),
+    "drill": (("Sodium Overpass", 10), ("Dim Transit", 9), ("Cold Forecourt", 0),
+              ("Vacant Escalator", 11), ("Tarmac Halo", 1), ("Last Windows", 2)),
 }
 
+# Drum loop per style in 16th steps: length in bars, accented kicks, accented snares, ghost snares, hats.
+_SYNTH_DRUMS = {
+    # spacious two-step
+    "atmospheric": (1, (0, 10), (4, 12), (), (0, 2, 4, 6, 8, 10, 12, 14)),
+    # the same two-step kept rolling by ghost notes
+    "liquid": (1, (0, 10), (4, 12), (7, 9, 15), (0, 2, 4, 6, 8, 10, 12, 14)),
+    # busier chopped break
+    "jungle": (1, (0, 2, 10), (4, 9, 12, 15), (7, 13), (0, 2, 4, 6, 8, 10, 12, 14)),
+    # two-bar drumfunk edit, the most intricate of the six
+    "breakcore": (2, (0, 6, 10, 13, 16, 19, 26, 27), (4, 7, 12, 15, 20, 25, 28, 30, 31), (9, 14, 22, 23, 29),
+                  tuple(range(32))),
+    # half-time: snare on beat 3, kick pick-ups, rolling 16th hats
+    "phonk": (1, (0, 7, 14), (8,), (5, 13), tuple(range(16))),
+    # dark, sparse two-step with off-beat hats
+    "drill": (1, (0, 10), (4, 12), (), (2, 6, 10, 14)),
+}
+
+# Source slice per 16th step of the half-time chop: kick slices on 1 and as pick-ups, the snare slice on 3.
+_SYNTH_HALFTIME_SLICES = (0, 0, 6, 6, 8, 8, 6, 2, 4, 4, 4, 4, 6, 6, 2, 2)
+
+# Chord loop per style: bars per chord, then four chords as (semitones above the tonic, quality).
 _SYNTH_CHORDS = {
-    "liquid": ((53, "maj9"), (52, "min9"), (50, "min9"), (48, "maj9")),
-    "jungle": ((48, "min7"), (48, "min7"), (46, "min7"), (51, "maj7")),
-    "breakcore": ((45, "min"), (46, "dim"), (48, "min"), (44, "phryg")),
-    "phonk": ((41, "phryg"), (41, "min"), (42, "maj"), (40, "phryg")),
-    "atmospheric": ((50, "min11"), (55, "maj9"), (53, "maj9"), (48, "sus2")),
-    "drill": ((45, "min9"), (50, "min7"), (47, "dim7"), (48, "maj7")),
+    "atmospheric": (4, ((0, "m9"), (8, "maj9"), (10, "sus2"), (5, "m11"))),
+    "liquid": (2, ((0, "m9"), (3, "maj9"), (8, "maj9"), (7, "m7"))),
+    "jungle": (2, ((0, "m9"), (0, "m9"), (10, "sus2"), (8, "maj9"))),
+    "breakcore": (2, ((0, "m11"), (0, "m11"), (10, "sus2"), (0, "sus4"))),
+    "phonk": (2, ((0, "m7"), (0, "m7"), (5, "m9"), (10, "sus2"))),
+    "drill": (2, ((0, "m9"), (0, "m11"), (8, "maj9"), (7, "sus4"))),
 }
 
+# Bass line per style in semitones above the chord root: two notes per bar over four bars.
 _SYNTH_BASS_NOTES = {
-    "liquid": (41, 41, 40, 38, 36, 38, 40, 43),
-    "jungle": (36, 36, 36, 43, 34, 34, 39, 36),
-    "breakcore": (33, 45, 34, 33, 36, 32, 33, 40),
-    "phonk": (29, 29, 30, 29, 36, 34, 30, 29),
-    "atmospheric": (38, 38, 43, 41, 36, 38, 40, 38),
-    "drill": (33, 45, 38, 33, 35, 36, 40, 33),
+    "atmospheric": (0, 0, 0, 0, 0, 0, 7, 0),
+    "liquid": (0, 0, 7, 10, 0, 0, 7, 3),
+    "jungle": (0, 0, 0, 7, 0, 0, 3, 0),
+    "breakcore": (0, 0, 0, 0, 0, 10, 0, 7),
+    "phonk": (0, 0, 0, 7, 0, 0, 10, 7),
+    "drill": (0, 0, 0, 7, 0, 0, 12, 10),
 }
 
-_SYNTH_LEAD_NOTES = {
-    "liquid": (65, 69, 72, 76, 74, 72, 69, 67),
-    "jungle": (60, 63, 67, 70, 67, 63, 65, 62),
-    "breakcore": (69, 70, 72, 76, 81, 70, 69, 64),
-    "phonk": (72, 72, 75, 72, 77, 78, 77, 75),  # iconic cowbell Phrygian riff
-    "atmospheric": (69, 74, 76, 81, 79, 76, 74, 72),
-    "drill": (69, 72, 76, 79, 74, 71, 69, 67),
+# Lead line per style: onsets in 16th steps of a bar, envelope decay in bars, peak level, and the melody
+# in semitones above the tonic of the octave A3 .. G#4 (four notes per bar over two bars).
+_SYNTH_LEADS = {
+    # bells
+    "atmospheric": ((0, 6, 12), 0.16, 0.85, (12, 19, 14, 15, 12, 10, 14, 7)),
+    # jazzy keys
+    "liquid": ((0, 3, 6, 12), 0.16, 0.85, (15, 14, 12, 10, 12, 15, 19, 17)),
+    # pad stabs
+    "jungle": ((0, 8), 0.16, 1.0, (12, 15, 12, 10, 12, 15, 17, 15)),
+    # a short motif over sparse harmony
+    "breakcore": ((0, 6, 10), 0.16, 1.0, (7, 12, 14, 12, 7, 10, 12, 14)),
+    # dub stabs and their echoes
+    "phonk": ((0, 3, 6, 8, 11, 13, 14), 0.09, 1.0, (12, 12, 15, 12, 10, 10, 14, 12)),
+    # cold plucks
+    "drill": ((0, 3, 8, 11), 0.16, 1.0, (12, 15, 14, 12, 19, 15, 14, 10)),
 }
 
 
@@ -67,28 +116,13 @@ def _pulse_env(phase, hits, decay):
     return math.exp(-best / max(1e-4, decay))
 
 
-def _token_spans(text):
-    spans = []
-    i, n = 0, len(text)
-    while i < n:
-        while i < n and text[i].isspace():
-            i += 1
-        if i >= n:
-            break
-        start = i
-        while i < n and not text[i].isspace():
-            i += 1
-        spans.append((start, i))
-    return spans
-
-
 @dataclass
 class Telemetry:
     """Real-time audio telemetry streamed from the audio engine to visual scenes."""
 
     # Timing
-    bpm: float = 170.0
-    cps: float = 170.0 / 240.0
+    bpm: float = 166.0
+    cps: float = 166.0 / 240.0
     cycle: float = 0.0
     cycle_phase: float = 0.0
     beat_index: int = 0
@@ -104,17 +138,17 @@ class Telemetry:
     hat_env: float = 0.0
     break_env: float = 0.0
     break_slice_idx: int = 0
-    break_slice_count: int = 8
+    break_slice_count: int = 16
     break_speed: float = 1.0
     break_reversed: bool = False
     sub_env: float = 0.0
     bass_env: float = 0.0
     bass_pitch_hz: float = 55.0
     lead_env: float = 0.0
-    lead_pitch_hz: float = 540.0
+    lead_pitch_hz: float = 440.0
     pad_env: float = 0.0
-    chord_root_midi: int = 53
-    chord_quality: str = "min9"
+    chord_root_midi: int = 57
+    chord_quality: str = "m9"
     fx_env: float = 0.0
 
     # Spectral & scope arrays
@@ -125,16 +159,16 @@ class Telemetry:
     r_rms: float = 0.0
     stereo_width: float = 0.0
 
-    # Dynamics & live pattern state
+    # Dynamics & arrangement state
     energy: float = 0.0
     flux: float = 0.0
     chaos: float = 0.0
     is_drop: bool = False
     is_breakdown: bool = False
-    genre: str = "jungle"
+    genre: str = "atmospheric"
     genre_variant: int = 0
-    pattern_text: str = ""
-    active_spans: tuple[tuple[int, int], ...] = ()
+    pattern_text: str = ""        # one-line now-playing text for displays that do not build their own
+    active_spans: tuple[tuple[int, int], ...] = ()   # (start, end) character ranges of it to highlight
     active_layers: tuple[str, ...] = ()
 
     # Now playing ("" / 0 = unknown)
@@ -148,11 +182,21 @@ class Telemetry:
     mix_in: bool = False          # True: ``mix_title`` is coming in; False: it is on its way out
 
     @classmethod
-    def synthetic(cls, t: float, genre: str = "jungle", bpm: float | None = None,
+    def synthetic(cls, t: float, genre: str = "atmospheric", bpm: float | None = None,
                   genre_variant: int = 0) -> "Telemetry":
-        """Deterministic reactive telemetry for --no-audio and --snapshot."""
-        g = genre if genre in GENRE_DEFAULT_BPMS else "jungle"
-        bpm_val = float(bpm) if bpm is not None and bpm > 0 else GENRE_DEFAULT_BPMS[g]
+        """Deterministic reactive telemetry for --no-audio and --snapshot.
+
+        A sketch of the set the engine plays: 64-bar tracks with their own title and minor key, made of
+        16-bar phrases (a 12-bar drop, a 3-bar breakdown, a 1-bar build), the next title in the mix
+        during the last 8 bars.  The style picks the drums, chords, bass and lead, the mood the tempo
+        offset and which title comes first.
+        """
+        g = genre if genre in GENRE_DEFAULT_BPMS else "atmospheric"
+        variant = int(genre_variant) % len(_SYNTH_MOOD_BPMS)
+        if bpm is not None and bpm > 0:
+            bpm_val = float(bpm)
+        else:
+            bpm_val = GENRE_DEFAULT_BPMS[g] + _SYNTH_MOOD_BPMS[variant]
         cps = bpm_val / 240.0
         t = max(0.0, float(t))
         cycle = t * cps
@@ -164,103 +208,109 @@ class Telemetry:
         phrase_phase = (cycle % 16.0) / 16.0
         phrase_bar = bar_index % 16
 
-        # Bars 0..11 active groove/drop, 12..14 atmospheric breakdown, 15 buildup
+        # Bars 0..11 drop, 12..14 breakdown, 15 build
         is_breakdown = phrase_bar in (12, 13, 14)
         is_buildup = phrase_bar == 15
-        is_drop = (not is_breakdown) and (phrase_bar in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11))
+        is_drop = phrase_bar < 12
 
-        # Genre-tailored rhythmic hits per 1-bar cycle
-        if g == "phonk":
-            kick_pos = (0.0, 0.375, 0.75)
-            snare_pos = (0.5,)
-            hat_pos = (0.0, 0.125, 0.25, 0.333, 0.416, 0.5, 0.625, 0.75, 0.8125, 0.875, 0.9375)
-            lead_pos = (0.0, 0.1875, 0.375, 0.5, 0.6875, 0.8125, 0.875)
-            slice_count = 8
-        elif g == "breakcore":
-            kick_pos = (0.0, 0.25, 0.4375, 0.625, 0.75, 0.9375)
-            snare_pos = (0.125, 0.3125, 0.5, 0.6875, 0.78125, 0.84375, 0.90625)
-            hat_pos = tuple(k / 16.0 for k in range(16))
-            lead_pos = (0.0, 0.375, 0.625)
-            slice_count = 16
-        elif g == "drill":
-            kick_pos = (0.0, 0.1875, 0.5625, 0.8125)
-            snare_pos = (0.25, 0.4375, 0.6875, 0.875, 0.9375)
-            hat_pos = tuple(k / 12.0 for k in range(12))
-            lead_pos = (0.0, 0.25, 0.5, 0.75)
-            slice_count = 16
-        elif g in ("liquid", "atmospheric"):
-            kick_pos = (0.0, 0.625)
-            snare_pos = (0.25, 0.75)
-            hat_pos = tuple(k / 8.0 for k in range(8))
-            lead_pos = (0.0, 0.375, 0.75)
-            slice_count = 8
-        else:  # jungle
-            kick_pos = (0.0, 0.125, 0.625)
-            snare_pos = (0.25, 0.5625, 0.75, 0.9375)
-            hat_pos = tuple(k / 8.0 for k in range(8))
-            lead_pos = (0.0, 0.5)
-            slice_count = 8
+        # Track, key and section
+        tracks = _SYNTH_TRACKS[g]
+        track_index, track_bar = divmod(bar_index, _SYNTH_TRACK_BARS)
+        track_slot = (track_index + 2 * variant) % len(tracks)
+        track_title, tonic = tracks[track_slot]
+        key_name = f"{_NOTE_NAMES[tonic]} minor"
+        mix_in = track_bar >= _SYNTH_TRACK_BARS - _SYNTH_MIX_BARS
+        mix_title = tracks[(track_slot + 1) % len(tracks)][0] if mix_in else ""
+        phrase = track_bar // 16
+        if is_drop:
+            section, section_bar, section_bars = _SYNTH_DROP_NAMES[phrase], phrase_bar, 12
+        elif is_breakdown:
+            last_phrase = phrase == len(_SYNTH_DROP_NAMES) - 1
+            section, section_bar, section_bars = ("outro" if last_phrase else "breakdown"), phrase_bar - 12, 3
+        else:
+            section, section_bar, section_bars = "build", 0, 1
+
+        # Style-tailored drum loop; ghost snares stay under the accent thresholds and are not counted
+        loop_bars, kick_steps, snare_steps, ghost_steps, hat_steps = _SYNTH_DRUMS[g]
+        loop_steps = 16.0 * loop_bars
+        loop_phase = ((bar_index % loop_bars) + cycle_phase) / loop_bars
+        kick_pos = tuple(s / loop_steps for s in kick_steps)
+        snare_pos = tuple(s / loop_steps for s in snare_steps)
+        ghost_pos = tuple(s / loop_steps for s in ghost_steps)
+        hat_pos = tuple(s / loop_steps for s in hat_steps)
 
         drum_scale = 0.25 if is_breakdown else (0.75 if is_buildup else 1.0)
-        kick_env = _pulse_env(cycle_phase, kick_pos, 0.085) * drum_scale
-        snare_env = _pulse_env(cycle_phase, snare_pos, 0.065) * (1.0 if is_buildup else drum_scale)
+        snare_scale = 1.0 if is_buildup else drum_scale
+        kick_env = _pulse_env(loop_phase, kick_pos, 0.085 / loop_bars) * drum_scale
+        snare_env = _pulse_env(loop_phase, snare_pos, 0.065 / loop_bars) * snare_scale
+        if ghost_pos:
+            snare_env = max(snare_env, _pulse_env(loop_phase, ghost_pos, 0.065 / loop_bars) * 0.45 * snare_scale)
         if is_buildup:
             snare_env = max(snare_env, _pulse_env(cycle_phase, tuple(k / 16.0 for k in range(16)), 0.03) * 0.9)
-        hat_env = _pulse_env(cycle_phase, hat_pos, 0.032) * (0.45 if is_breakdown else 0.92)
+        hat_env = _pulse_env(loop_phase, hat_pos, 0.032 / loop_bars) * (0.45 if is_breakdown else 0.92)
         break_env = min(1.0, max(kick_env * 0.85, snare_env * 0.95, hat_env * 0.6))
 
-        kick_hits = bar_index * len(kick_pos) + sum(1 for p in kick_pos if p <= cycle_phase)
-        snare_hits = bar_index * len(snare_pos) + sum(1 for p in snare_pos if p <= cycle_phase)
+        loops_done = bar_index // loop_bars
+        kick_hits = loops_done * len(kick_pos) + sum(1 for p in kick_pos if p <= loop_phase)
+        snare_hits = loops_done * len(snare_pos) + sum(1 for p in snare_pos if p <= loop_phase)
 
-        # Break slicing dynamics
+        # Break slicing dynamics (16 slices per bar, the source slice is reported)
+        slice_count = 16
         raw_step = int(cycle_phase * slice_count) % slice_count
         if g == "breakcore":
-            break_slice_idx = (raw_step * 5 + bar_index * 3 + genre_variant * 2) % slice_count
-            break_reversed = ((bar_index + raw_step) % 5 == 0)
+            # every 16th jumps to another slice; one eighth in five plays backwards
+            break_slice_idx = (raw_step * 5 + bar_index * 3 + variant * 2) % slice_count
+            break_reversed = ((bar_index + raw_step // 2) % 5 == 0)
             break_speed = 1.0 + 0.35 * math.sin(cycle * 3.1) + (0.45 if raw_step >= slice_count - 4 else 0.0)
             if break_reversed:
                 break_speed = -abs(break_speed)
         elif g == "jungle":
-            break_slice_idx = (raw_step + (bar_index % 4) * 2) % slice_count
-            break_reversed = (phrase_bar % 4 == 3 and raw_step >= 6)
-            break_speed = -1.12 if break_reversed else (1.12 if (raw_step in (4, 5) and bar_index % 2 == 1) else 1.06)
-        elif g == "drill":
-            break_slice_idx = (raw_step * 3 + bar_index) % slice_count
-            break_reversed = (raw_step % 7 == 6)
-            break_speed = -1.15 if break_reversed else 1.0 + 0.18 * math.cos(cycle * 2.0)
+            # the playhead starts one beat later every bar; the last beat of every fourth bar is reversed
+            break_slice_idx = (raw_step + (bar_index % 4) * 4) % slice_count
+            break_reversed = (phrase_bar % 4 == 3 and raw_step >= 12)
+            break_speed = -1.12 if break_reversed else (1.12 if (8 <= raw_step < 12 and bar_index % 2 == 1) else 1.06)
+        elif g == "phonk":
+            # half-time chop, every slice pitched down a fourth
+            break_slice_idx = _SYNTH_HALFTIME_SLICES[raw_step]
+            break_reversed = False
+            break_speed = 0.75
         else:
             break_slice_idx = raw_step
             break_reversed = False
             break_speed = 1.0
 
-        # Bass, sub, lead, pad, fx
+        # Chords, bass, sub, lead, pad
+        chord_bars, chords = _SYNTH_CHORDS[g]
+        chord_step, chord_quality = chords[(bar_index // chord_bars) % len(chords)]
+        chord_pc = (tonic + chord_step) % 12
+        chord_root_midi = 48 + chord_pc
+        chord_name = f"{_NOTE_NAMES[chord_pc]}{chord_quality}"
+
+        # The root sits in the sub octave E1 .. Eb2 and the line stays at or below A2
         bass_notes = _SYNTH_BASS_NOTES[g]
-        bass_step = int(cycle * 2.0) % len(bass_notes)
-        bass_pitch_hz = _midi_hz(bass_notes[bass_step])
+        bass_note = 28 + (chord_pc - 4) % 12 + bass_notes[int(cycle * 2.0) % len(bass_notes)]
+        if bass_note > 45:
+            bass_note -= 12
+        bass_pitch_hz = _midi_hz(bass_note)
         sub_env = (0.38 + 0.58 * _pulse_env(cycle_phase, (0.0, 0.5), 0.24)) * (0.35 if is_breakdown else 1.0)
         bass_env = (0.32 + 0.65 * _pulse_env(cycle_phase, (0.0, 0.25, 0.625), 0.16)) * (0.35 if is_breakdown else 1.0)
 
-        lead_notes = _SYNTH_LEAD_NOTES[g]
-        lead_step = int(cycle * 4.0) % len(lead_notes)
-        lead_pitch_hz = _midi_hz(lead_notes[lead_step])
-        if g == "phonk":
-            lead_pitch_hz = 540.0 * (2.0 ** ((lead_notes[lead_step] - 72.0) / 12.0))
-        lead_env = _pulse_env(cycle_phase, lead_pos, 0.09 if g == "phonk" else 0.16)
-        if g in ("liquid", "atmospheric"):
-            lead_env *= 0.85
+        lead_steps, lead_decay, lead_level, lead_notes = _SYNTH_LEADS[g]
+        lead_note = 57 + (tonic - 9) % 12 + lead_notes[int(cycle * 4.0) % len(lead_notes)]
+        lead_pitch_hz = _midi_hz(lead_note)
+        lead_env = _pulse_env(cycle_phase, tuple(s / 16.0 for s in lead_steps), lead_decay) * lead_level
 
-        chords = _SYNTH_CHORDS[g]
-        chord_root_midi, chord_quality = chords[(bar_index // 2) % len(chords)]
-        pad_base = 0.78 if g in ("liquid", "atmospheric") else (0.45 if g == "jungle" else 0.30)
+        pad_base = {"atmospheric": 0.78, "liquid": 0.78, "jungle": 0.45, "phonk": 0.45, "drill": 0.45,
+                    "breakcore": 0.30}[g]
         if is_breakdown:
             pad_base = min(1.0, pad_base + 0.35)
         pad_env = pad_base * (0.72 + 0.28 * math.sin(cycle * 0.75 + 0.4))
 
-        # Dub siren / riser FX
+        # Riser in the build bar, an echo throw every fourth bar, a slow atmosphere bed
         fx_env = 0.0
         if is_buildup:
             fx_env = 0.2 + 0.8 * cycle_phase
-        elif g in ("jungle", "breakcore") and (bar_index % 4 == 3):
+        elif g in ("jungle", "breakcore", "phonk") and (bar_index % 4 == 3):
             fx_env = 0.65 * (0.5 + 0.5 * math.sin(cycle_phase * math.tau * 3.0)) * (1.0 - cycle_phase * 0.5)
         elif g == "atmospheric":
             fx_env = 0.25 * (0.5 + 0.5 * math.sin(t * 0.6))
@@ -291,28 +341,32 @@ class Telemetry:
         )
         wf = np.tanh(wf * 1.4).astype(np.float32)
 
-        # Dynamics
+        # Dynamics; chaos follows the edit density of the break
         energy = float(np.clip(
             0.28 * kick_env + 0.24 * snare_env + 0.22 * bass_env + 0.14 * lead_env + 0.12 * pad_env + 0.15 * hat_env,
             0.0, 1.0))
         flux = float(np.clip(abs(kick_env - 0.35) * 0.6 + snare_env * 0.7 + hat_env * 0.35, 0.0, 1.0))
-        base_chaos = {"liquid": 0.18, "atmospheric": 0.14, "phonk": 0.36, "jungle": 0.54,
-                      "drill": 0.76, "breakcore": 0.88}[g]
+        base_chaos = {"atmospheric": 0.14, "liquid": 0.18, "drill": 0.22, "phonk": 0.36, "jungle": 0.54,
+                      "breakcore": 0.88}[g]
         chaos = float(np.clip(base_chaos * (0.35 if is_breakdown else 1.0) + 0.16 * snare_env, 0.0, 1.0))
 
+        # The stereo image wanders slowly; drumfunk edits and the reese bass move it faster
         pan_mod = 0.14 * math.sin(t * 2.3) + (0.22 * math.sin(t * 7.1) if g in ("breakcore", "drill") else 0.0)
         l_rms = float(np.clip(energy * (0.85 - pan_mod), 0.0, 1.0))
         r_rms = float(np.clip(energy * (0.85 + pan_mod), 0.0, 1.0))
         stereo_width = float(np.clip(0.35 + 0.45 * abs(pan_mod) * 3.0 + 0.25 * pad_env, 0.0, 1.0))
 
-        pat = _SYNTH_PATTERNS[g]
-        spans = _token_spans(pat)
-        active_spans = (spans[int(cycle_phase * len(spans)) % len(spans)],) if spans else ()
-        layers = ["breaks", "kick", "bass", "lead", "pad"]
+        # Stems in the mix: the kick layer and the bass drop out of the breakdown
+        layers = ["breaks", "lead", "pad"] if is_breakdown else ["breaks", "kick", "bass", "lead", "pad"]
         if fx_env > 0.15:
             layers.append("fx")
-        if g == "phonk":
-            layers.append("grit")
+        layers.append("grit")
+
+        # One-line now-playing text
+        sep = "  ·  "
+        pattern_text = sep.join((track_title, section, key_name, chord_name))
+        if mix_title:
+            pattern_text += f"{sep}mixing into {mix_title}"
 
         return cls(
             bpm=bpm_val,
@@ -354,8 +408,15 @@ class Telemetry:
             is_drop=bool(is_drop),
             is_breakdown=bool(is_breakdown),
             genre=g,
-            genre_variant=int(genre_variant),
-            pattern_text=pat,
-            active_spans=active_spans,
+            genre_variant=variant,
+            pattern_text=pattern_text,
             active_layers=tuple(layers),
+            track_title=track_title,
+            track_index=int(track_index),
+            section=section,
+            section_bar=int(section_bar),
+            section_bars=int(section_bars),
+            key_name=key_name,
+            mix_title=mix_title,
+            mix_in=bool(mix_in),
         )

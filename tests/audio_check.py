@@ -1,15 +1,39 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Offline deterministic DSP, genre preset, WAV export, and engine verification.
+"""Audio engine checks: style registry, sound bank and its workers, planning, offline rendering,
+controls, the master's levels, the live engine when things go wrong, live client.
 
+Nothing is played: renders go to arrays and files, and the live client feeds a silent stand-in
+player.  The sound cache is a temporary directory unless JUNGLEKIT_BANK_DIR names one to reuse
+(faster repeat runs).
 Run with: python3 -I tests/audio_check.py
 """
 from __future__ import annotations
 
+import dataclasses
+import importlib
+import inspect
+import math
+import multiprocessing
+import multiprocessing.connection
+import os
+import pkgutil
+import signal
 import sys
 import tempfile
+import threading
 import time
+import traceback
+import types
 import wave
 from pathlib import Path
+
+# Isolate the cache BEFORE importing junglekit: the audio log always lands in a temp dir, and so
+# do the rendered sounds unless JUNGLEKIT_BANK_DIR is set.
+_TMP = tempfile.TemporaryDirectory(prefix="junglekit_audio_")
+os.environ["XDG_CACHE_HOME"] = str(Path(_TMP.name) / "cache")
+_FRESH_BANK = not os.environ.get("JUNGLEKIT_BANK_DIR")
+if _FRESH_BANK:
+    os.environ["JUNGLEKIT_BANK_DIR"] = str(Path(_TMP.name) / "bank")
 
 import numpy as np
 
@@ -17,242 +41,1829 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from junglekit.audio import engine, presets
+import junglekit.audio
+from junglekit import telemetry
+from junglekit.audio import bank as bank_mod
+from junglekit.audio import breakbeat, styles
+from junglekit.audio import engine as engine_mod
+from junglekit.audio.bank import Bank, Spec, spec
+from junglekit.audio.composer import Composer
+from junglekit.audio.core import BLOCK, SR
+from junglekit.audio.engine import AudioClient, JungleEngine, default_workers, render_audio_array, render_wav
+from junglekit.audio.render import NSTEMS, STEMS, BarPlan, Desk, Ev, Renderer
+from junglekit.audio.styles import MOODS, STYLE_ORDER, STYLES, get_style
 from junglekit.telemetry import Telemetry
 
+# The engine imports its instrument modules on demand; load them all here, so that every process
+# forked below works from the same code.
+for _module in pkgutil.iter_modules(junglekit.audio.__path__):
+    importlib.import_module(f"junglekit.audio.{_module.name}")
 
-EXPECTED_GENRES = ["liquid", "jungle", "breakcore", "phonk", "atmospheric", "drill"]
-EXPECTED_LAYERS = {"breaks", "kick", "bass", "lead", "pad", "fx", "grit"}
+HAVE_FORK = "fork" in multiprocessing.get_all_start_methods()
+CPUS = os.cpu_count() or 2
 
+SEED = 42
+STEP = 2.0                              # largest tempo move per bar, BPM
+TEMPO_LIMITS = (120.0, 200.0)           # a held tempo is clamped to these
+PEAK_LIMIT = 10.0 ** (-0.9 / 20.0)      # the limiter ceiling of -1 dBFS plus a small tolerance
+CLIP_SECONDS = 6.0
+REFERENCE = ("jungle", 1, "drop", SEED, 12.0)       # the clip that other renders are held against
+NEXT_BARS = 32                          # "next track" and a style change show a new track within this
+GENRE_BARS = 4                          # a style change shows in the telemetry within this
+FADE_BLOCKS = 8                         # mute and master changes have settled after this
+MIN_SPEED = 2.0                         # offline rendering, times real time
 
-def _get_genre_map() -> dict:
-    g = presets.GENRES
-    if isinstance(g, dict):
-        return g
-    # Ordered list of preset objects/dicts
-    out = {}
-    for item in g:
-        key = item["key"] if isinstance(item, dict) else getattr(item, "key", None)
-        assert key, f"Genre entry missing key: {item!r}"
-        out[key] = item
-    return out
+STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
+                "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
+HOME_TEMPOS = {"atmospheric": 166.0, "liquid": 172.0, "jungle": 164.0,
+               "breakcore": 170.0, "phonk": 160.0, "drill": 172.0}
 
+# Telemetry fields that are plain floats in 0..1.
+UNIT_FIELDS = ("cycle_phase", "beat_phase", "phrase_phase", "kick_env", "snare_env", "hat_env", "break_env",
+               "sub_env", "bass_env", "lead_env", "pad_env", "fx_env", "l_rms", "r_rms", "stereo_width",
+               "energy", "flux", "chaos")
+# Every Telemetry field by the exact type it travels as.
+TELEMETRY_TYPES = {
+    float: ("bpm", "cps", "cycle", "break_speed", "bass_pitch_hz", "lead_pitch_hz") + UNIT_FIELDS,
+    int: ("beat_index", "bar_index", "kick_hits", "snare_hits", "break_slice_idx", "break_slice_count",
+          "chord_root_midi", "genre_variant", "track_index", "section_bar", "section_bars"),
+    bool: ("break_reversed", "is_drop", "is_breakdown", "mix_in"),
+    str: ("chord_quality", "genre", "pattern_text", "track_title", "section", "key_name", "mix_title"),
+    tuple: ("active_spans", "active_layers"),
+    np.ndarray: ("fft_bands", "fft_peaks", "waveform"),
+}
 
-def _spectral_profile(audio: np.ndarray, sr: int = 48000) -> dict[str, float]:
-    mono = 0.5 * (audio[0] + audio[1])
-    n = len(mono)
-    win = np.hanning(n).astype(np.float32)
-    spec = np.abs(np.fft.rfft(mono * win))
-    freqs = np.fft.rfftfreq(n, 1.0 / sr)
-    power = spec * spec + 1e-18
-    total = float(power.sum())
-    low = float(power[freqs < 180.0].sum()) / total
-    mid = float(power[(freqs >= 180.0) & (freqs < 2500.0)].sum()) / total
-    high = float(power[freqs >= 2500.0].sum()) / total
-    centroid = float((freqs * spec).sum() / (spec.sum() + 1e-12))
+CLIENT_METHODS = ("start", "stop", "poll_telemetry", "set_genre", "set_bpm", "set_layer_volume", "set_master",
+                  "set_muted", "trigger_fill", "send_event")
+CLIENT_ABSENT = ("set_pattern", "reset_patterns", "pattern_error", "active_patterns", "osc_out", "osc_in")
+CLIENT_DEFAULTS = {"genre": "jungle", "variant": 0, "bpm": None, "volumes": None, "master": 0.82,
+                   "muted": False, "backend": "auto", "enabled": True, "seed": None}
 
-    # Short-window RMS variance (captures rhythmic punch / breakcore bursts)
-    hop = sr // 20  # 50ms windows
-    trimmed = mono[: (n // hop) * hop].reshape(-1, hop)
-    env = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
-    env_cv = float(env.std() / (env.mean() + 1e-9))
-    return {
-        "low": low,
-        "mid": mid,
-        "high": high,
-        "centroid": centroid,
-        "env_cv": env_cv,
-    }
+# Control messages a synchronous engine has to survive.
+MALFORMED = (None, 42, "quit", (), ("nonsense", 1), ("vol",), ("vol", "nonsense", 0.5), ("vol", "pad", "loud"),
+             ("vol", "pad", float("nan")), ("master",), ("master", "x"), ("master", float("nan")), ("mute",),
+             ("genre",), ("genre", None, "x"), ("fill",), ("fill", 7), ("event",), ("event", 5, {}),
+             ("event", "next", "now"), ("bpm",), ("bpm", "fast"), ("bpm", float("nan")), ("bpm", float("inf")))
 
+# The bank finds builders by importing "package.module"; the test registers its own under this name.
+BUILDERS = "audio_check.builders"
+_BUILDS: list[str] = []
 
-def test_presets_registry():
-    gmap = _get_genre_map()
-    for key in EXPECTED_GENRES:
-        assert key in gmap, f"Missing expected genre {key!r} in presets.GENRES (got {list(gmap)})"
-        g = gmap[key]
-        title = g["title"] if isinstance(g, dict) else getattr(g, "title", None)
-        subtitle = g["subtitle"] if isinstance(g, dict) else getattr(g, "subtitle", None)
-        bpm = g["default_bpm"] if isinstance(g, dict) else getattr(g, "default_bpm", None)
-        variants = g["variants"] if isinstance(g, dict) else getattr(g, "variants", None)
-        assert title and subtitle, f"Genre {key!r} missing title/subtitle"
-        assert 90 <= float(bpm) <= 240, f"Genre {key!r} unusual BPM: {bpm}"
-        if variants is not None:
-            assert len(variants) >= 3, f"Genre {key!r} should have >=3 variants, got {len(variants)}"
-    print(f"  [ok] presets registry has all {len(EXPECTED_GENRES)} genres & variants")
+# Silent stand-in for a PCM player: takes raw s16le stereo 48 kHz from stdin at real-time rate, plays
+# nothing, and keeps a line about how it was started and the audio it was given.
+PLAYER = '''#!{python} -I
+import os, sys, time
+with open({started!r}, "a") as f:
+    f.write(" ".join([str(os.getpid())] + sys.argv[1:]) + "\\n")
+pcm = open({pcm!r}, "ab", buffering=0)
+rate = 48000 * 4
+t0, got, fd = time.monotonic(), 0, sys.stdin.fileno()
+while True:
+    want = int((time.monotonic() - t0 + 0.07) * rate) - got      # a 70 ms device buffer
+    if want < 4096:
+        time.sleep(0.005)
+        continue
+    data = os.read(fd, min(want, 65536))
+    if not data:
+        break
+    got += len(data)
+    pcm.write(data)
+'''
 
-
-def test_render_all_genres_and_variants():
-    profiles: dict[str, dict[str, float]] = {}
-    bpms: dict[str, float] = {}
-
-    for genre in EXPECTED_GENRES:
-        for variant in (0, 1, 2):
-            secs = 4.0 if variant == 0 else 2.5
-            t0 = time.perf_counter()
-            audio, telems = engine.render_audio_array(seconds=secs, genre=genre, variant=variant, seed=42)
-            elapsed = time.perf_counter() - t0
-            rt_ratio = elapsed / secs
-
-            assert isinstance(audio, np.ndarray), f"{genre}/v{variant}: audio not ndarray"
-            assert audio.ndim == 2 and audio.shape[0] == 2, f"{genre}/v{variant}: expected (2, N), got {audio.shape}"
-            assert audio.dtype in (np.float32, np.float64), f"{genre}/v{variant}: unexpected dtype {audio.dtype}"
-            assert abs(audio.shape[1] - int(secs * 48000)) <= 4096, (
-                f"{genre}/v{variant}: unexpected sample count {audio.shape[1]} for {secs}s"
-            )
-            assert np.all(np.isfinite(audio)), f"{genre}/v{variant}: NaN or Inf detected in audio!"
-
-            rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
-            peak = float(np.max(np.abs(audio)))
-            dc = float(np.abs(np.mean(audio)))
-            clipped_frac = float(np.mean(np.abs(audio) >= 0.999))
-            stereo_diff = float(np.sqrt(np.mean((audio[0] - audio[1]) ** 2)))
-
-            assert rms > 0.015, f"{genre}/v{variant}: audio nearly silent (rms={rms:.5f})"
-            assert rms < 0.72, f"{genre}/v{variant}: audio over-compressed / square-wave hot (rms={rms:.3f})"
-            assert peak <= 1.02, f"{genre}/v{variant}: audio exceeds headroom (peak={peak:.4f})"
-            assert clipped_frac < 0.005, (
-                f"{genre}/v{variant}: flat digital clipping ({clipped_frac*100:.2f}% samples >= 0.999)"
-            )
-            assert dc < 0.02, f"{genre}/v{variant}: excessive DC offset ({dc:.4f})"
-            assert rt_ratio < 0.5, (
-                f"{genre}/v{variant}: too slow ({rt_ratio:.3f}x realtime, limit <0.50x)"
-            )
-
-            # Telemetry checks
-            assert telems and len(telems) >= 10, f"{genre}/v{variant}: too few telemetry snapshots ({len(telems)})"
-            assert all(isinstance(tm, Telemetry) for tm in telems), f"{genre}/v{variant}: non-Telemetry entries"
-            cycles = [tm.cycle for tm in telems]
-            assert cycles[-1] > cycles[0], f"{genre}/v{variant}: telemetry cycle did not advance"
-            for tm in telems:
-                assert tm.fft_bands.shape == (16,) and np.all(np.isfinite(tm.fft_bands))
-                assert tm.fft_peaks.shape == (16,) and np.all(np.isfinite(tm.fft_peaks))
-                assert tm.waveform.shape == (64,) and np.all(np.isfinite(tm.waveform))
-                assert -1.05 <= float(tm.waveform.min()) and float(tm.waveform.max()) <= 1.05
-                assert 0.0 <= float(tm.fft_bands.min()) and float(tm.fft_bands.max()) <= 1.05
-            max_fft = max(float(tm.fft_bands.max()) for tm in telems)
-            max_wave = max(float(np.max(np.abs(tm.waveform))) for tm in telems)
-            max_energy = max(float(tm.energy) for tm in telems)
-            assert max_fft > 0.05, f"{genre}/v{variant}: telemetry fft_bands stayed near zero"
-            assert max_wave > 0.05, f"{genre}/v{variant}: telemetry waveform stayed near zero"
-            assert max_energy > 0.05, f"{genre}/v{variant}: telemetry energy stayed near zero"
-
-            if variant == 0:
-                prof = _spectral_profile(audio)
-                profiles[genre] = prof
-                bpms[genre] = float(telems[-1].bpm)
-                print(
-                    f"  [ok] {genre:11s} v0: rms={rms:.3f} peak={peak:.3f} clip={clipped_frac*100:.3f}% "
-                    f"stereo={stereo_diff:.3f} rt={rt_ratio:.3f}x bpm={bpms[genre]:.0f} "
-                    f"centroid={prof['centroid']:.0f}Hz low/mid/hi={prof['low']:.2f}/{prof['mid']:.2f}/{prof['high']:.2f}"
-                )
-
-    # Distinctness across genres: BPMs and spectral profiles must not all collapse
-    assert len(set(round(b) for b in bpms.values())) >= 5, f"Genre BPMs not distinct: {bpms}"
-    centroids = [p["centroid"] for p in profiles.values()]
-    assert max(centroids) - min(centroids) > 120.0, f"Genre spectral centroids too uniform: {centroids}"
-    lows = [p["low"] for p in profiles.values()]
-    assert max(lows) - min(lows) > 0.05, f"Genre low-end balance too uniform: {lows}"
-
-    # Determinism check
-    a1, _ = engine.render_audio_array(seconds=1.5, genre="jungle", variant=0, seed=99)
-    a2, _ = engine.render_audio_array(seconds=1.5, genre="jungle", variant=0, seed=99)
-    assert np.allclose(a1, a2, atol=1e-6), "render_audio_array is not deterministic for identical seed!"
-    print("  [ok] deterministic seeding & distinct genre profiles verified")
+# A player that lets the engine down: it keeps the same line about its start, takes no audio and
+# is gone after half a second.
+QUITTER = '''#!{python} -I
+import os, sys, time
+with open({started!r}, "a") as f:
+    f.write(" ".join([str(os.getpid())] + sys.argv[1:]) + "\\n")
+time.sleep(0.5)
+'''
 
 
-def test_render_wav():
-    with tempfile.TemporaryDirectory() as td:
-        wav_path = Path(td) / "jungle_test.wav"
-        progress_calls: list[float] = []
-        engine.render_wav(
-            str(wav_path),
-            genre="phonk",
-            variant=0,
-            minutes=0.05,  # 3 seconds
-            seed=42,
-            progress_cb=lambda p: progress_calls.append(float(p)),
-        )
-        assert wav_path.exists(), "render_wav did not write output file"
-        with wave.open(str(wav_path), "rb") as wf:
-            assert wf.getnchannels() == 2, f"Expected stereo WAV, got {wf.getnchannels()} ch"
-            assert wf.getsampwidth() == 2, f"Expected 16-bit PCM WAV, got width={wf.getsampwidth()}"
-            assert wf.getframerate() == 48000, f"Expected 48000Hz WAV, got {wf.getframerate()}"
-            nframes = wf.getnframes()
-            assert abs(nframes - int(0.05 * 60 * 48000)) <= 4096, f"Unexpected WAV frame count {nframes}"
-            raw = wf.readframes(nframes)
-        pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(pcm * pcm)))
-        assert rms > 0.015, f"Exported WAV is silent (rms={rms:.5f})"
-        print(f"  [ok] render_wav valid 48kHz 16-bit stereo PCM (frames={nframes}, rms={rms:.3f})")
+def _ok(text: str) -> None:
+    print(f"  [ok] {text}", flush=True)
 
 
-def test_live_pattern_and_fill_controls():
-    # Test live Mixer/Engine state transitions without requiring live audio hardware
-    # Prefer testing via direct engine/mixer object if exposed, and also AudioClient API surface.
-    assert hasattr(engine, "AudioClient"), "engine.AudioClient missing"
+def _db(x: float) -> float:
+    return 20.0 * math.log10(max(float(x), 1e-12))
 
-    # Check if an offline/in-process synth engine class exists for direct block stepping
-    # (e.g., JungleMixer / SynthEngine / AudioEngine), and verify set_pattern + trigger_fill
-    tested_direct = False
-    for cls_name in ("AudioEngine", "JungleEngine", "SynthEngine", "Mixer", "JungleMixer"):
-        cls = getattr(engine, cls_name, None)
-        if cls is not None and callable(cls):
-            try:
-                inst = cls(genre="jungle", variant=0, seed=42)
-            except TypeError:
-                continue
-            if hasattr(inst, "render_block") and hasattr(inst, "set_pattern"):
-                # Normal block
-                blk1 = inst.render_block()
-                arr1 = blk1[0] if isinstance(blk1, tuple) else blk1
-                assert np.all(np.isfinite(arr1))
-                # Valid live pattern update
-                inst.set_pattern("breaks", "amen:0*2 [~ amen:3] | fast 2")
-                err_ok = getattr(inst, "pattern_error", None)
-                assert not err_ok, f"Valid pattern produced error: {err_ok}"
-                blk2 = inst.render_block()
-                arr2 = blk2[0] if isinstance(blk2, tuple) else blk2
-                assert np.all(np.isfinite(arr2))
-                # Invalid pattern -> graceful error, zero crash, audio keeps rendering!
-                inst.set_pattern("breaks", "[[[unclosed broken (((")
-                err_bad = getattr(inst, "pattern_error", None)
-                assert err_bad, "Invalid pattern did not report pattern_error"
-                blk3 = inst.render_block()
-                arr3 = blk3[0] if isinstance(blk3, tuple) else blk3
-                assert np.all(np.isfinite(arr3))
-                # Recovery on valid pattern
-                inst.set_pattern("breaks", "amen:0 amen:2")
-                assert not getattr(inst, "pattern_error", None), "pattern_error did not clear on valid pattern"
-                # Trigger fills
-                if hasattr(inst, "trigger_fill"):
-                    for kind in ("fill", "rush", "drop"):
-                        inst.trigger_fill(kind)
-                        for _ in range(8):
-                            b = inst.render_block()
-                            a = b[0] if isinstance(b, tuple) else b
-                            assert np.all(np.isfinite(a)), f"NaN after trigger_fill({kind!r})"
-                tested_direct = True
-                print(f"  [ok] live set_pattern, syntax-error recovery & trigger_fill on {cls_name}")
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(x, dtype=np.float64))))
+
+
+# ----------------------------------------------------------------------------- job runner
+
+def _sweep(pgid: int) -> bool:
+    """Kill what is left of a process group; True if anything was."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        return False
+    return True
+
+
+def _logged(fn, args, log):
+    """``fn(*args)`` while what this process and the ones it starts write to stderr goes to ``log``."""
+    sys.stderr.flush()
+    keep = os.dup(2)
+    os.dup2(log.fileno(), 2)
+    try:
+        return fn(*args)
+    finally:
+        sys.stderr.flush()
+        os.dup2(keep, 2)
+        os.close(keep)
+
+
+def _reported(label: str, log) -> None:
+    """Fail when a job left a traceback on stderr: the engine carries on without a sound that failed
+    to build or a bar that failed to render, and says so there.  Anything else goes on to stderr."""
+    log.seek(0)
+    said = log.read()
+    assert "Traceback" not in said, f"{label}: the engine reports\n{said[:3000]}"
+    sys.stderr.write(said)
+
+
+def _farm_child(conn, fn, args, log) -> None:
+    os.setpgrp()                        # the bank workers of the job join its group
+    try:
+        result = (True, _logged(fn, args, log))
+    except BaseException:
+        result = (False, traceback.format_exc())
+    conn.send(result)
+    conn.close()
+
+
+def _farm(jobs: list[tuple], limit: int, timeout: float) -> list:
+    """Run ``fn(*args)`` for every ``(label, fn, args)`` in a forked process; results in job order.
+
+    At most ``limit`` jobs run at once.  Each job has its own process group, so a job that fails,
+    or is still running ``timeout`` seconds after the start, goes away together with its workers.
+    A job also fails when the engine reports a traceback while it runs.
+    """
+    logs = [tempfile.TemporaryFile("w+", dir=_TMP.name, encoding="utf-8", errors="replace") for _ in jobs]
+    results: list = [None] * len(jobs)
+    running: dict = {}                  # result pipe -> (job index, process)
+    try:
+        if not HAVE_FORK:
+            for i, (label, fn, args) in enumerate(jobs):
+                results[i] = _logged(fn, args, logs[i])
+                _reported(label, logs[i])
+            return results
+        ctx = multiprocessing.get_context("fork")
+        waiting = list(enumerate(jobs))[::-1]
+        deadline = time.monotonic() + timeout
+        sys.stdout.flush()              # a forked job must not inherit buffered text
+        while waiting or running:
+            while waiting and len(running) < limit:
+                i, (_, fn, args) = waiting.pop()
+                parent, child = ctx.Pipe(duplex=False)
+                proc = ctx.Process(target=_farm_child, args=(child, fn, args, logs[i]))
+                proc.start()
+                child.close()
+                running[parent] = (i, proc)
+            ready = multiprocessing.connection.wait(list(running), timeout=1.0)
+            if not ready and time.monotonic() > deadline:
+                names = ", ".join(jobs[i][0] for i, _ in running.values())
+                raise AssertionError(f"still running after {timeout:.0f} s: {names}")
+            for conn in ready:
+                i, proc = running.pop(conn)
+                try:
+                    ok, value = conn.recv()
+                except EOFError:
+                    ok, value = False, "the process died without a result"
+                conn.close()
+                proc.join(10.0)
+                leaked = _sweep(proc.pid)
+                _reported(jobs[i][0], logs[i])
+                assert ok, f"{jobs[i][0]} failed:\n{value}"
+                assert not leaked, f"{jobs[i][0]}: the engine left processes behind"
+                results[i] = value
+    finally:
+        for _, proc in running.values():
+            if not _sweep(proc.pid):
+                proc.kill()
+            proc.join()
+        for log in logs:
+            log.close()
+    return results
+
+
+# ----------------------------------------------------------------------------- style registry
+
+def test_style_registry() -> None:
+    assert STYLE_ORDER == ("atmospheric", "liquid", "jungle", "breakcore", "phonk", "drill")
+    assert set(STYLES) == set(STYLE_ORDER)
+    assert styles.STEM_KEYS == STEMS == ("breaks", "kick", "bass", "lead", "pad", "fx", "grit")
+    assert styles.DEFAULT_VOLUMES == dict.fromkeys(STEMS, 0.8)
+    assert styles.TEMPO_HOLD == TEMPO_LIMITS
+    for key in STYLE_ORDER:
+        style = STYLES[key]
+        assert style.key == key and style.title == STYLE_TITLES[key], (key, style.title)
+        assert style.subtitle.strip() and style.subtitle != style.title
+        low, high = style.bpm_range
+        assert style.default_bpm == HOME_TEMPOS[key]
+        assert TEMPO_LIMITS[0] <= low <= style.default_bpm <= high <= TEMPO_LIMITS[1], (key, style.bpm_range)
+        assert set(style.volumes) == set(STEMS) and all(0.0 <= v <= 1.0 for v in style.volumes.values())
+        assert style.variant_labels == ("Focus", "Cruise", "Rave")
+
+    assert [m.index for m in MOODS] == [0, 1, 2]
+    assert [m.key for m in MOODS] == ["focus", "cruise", "rave"]
+    assert [m.label for m in MOODS] == ["Focus", "Cruise", "Rave"]
+    assert all(m.blurb.strip() for m in MOODS)
+    assert MOODS[0].bpm_offset < MOODS[1].bpm_offset == 0.0 < MOODS[2].bpm_offset
+
+    for key in STYLE_ORDER:
+        for variant in range(3):
+            assert get_style(key, variant) == (STYLES[key], MOODS[variant])
+    for name in ("polka", "", None, 7):
+        assert get_style(name, 1) == (STYLES["atmospheric"], MOODS[1]), name
+    for alias, key in styles.ALIASES.items():
+        assert key in STYLES and styles.style_key(alias) == key and get_style(alias, 0)[0] is STYLES[key]
+    for key, title in STYLE_TITLES.items():
+        assert styles.style_key(title) == key, f"the title {title!r} does not lead to its style"
+    for variant, index in ((3, 0), (4, 1), (5, 2), (-1, 2), (300, 0)):
+        assert get_style("jungle", variant)[1] is MOODS[index], variant
+
+    assert telemetry.GENRE_DEFAULT_BPMS == {key: STYLES[key].default_bpm for key in STYLE_ORDER}
+    _ok("style registry: six styles, three moods, fallbacks, home tempos shared with the telemetry table")
+
+
+# ----------------------------------------------------------------------------- sound bank
+
+def _build_tone(hz: float, seconds: float) -> np.ndarray:
+    _BUILDS.append("tone")
+    t = np.arange(int(seconds * SR)) / SR
+    return np.stack([np.sin(2.0 * np.pi * hz * t), np.cos(2.0 * np.pi * hz * t)])
+
+
+def _build_sheet(steps: int) -> dict:
+    _BUILDS.append("sheet")
+    return {"audio": np.linspace(-1.0, 1.0, 200 * steps).reshape(2, -1), "starts": np.arange(steps + 1) * 100,
+            "label": ["k", "h", "s", "h"] * (steps // 4), "bpm": 166.0}
+
+
+def _build_broken(reason: str) -> np.ndarray:
+    raise RuntimeError(reason)
+
+
+def _build_slow(seconds: float, level: float) -> np.ndarray:
+    """A sound that takes its time."""
+    time.sleep(seconds)
+    return np.full((2, 480), level, dtype=np.float32)
+
+
+def _build_swell(seconds: float, wait: float) -> np.ndarray:
+    """A sustained sound that takes its time: one channel that rises from 0 to 1 over its length."""
+    time.sleep(wait)
+    return np.linspace(0.0, 1.0, int(seconds * SR), dtype=np.float32)
+
+
+def _build_deadly(level: float, spare: str, keep: int) -> np.ndarray:
+    """Kills the worker that builds it.  With ``spare`` (a file name) only the first one: the file is
+    left behind, and whoever finds it gets a sound.  The process ``keep`` is never killed."""
+    if spare and os.path.exists(spare):
+        return np.full((2, 480), level, dtype=np.float32)
+    assert os.getpid() != keep, "this sound is for a worker to build"
+    if spare:
+        Path(spare).touch()
+    os.kill(os.getpid(), signal.SIGKILL)
+
+
+def _register_builders() -> None:
+    """Put the builders above where the bank looks for them, under the name ``BUILDERS``."""
+    module = types.ModuleType(BUILDERS)
+    module.tone, module.sheet, module.broken = _build_tone, _build_sheet, _build_broken
+    module.slow, module.deadly, module.swell = _build_slow, _build_deadly, _build_swell
+    sys.modules[BUILDERS] = module
+
+
+def _until(done, seconds: float, what: str, step=None) -> None:
+    """Wait until ``done()`` is true, calling ``step`` in between; fail with ``what`` after ``seconds``."""
+    end = time.monotonic() + seconds
+    while not done():
+        assert time.monotonic() < end, f"{what} ({seconds:g} s)"
+        if step is not None:
+            step()
+        time.sleep(0.01)
+
+
+def test_bank() -> None:
+    _register_builders()
+    directory = str(Path(_TMP.name) / "bank_check")
+    assert bank_mod.cache_dir() == os.environ["JUNGLEKIT_BANK_DIR"]
+
+    tone = spec(f"{BUILDERS}:tone", _persist=True, hz=220.0, seconds=0.25)
+    assert isinstance(tone, Spec) and tone.kwargs() == {"hz": 220.0, "seconds": 0.25}
+    assert tone == spec(f"{BUILDERS}:tone", _persist=True, seconds=0.25, hz=220.0)
+    others = [spec(f"{BUILDERS}:tone", hz=221.0, seconds=0.25), spec(f"{BUILDERS}:tone", hz=220.0, seconds=0.5),
+              spec(f"{BUILDERS}:sheet", steps=16), spec(f"{BUILDERS}:sheet", steps=32)]
+    assert len({tone.key, *(s.key for s in others)}) == 5, "a spec's key does not follow its arguments"
+
+    # a persistent sound is built once and then read from disk
+    sheet = spec(f"{BUILDERS}:sheet", _persist=True, steps=16)
+    first = Bank(directory=directory)
+    a, d = first.get(tone), first.get(sheet)
+    first.close()
+    assert a.dtype == np.float32 and a.shape == (2, SR // 4) and _BUILDS == ["tone", "sheet"]
+    assert {tone.key + ".npy", sheet.key + ".npz"} <= set(os.listdir(directory))
+    second = Bank(directory=directory)
+    b, e = second.get(tone), second.get(sheet)
+    assert second.built == 0 and _BUILDS == ["tone", "sheet"], "a persistent sound was built again"
+    assert np.array_equal(a, b) and b.dtype == np.float32
+    assert set(d) == set(e) == {"audio", "starts", "label", "bpm"}
+    assert np.array_equal(d["audio"], e["audio"]) and np.array_equal(d["starts"], e["starts"])
+    assert e["starts"].dtype == d["starts"].dtype and e["label"] == d["label"] and e["bpm"] == d["bpm"] == 166.0
+
+    # a builder that fails yields None, once, and the bank carries on
+    log: list[str] = []
+    quiet = Bank(directory=directory, log=log.append)
+    broken = spec(f"{BUILDERS}:broken", reason="no such drum")
+    silent = spec(f"{BUILDERS}:tone", hz=float("nan"), seconds=0.1)
+    assert quiet.get(broken) is None and quiet.get(broken) is None and quiet.get(silent) is None
+    assert broken.key in quiet.failed and silent.key in quiet.failed and len(quiet.errors) == 2
+    assert len(log) == 2 and "no such drum" in log[0] and "non-finite" in log[1]
+    assert quiet.have(broken) and np.array_equal(quiet.get(tone), a)
+    assert quiet.get(others[0]).shape == (2, SR // 4)
+    quiet.close()
+    second.close()
+
+    # the same through worker processes
+    notes = [spec(f"{BUILDERS}:tone", hz=55.0 * k, seconds=0.1) for k in range(1, 9)]
+    inline = Bank(directory=directory)
+    pool = Bank(workers=2, directory=directory, log=log.append).start()
+    try:
+        pool.request([broken, tone, sheet] + notes)
+        pool.wait_all()
+        assert pool.pending() == 0 and pool.get(broken) is None and len(pool.errors) == 1
+        assert np.array_equal(pool.get(tone), a) and pool.get(sheet)["label"] == d["label"]
+        for note in notes:
+            assert pool.have(note) and np.array_equal(pool.get(note), inline.get(note))
+        late = spec(f"{BUILDERS}:tone", hz=999.0, seconds=0.1)
+        assert pool.get(late).shape == (2, SR // 10)
+    finally:
+        pool.close()
+        inline.close()
+    assert len(log) == 3 and "no such drum" in log[2]
+    _ok("bank: keys follow the arguments, persistent sounds come back from disk, failed builders yield None")
+
+
+def test_bank_workers() -> None:
+    """What the live engine asks of the bank: a wait that ends at a deadline, requests that can be
+    taken back, and workers that are replaced when they die."""
+    if not HAVE_FORK:
+        print("  [skip] bank workers: this platform cannot fork them", flush=True)
+        return
+    _register_builders()
+    directory = str(Path(_TMP.name) / "bank_check")
+    log: list[str] = []
+    lead, pad = STEMS.index("lead"), STEMS.index("pad")
+    tone = spec(f"{BUILDERS}:tone", hz=440.0, seconds=0.1)
+    pool = Bank(workers=2, directory=directory, log=log.append).start()
+    crew = pool.pids()
+    seen = set(crew)
+
+    def refilled(what: str) -> None:
+        _until(lambda: len(pool.pids()) == 2, 10.0, what, pool.pump)
+        assert all(map(_alive, pool.pids())), what
+        seen.update(pool.pids())
+
+    try:
+        assert len(crew) == 2 and all(map(_alive, crew))
+        assert pool.get(tone) is not None and pool.ready(tone) and pool.have(tone)
+
+        # live, a wait ends at the deadline: the sound is missing then and arrives later
+        slow = spec(f"{BUILDERS}:slow", seconds=0.6, level=0.25)
+        t0 = time.monotonic()
+        pool.deadline = t0 + 0.1
+        assert pool.get(slow) is None, "get() waited beyond the deadline"
+        t1 = time.monotonic()
+        assert pool.get(slow) is None and not pool.ready(slow) and not pool.have(slow)
+        t2 = time.monotonic()
+        waited = t1 - t0
+        assert 0.09 <= waited < 0.5 and t2 - t1 < 0.1, f"waited {waited:.3f} s, then {t2 - t1:.3f} s"
+        pool.deadline = t2 + 30.0
+        sound = pool.get(slow)
+        assert sound is not None and float(sound[0, 0]) == 0.25, "a sound that was late once never arrives"
+        assert time.monotonic() - t2 < 10.0, "get() waited for the deadline although the sound was there"
+
+        # a bar is rendered without a sound that is not ready, in time, and a later bar has it
+        late = spec(f"{BUILDERS}:slow", seconds=0.8, level=0.5)
+        renderer = Renderer(pool)
+
+        def bar(number: int) -> np.ndarray:
+            return renderer.render(BarPlan(number, 160.0, [Ev("lead", 0.0, late), Ev("pad", 2.0, tone)])).stems
+
+        t0 = time.monotonic()
+        pool.deadline = t0 + 0.05
+        first = bar(0)
+        took = time.monotonic() - t0
+        assert renderer.missing == 1 and took < 0.6, f"{renderer.missing} sounds missing, the bar took {took:.2f} s"
+        assert first.shape == (NSTEMS, 2, 72000) and not first[lead].any() and first[pad].any()
+        _until(lambda: pool.ready(late), 10.0, "a sound that missed its bar is not built for a later one")
+        pool.deadline = time.monotonic()            # no time to wait at all
+        second = bar(1)
+        assert renderer.missing == 1 and second[lead].any() and second[pad].any()
+
+        # a sustained sound that was not ready in its bar comes in at the next bar line, from the point
+        # it would have reached by then (as the live engine does it); what is over by then stays out
+        swell = spec(f"{BUILDERS}:swell", seconds=4.0, wait=0.4)
+        renderer = Renderer(pool)
+        waiting = engine_mod._Late(renderer, pool)
+        composed = [BarPlan(0, 120.0, [Ev("pad", 1.0, swell, 0.5), Ev("pad", 0.0, swell, 0.5, dur=0.5),
+                                       Ev("breaks", 0.0, swell), Ev("lead", 0.0, tone)]),
+                    BarPlan(1, 120.0, [Ev("lead", 0.0, tone)])]
+        pool.deadline = time.monotonic() + 0.05
+        plan = waiting.bring_in(composed[0], 0)
+        first = renderer.render(plan).stems
+        waiting.note(plan, 0, 0)
+        assert plan is composed[0] and renderer.missing == 3 and not first[pad].any() and first[lead].any()
+        assert [(ev.stem, ev.beat, at) for ev, at, _bar in waiting.waiting] == [("pad", 1.0, SR // 2)], \
+            "of the three sounds left out, the one that goes on beyond the bar (and no drum) is to come in late"
+        _until(lambda: pool.ready(swell), 10.0, "a sustained sound that missed its bar is not built")
+        pool.deadline = time.monotonic()
+        plan = waiting.bring_in(composed[1], 1)
+        second = renderer.render(plan).stems
+        waiting.note(plan, 2 * SR, 1)
+        assert len(composed[1].events) == 1 and len(plan.events) == 2, "the late sound belongs in a copy of the plan"
+        assert renderer.missing == 3 and not waiting.waiting and waiting.entered == 1
+        # the bar is 2 s long and the sound was due half a second into the one before: it is 1.5 s in
+        rise = np.linspace(0.0, 1.0, 4 * SR, dtype=np.float32)[3 * SR // 2:7 * SR // 2]
+        heard, fade = second[pad][0], int(engine_mod.LATE_FADE["pad"] * SR)
+        level = float(heard[-1] / rise[-1])
+        assert 0.2 < level < 0.6 and np.allclose(heard[fade:], level * rise[fade:], atol=1e-5), \
+            "a late sound does not go on from where it would have been"
+        assert abs(float(heard[0])) < 1e-4 and np.all(heard[:fade] <= level * rise[:fade] + 1e-5) \
+            and heard[fade // 2] < 0.9 * level * rise[fade // 2] \
+            and np.array_equal(second[pad][0], second[pad][1]), "a late sound does not fade in"
+
+        # requests that no worker has started on can be taken back
+        pool.deadline = None
+        busy = [spec(f"{BUILDERS}:slow", seconds=0.6, level=0.01 * k) for k in (1, 2)]
+        line = [spec(f"{BUILDERS}:slow", seconds=0.0, level=0.1 * k) for k in (1, 2, 3, 4)]
+        pool.request(busy)
+        pool.request(line)
+        assert pool.pending() == 6
+        pool.cancel(line[1:] + busy + [tone, spec(f"{BUILDERS}:tone", hz=1.0, seconds=1.0)])
+        assert pool.pending() == 3, "cancel() does not take back exactly the sounds that wait in line"
+        pool.wait_all()
+        assert [pool.ready(s) for s in busy + line] == [True, True, True, False, False, False]
+        assert pool.get(line[1]) is not None, "a sound whose request was taken back cannot be asked for again"
+
+        # a worker that dies costs time only: another one builds its sound and a new worker takes its place
+        fragile = spec(f"{BUILDERS}:deadly", level=0.75, spare=str(Path(_TMP.name) / "spare"), keep=os.getpid())
+        pool.request([fragile])
+        pool.wait_all()
+        assert pool.lost == 1 and pool.ready(fragile) and float(pool.get(fragile)[0, 0]) == 0.75
+        refilled("a worker that died was not replaced")
+        assert len(set(pool.pids()) & set(crew)) == 1
+
+        # a sound that has cost two workers is given up; like every failed sound it is never ready
+        poison = spec(f"{BUILDERS}:deadly", level=0.5, spare="", keep=os.getpid())
+        broken = spec(f"{BUILDERS}:broken", reason="no such drum")
+        pool.request([poison, broken])
+        pool.wait_all()
+        assert pool.lost == 3 and pool.get(poison) is None and pool.get(broken) is None
+        for failed in (poison, broken):
+            assert pool.have(failed) and not pool.ready(failed), failed
+        assert "second" in pool.failed[poison.key] and "no such drum" in pool.failed[broken.key]
+        refilled("the workers that a deadly sound killed were not replaced")
+
+        # workers killed from outside while one of them builds a sound: the sound still arrives
+        last = spec(f"{BUILDERS}:slow", seconds=0.3, level=0.125)
+        pool.request([last])
+        doomed = pool.pids()
+        for pid in doomed:
+            os.kill(pid, signal.SIGKILL)
+        pool.wait_all()
+        _until(lambda: not set(pool.pids()) & set(doomed), 10.0, "a dead worker is still on the books", pool.pump)
+        assert pool.lost == 5 and pool.ready(last) and float(pool.get(last)[0, 0]) == 0.125, \
+            f"{pool.lost} workers lost, and the sound: {pool.failed.get(last.key, 'not there')}"
+        refilled("workers that were killed were not replaced")
+        assert not set(pool.pids()) & set(crew), "a dead worker is still on the books"
+        assert pool.get(spec(f"{BUILDERS}:tone", hz=880.0, seconds=0.1)).shape == (2, SR // 10)
+
+        # two deaths are the end of a sound only when the sound did the killing: here one worker is killed
+        # while it builds a sound, and the next one after the bank has given it the sound and before it can
+        # start on it. (That one is stopped for the purpose, and the notice of the stop is taken here, so
+        # that the bank holds it for a worker like any other.)
+        twice = spec(f"{BUILDERS}:slow", seconds=0.3, level=0.375)
+        pool.request([twice])
+        builder = next(w[0] for w in pool._workers if w[2] == twice.key)
+        idle = next(pid for pid in pool.pids() if pid != builder)
+        os.kill(idle, signal.SIGSTOP)
+        os.waitpid(idle, os.WUNTRACED)
+        os.kill(builder, signal.SIGKILL)
+        _until(lambda: any(w[0] == idle and w[2] == twice.key for w in pool._workers), 10.0,
+               "the sound of a dead worker does not go to the next one", pool.pump)
+        os.kill(idle, signal.SIGKILL)
+        pool.wait_all()
+        assert pool.lost == 7 and pool.ready(twice) and float(pool.get(twice)[0, 0]) == 0.375, \
+            f"{pool.lost} workers lost, and the sound: {pool.failed.get(twice.key, 'not there')}"
+        refilled("workers that were killed were not replaced")
+
+        # a worker that somebody has stopped is replaced as well, and that is not held against the sound it
+        # was building: two deaths are the end of a sound, two stops are not
+        frozen = spec(f"{BUILDERS}:slow", seconds=0.4, level=0.0625)
+        patience, bank_mod.STOP_LIMIT_S = bank_mod.STOP_LIMIT_S, 0.3
+        try:
+            pool.request([frozen])
+            for _ in range(2):
+                _until(lambda: any(w[2] == frozen.key for w in pool._workers), 10.0, "no worker takes the sound", pool.pump)
+                builder = next(w[0] for w in pool._workers if w[2] == frozen.key)
+                seen.add(builder)
+                os.kill(builder, signal.SIGSTOP)
+                _until(lambda: builder not in pool.pids(), 15.0, "a worker that was stopped stays on the books", pool.pump)
+            pool.wait_all()
+        finally:
+            bank_mod.STOP_LIMIT_S = patience
+        assert pool.lost == 9 and pool.ready(frozen) and float(pool.get(frozen)[0, 0]) == 0.0625, \
+            f"a sound whose builders were stopped has failed or was not built again: {pool.failed.get(frozen.key)}"
+        refilled("workers that were stopped were not replaced")
+    finally:
+        pool.close()
+    assert not any(map(_alive, seen)), "close() left workers behind"
+    lines = [sum(any(word in line for word in words) for line in log)
+             for words in (("died", "does not take a job"), ("was stopped",), ("replacement",))]
+    assert lines == [7, 2, 9], f"the log tells of {lines} workers that died, were stopped and were replaced:\n" + "\n".join(log)
+    assert any("before it started on" in line for line in log), "the log does not tell which worker had not begun its sound"
+    _ok(f"bank workers: a live wait ends at its deadline ({waited:.2f} s) and the sound arrives later, a bar is "
+        f"rendered in {took * 1e3:.0f} ms without a sound that is not ready, a sustained sound that was late comes in "
+        f"at the next bar line from where it would have been, requests in line can be taken back, "
+        f"{pool.lost} dead or stopped workers replaced and their sounds built by others, a sound that kills two "
+        f"workers fails, one whose worker was killed before it began or whose builders were stopped does not")
+
+
+def _job_key(root: str, directory: str) -> tuple:
+    """In a process that has not seen the package ``jk_sounds`` yet: the key of one of its sounds,
+    the sound, and whether it had to be built."""
+    sys.path.insert(0, root)
+    s = spec("jk_sounds.voice:tone", _persist=True, hz=220.0)
+    bank = Bank(directory=directory)
+    try:
+        sound = bank.get(s)
+        assert sound is not None, bank.errors
+        return s.key, float(sound[0]), bank.built
+    finally:
+        bank.close()
+
+
+def test_code_keys() -> None:
+    """A sound's key follows the code that builds it, and nothing else."""
+    sounds = {"kit": ("kit:hit", {"kit": "a", "piece": "snare", "vel": 0.9}),
+              "machine": ("machines:hit", {"machine": "808", "voice": "sd"}),
+              "break": ("breakbeat:render", {"name": "a", "bpm": 166.0}),
+              "treated break": ("post:stretch", {"src": "breakbeat:render", "args": {"name": "a"}, "factor": 2.0})}
+    memos = (bank_mod._SRC, bank_mod._CODE, bank_mod._NAMED)       # the bank reads each file once per process
+    read = bank_mod._read
+
+    def keys(edited: str = "") -> dict:
+        """The keys of ``sounds`` as they are when the file ``edited`` of the package has other bytes."""
+        def reread(path: str) -> tuple:
+            src, stamp = read(path)
+            return (src + b"\n# edited\n" if os.path.basename(path) == edited else src), stamp
+
+        for memo in memos:
+            memo.clear()
+        bank_mod._read = reread
+        try:
+            return {name: spec(fn, **kw).key for name, (fn, kw) in sounds.items()}
+        finally:
+            bank_mod._read = read
+            for memo in memos:
+                memo.clear()
+
+    now = keys()
+    assert now == keys() and len(set(now.values())) == len(sounds)
+
+    def changed(edited: str) -> set:
+        after = keys(edited)
+        return {name for name in sounds if after[name] != now[name]}
+
+    assert changed("core.py") == set(sounds), "an edit to core.py leaves a sound's key as it was"
+    assert changed("breakbeat.py") == {"break", "treated break"}, "the keys do not follow breakbeat.py"
+    assert "kit" in changed("kit.py") and "machine" in changed("machines.py")
+    planners = ("composer.py", "parts.py", "tracks.py", "render.py", "engine.py", "bank.py", "stylebook.py")
+    for name in planners:
+        assert not changed(name), f"an edit to {name} gives sounds new keys: {changed(name)}"
+
+    # A package of its own, edited between one process and the next: voice.py imports shape.py
+    # inside a function, shape.py imports deep.py, and nothing imports notes.py.
+    root = Path(_TMP.name) / "packages"
+    package = root / "jk_sounds"
+    package.mkdir(parents=True)
+    directory = str(Path(_TMP.name) / "bank_keys")
+    born = time.time() - 3600.0
+
+    def write(name: str, text: str, age: float) -> None:
+        """A source file that was last edited ``age`` seconds after the others were written."""
+        (package / name).write_text(text)
+        os.utime(package / name, (born + age, born + age))
+
+    def sound() -> tuple:
+        return _farm([("sound of an edited package", _job_key, (str(root), directory))], 1, 60.0)[0]
+
+    write("__init__.py", "", 0.0)
+    write("voice.py", "import numpy as np\n\n\ndef tone(hz):\n    from .shape import level\n"
+                      "    return np.full(64, level(), dtype=np.float32)\n", 0.0)
+    write("shape.py", "from . import deep\n\n\ndef level():\n    return deep.LEVEL\n", 0.0)
+    write("deep.py", "LEVEL = 0.25\n", 0.0)
+    write("notes.py", "TEXT = 'one'\n", 0.0)
+    key, level, built = sound()
+    assert (level, built) == (0.25, 1) and sound() == (key, 0.25, 0), "a persistent sound was built again"
+    write("deep.py", "LEVEL = 0.5\n", 600.0)
+    edited = sound()
+    assert edited[0] != key and edited[1:] == (0.5, 1), "a sound came from the cache of older code"
+    write("notes.py", "TEXT = 'two'\n", 1200.0)
+    assert sound() == (edited[0], 0.5, 0), "an edit to a module that the builder does not use cost a build"
+    # an edit while the program runs (just now): the sounds are built from what is loaded and not kept
+    write("deep.py", "LEVEL = 0.75\n", 3600.0)
+    fresh = sound()
+    assert fresh[0] not in (key, edited[0]) and fresh[1:] == (0.75, 1), fresh
+    assert sound() == fresh and not [name for name in os.listdir(directory) if name.startswith(fresh[0])], \
+        "a sound of code that was edited under the running program went into the cache"
+    _ok(f"code keys: a sound's key follows its builder's file and the files that one imports (also inside "
+        f"functions and through other modules), not {', '.join(planners)}; an edited instrument is built anew")
+
+
+# ----------------------------------------------------------------------------- client surface
+
+def test_client_surface() -> None:
+    for name in CLIENT_METHODS:
+        assert callable(getattr(AudioClient, name, None)), f"AudioClient.{name} is missing"
+    for name in ("backend_name", "error"):
+        assert isinstance(getattr(AudioClient, name, None), property), f"AudioClient.{name} is not a property"
+    parameters = inspect.signature(AudioClient).parameters
+    for name, default in CLIENT_DEFAULTS.items():
+        assert name in parameters and parameters[name].default == default, f"AudioClient({name}=...)"
+
+    before = multiprocessing.active_children()
+    client = AudioClient(genre="midnight", variant=5, volumes={"pad": 0.5}, seed=3, enabled=False)
+    for name in CLIENT_ABSENT:
+        assert not hasattr(client, name), f"AudioClient has a member {name!r}"
+    client.start()
+    client.set_genre("liquid", 2)
+    client.set_bpm(170.0)
+    client.set_bpm(None)
+    client.set_layer_volume("bass", 0.5)
+    client.set_master(0.5)
+    client.set_muted(True)
+    client.trigger_fill("drop")
+    client.send_event("next")
+    assert client.poll_telemetry() is None and client.backend_name is None and client.error is None
+    client.stop()
+    assert multiprocessing.active_children() == before, "a disabled client started a process"
+    _ok("client surface: methods and defaults as documented, no pattern or OSC members, disabled client inert")
+
+
+# ----------------------------------------------------------------------------- planning
+
+class _StubBank:
+    """Stands in for the sound bank while planning: real break sheets, a dummy for every other sound."""
+    n_workers = 0
+
+    def __init__(self, sheets: dict):
+        self.sheets = sheets
+        self.dummy = np.zeros((2, 64), dtype=np.float32)
+
+    def get(self, s: Spec, wait: bool = True):
+        if s.fn != "breakbeat:render":
+            return self.dummy
+        sheet = self.sheets.get(s.kwargs().get("name")) or next(iter(self.sheets.values()))
+        return {**sheet, "audio": self.dummy}
+
+    def have(self, s: Spec) -> bool:
+        return True
+
+
+def _job_break_sheets() -> dict:
+    """One real render of every catalog break without its audio: what the composer reads to chop it."""
+    specs = {name: spec("breakbeat:render", _persist=True, name=name, bpm=166.0, seed=0, take=0)
+             for name in breakbeat.CATALOG}
+    bank = Bank(workers=default_workers()).start()
+    try:
+        bank.request(specs.values())
+        bank.wait_all()
+        sheets = {}
+        for name, s in specs.items():
+            sound = bank.get(s)
+            assert sound is not None, f"break {name!r} failed to build:\n" + "\n".join(bank.errors)
+            sheets[name] = {k: v for k, v in sound.items() if k != "audio"}
+    finally:
+        bank.close()
+    return sheets
+
+
+def _check_plan(plan) -> None:
+    """Every number of a bar plan is finite and inside the range the renderer expects."""
+    assert TEMPO_LIMITS[0] <= plan.bpm <= TEMPO_LIMITS[1], f"tempo {plan.bpm}"
+    for ev in plan.events:
+        assert ev.stem in STEMS and ev.deck in (0, 1) and isinstance(ev.src, Spec), ev
+        numbers = (ev.beat, ev.gain, ev.pan, ev.offset, ev.dur, ev.fade_in, ev.fade_out, ev.speed, ev.space,
+                   ev.echo, ev.nudge)
+        assert all(math.isfinite(x) for x in numbers), ev
+        assert -0.01 <= ev.beat < 4.0 + 1e-6, ev
+        assert ev.beat * 60.0 / plan.bpm + ev.nudge >= -1e-9, ev         # nothing starts before its bar
+        assert 0.0 <= ev.gain <= 2.5 and abs(ev.pan) <= 1.0, ev
+        assert ev.offset >= 0.0 and ev.dur >= 0.0 and ev.speed > 0.0, ev
+        assert ev.fade_in >= 0.0 and ev.fade_out >= 0.0, ev
+        assert 0.0 <= ev.space <= 1.5 and 0.0 <= ev.echo <= 1.5, ev
+    assert set(plan.buses) == {(deck, stem) for deck in (0, 1) for stem in STEMS}, sorted(plan.buses)
+    for key, bus in plan.buses.items():
+        assert all(0.0 <= g <= 2.0 for g in bus.gain), (key, bus)
+        for sweep in (bus.lp, bus.hp):
+            assert sweep is None or all(8.0 <= hz <= 22000.0 for hz in sweep), (key, bus)
+        assert all(ir is None or isinstance(ir, Spec) for ir in (bus.space, bus.echo)), (key, bus)
+        assert all(0.0 <= a < b <= 4.0 for a, b in bus.mute), (key, bus)
+        assert 0.0 <= bus.duck <= 1.0, (key, bus)
+    assert all(0.0 <= beat < 4.0 and 0.0 < depth <= 1.0 for beat, depth in plan.duck), plan.duck
+    m = plan.marks
+    for onsets in (m.kicks, m.snares, m.hats):
+        assert all(0.0 <= beat < 4.0 and 0.0 <= velocity <= 1.0 for beat, velocity in onsets), onsets
+    assert m.genre in STYLE_ORDER and m.variant in (0, 1, 2), (m.genre, m.variant)
+    assert m.title and m.key_name and m.section and m.text, m
+    assert m.track_index >= 0 and m.section_bar >= 0, m
+    assert m.section_bars == 0 or m.section_bar < m.section_bars, (m.section, m.section_bar, m.section_bars)
+    assert m.slice_count in (8, 16) and 0.0 <= m.intensity <= 1.0 and 0.0 <= m.chaos <= 1.0, m
+    assert not (m.is_drop and m.is_breakdown), m.section
+    assert set(m.layers) <= set(STEMS), m.layers
+    # what the master is told about the bar's level: the fullest sections are the ones it levels the
+    # set by, and only a lighter section may be given some make-up
+    assert isinstance(m.full, bool) and math.isfinite(m.lift) and math.isfinite(m.under), (m.full, m.lift, m.under)
+    assert 0.0 <= m.under <= 7.0 and 0.0 <= m.lift <= min(2.0, 1.5 * m.under) + 1e-9, (m.section, m.lift, m.under)
+    assert not (m.full and m.lift > 0.0), m.section
+    assert not m.full or {"breaks", "bass"} <= set(m.layers), (m.section, m.layers)
+
+
+def _check_tempo_step(prev, plan) -> None:
+    """Between two bars the tempo moves by STEP at most, unless two tracks are being cut together."""
+    assert plan.marks.track_index >= prev.marks.track_index
+    if abs(plan.bpm - prev.bpm) > STEP + 1e-6:
+        cut = plan.marks.track_index != prev.marks.track_index or plan.marks.mix_title or prev.marks.mix_title
+        assert cut, f"bar {plan.bar}: tempo {prev.bpm:.2f} -> {plan.bpm:.2f} without a cut"
+
+
+def _random_control(comp: Composer, rng) -> None:
+    r = rng.random()
+    if r < 0.02:
+        comp.set_genre(STYLE_ORDER[int(rng.integers(len(STYLE_ORDER)))], int(rng.integers(3)))
+    elif r < 0.05:
+        comp.fill(("fill", "drop", "build")[int(rng.integers(3))])
+    elif r < 0.06:
+        comp.set_bpm(float(rng.uniform(100.0, 230.0)))
+    elif r < 0.07:
+        comp.set_bpm(None)
+    elif r < 0.08:
+        comp.event("next")
+    elif r < 0.085:
+        comp.event("nonsense")
+
+
+def _plan_run(sheets: dict, genre: str, variant: int, seed: int, bars: int, start, controls: bool) -> dict:
+    """Plan ``bars`` bars and check each of them; returns what the run contained."""
+    rng = np.random.default_rng(seed)
+    comp = Composer(seed=seed, genre=genre, variant=variant, start=start, bank=_StubBank(sheets))
+    titles, tracks, tempo, heard = set(), set(), [], dict.fromkeys(STEMS, 0)
+    drops = breakdowns = full = lifted = 0
+    prev = None
+    for bar in range(bars):
+        if controls:
+            _random_control(comp, rng)
+        assert all(isinstance(s, Spec) for s in comp.upcoming())
+        plan = comp.plan()
+        assert plan.bar == bar, (plan.bar, bar)
+        _check_plan(plan)
+        if prev is not None:
+            _check_tempo_step(prev, plan)
+        titles.add(plan.marks.title)
+        tracks.add(plan.marks.track_index)
+        tempo.append(plan.bpm)
+        for stem in {ev.stem for ev in plan.events}:
+            heard[stem] += 1
+        drops += plan.marks.is_drop
+        breakdowns += plan.marks.is_breakdown
+        full += plan.marks.full
+        lifted += plan.marks.lift > 0.0
+        prev = plan
+    return {"titles": titles, "tempo": (min(tempo), max(tempo)), "heard": heard, "drops": drops,
+            "breakdowns": breakdowns, "tracks": len(tracks), "full": full, "lifted": lifted}
+
+
+def _job_plan(sheets: dict, genre: str, variant: int, seed: int) -> tuple[dict, dict]:
+    """A set left alone from the top, and another one under random performer controls."""
+    return (_plan_run(sheets, genre, variant, seed, 320, None, False),
+            _plan_run(sheets, genre, variant, seed + 100, 240, "drop", True))
+
+
+def _job_plan_controls(sheets: dict) -> dict:
+    """Performer controls on the composer alone: seeds, tempo holds, next track, style changes, fills."""
+    def composer(genre="jungle", variant=1, seed=SEED, start="drop") -> Composer:
+        return Composer(seed=seed, genre=genre, variant=variant, start=start, bank=_StubBank(sheets))
+
+    def play(comp: Composer, bars: int) -> list:
+        plans = [comp.plan() for _ in range(bars)]
+        for plan in plans:
+            _check_plan(plan)
+        return plans
+
+    def same(a, b) -> bool:
+        return dataclasses.astuple(a) == dataclasses.astuple(b)
+
+    # the same seed plans the same set, whether or not the engine looks ahead; other seeds differ
+    a, b = composer(), composer()
+    for _ in range(48):
+        a.upcoming()
+        assert same(a.plan(), b.plan()), "two composers with the same seed disagree"
+    first_titles = {play(composer(seed=seed), 1)[0].marks.title for seed in range(8)}
+    assert len(first_titles) >= 4, first_titles
+
+    # a tempo held from the start is clamped from the first bar
+    first = {bpm: Composer(seed=SEED, genre="jungle", variant=1, bpm=bpm, bank=_StubBank(sheets)).plan().bpm
+             for bpm in (60.0, 150.0, 260.0)}
+    assert first == {60.0: TEMPO_LIMITS[0], 150.0: 150.0, 260.0: TEMPO_LIMITS[1]}, first
+
+    # a held tempo is approached by at most STEP per bar, clamped, and survives a track change
+    low, high = STYLES["jungle"].bpm_range
+    comp = composer()
+    last = play(comp, 4)[-1]
+    comp.set_bpm(230.0)
+    plans = play(comp, 24)
+    steps = np.diff([last.bpm] + [p.bpm for p in plans])
+    assert plans[-1].bpm == TEMPO_LIMITS[1] and steps.min() >= 0.0 and steps.max() <= STEP + 1e-9, steps
+    comp.event("next")
+    held = play(comp, NEXT_BARS)
+    assert all(p.bpm == TEMPO_LIMITS[1] for p in held), "a held tempo moved during a track change"
+    assert held[-1].marks.track_index > plans[-1].marks.track_index
+    comp.set_bpm(100.0)
+    plans = play(comp, 44)
+    steps = np.diff([TEMPO_LIMITS[1]] + [p.bpm for p in plans])
+    assert plans[-1].bpm == TEMPO_LIMITS[0] and steps.max() <= 0.0 and steps.min() >= -STEP - 1e-9, steps
+    # inside one track a hold lets go at once, for None and for 0
+    for release in (None, 0):
+        comp = composer()
+        home = play(comp, 2)[-1].bpm
+        comp.set_bpm(high + 4.0)
+        assert play(comp, 8)[-1].bpm == high + 4.0
+        comp.set_bpm(release)
+        back = [p.bpm for p in play(comp, 8)]
+        assert back[-1] == home and max(np.abs(np.diff([high + 4.0] + back))) <= STEP + 1e-9, (release, back)
+    # after a hold that spanned a track change, the next track is back inside the style's range
+    comp = composer()
+    comp.set_bpm(180.0)
+    comp.event("next")
+    held = play(comp, NEXT_BARS + 8)
+    assert held[-1].bpm == 180.0 and held[-1].marks.track_index > held[0].marks.track_index
+    comp.set_bpm(None)
+    comp.event("next")
+    back = play(comp, 2 * NEXT_BARS)[-1].bpm
+    assert low <= back <= high, f"{2 * NEXT_BARS} bars after the release the tempo is {back:g} BPM"
+
+    # "next" brings the next track within a bounded number of bars
+    waits = []
+    for i, genre in enumerate(STYLE_ORDER):
+        for seed in (1, 2):
+            comp = composer(genre, i % 3, seed, None if seed == 1 else "drop")
+            index = play(comp, 5)[-1].marks.track_index
+            comp.event("next")
+            after = [p.marks.track_index for p in play(comp, NEXT_BARS)]
+            assert after[-1] > index, f"{genre} seed {seed}: no new track {NEXT_BARS} bars after 'next'"
+            waits.append(1 + next(n for n, x in enumerate(after) if x > index))
+
+    # a style change is echoed at once and brings a new track that moves towards the style's tempo
+    for i, genre in enumerate(STYLE_ORDER):
+        target = STYLE_ORDER[(i + 3) % len(STYLE_ORDER)]
+        low, high = STYLES[target].bpm_range
+        comp = composer(genre, 0, 3, None)
+        before = play(comp, 4)[-1]
+        comp.set_genre(target, 5)
+        after = play(comp, 2 * NEXT_BARS)
+        assert (after[0].marks.genre, after[0].marks.variant) == (target, 2)
+        assert after[NEXT_BARS - 1].marks.track_index > before.marks.track_index, (genre, target)
+        assert after[-1].marks.title != before.marks.title
+        away = [max(low - plan.bpm, plan.bpm - high, 0.0) for plan in (before, after[-1])]
+        assert away[1] <= max(0.0, away[0] - STEP), (genre, target, before.bpm, after[-1].bpm)
+    comp = composer()
+    for name, key in (("midnight", "drill"), ("polka", "atmospheric"), ("Liquid", "liquid")):
+        comp.set_genre(name, 1)
+        assert play(comp, 1)[0].marks.genre == key, name
+
+    # each kind of fill changes the bars that follow, and events of the same name do the same
+    for kind in ("fill", "drop", "build"):
+        plain, by_fill, by_event = composer(), composer(), composer()
+        for comp in (plain, by_fill, by_event):
+            play(comp, 4)
+        by_fill.fill(kind)
+        by_event.event(kind)
+        untouched, filled, evented = play(plain, 3), play(by_fill, 3), play(by_event, 3)
+        assert any(not same(x, y) for x, y in zip(untouched, filled)), f"fill({kind!r}) changes nothing"
+        assert all(same(x, y) for x, y in zip(filled, evented)), f"event({kind!r}) differs from fill({kind!r})"
+    return {"waits": waits, "first_titles": len(first_titles)}
+
+
+def test_planning() -> None:
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    assert set(sheets) == set(breakbeat.CATALOG)
+    combos = [(genre, variant) for genre in STYLE_ORDER for variant in range(3)]
+    # a seed of its own for every combination, so that the sets differ in more than their style
+    jobs = [(f"plan {genre}/{variant}", _job_plan, (sheets, genre, variant, SEED + i))
+            for i, (genre, variant) in enumerate(combos)]
+    jobs.append(("plan controls", _job_plan_controls, (sheets,)))
+    *runs, facts = _farm(jobs, max(2, CPUS - 2), 240.0)
+
+    for (genre, variant), (calm, wild) in zip(combos, runs):
+        where = f"{genre}/{variant}"
+        low, high = STYLES[genre].bpm_range
+        assert low - 1e-6 <= calm["tempo"][0] <= calm["tempo"][1] <= high + 1e-6, (where, calm["tempo"])
+        assert len(calm["titles"]) >= 2 and calm["tracks"] >= 2, (where, calm["titles"])
+        for stem in ("breaks", "bass", "pad"):
+            assert calm["heard"][stem] > 0, f"{where}: no {stem} in 320 bars"
+        assert calm["breakdowns"] > 0, f"{where}: no breakdown in 320 bars"
+        assert calm["full"] >= 32, f"{where}: {calm['full']} bars for the master to level the set by in 320 bars"
+        assert calm["lifted"] > 0, f"{where}: no lighter section with drums in 320 bars"
+        if variant > 0:
+            assert calm["drops"] > 0, f"{where}: no drop in 320 bars"
+        assert len(wild["titles"]) >= 2, (where, wild["titles"])
+    # the Focus mood can stay below a drop for a long time, so its drops are counted over all styles
+    assert sum(calm["drops"] for (_, variant), (calm, _) in zip(combos, runs) if variant == 0) > 0
+    _ok(f"planning: {len(combos)} style x mood sets of 320 bars and as many of 240 bars under random controls, "
+        f"every bar valid, {min(calm['tracks'] for calm, _ in runs)}..{max(calm['tracks'] for calm, _ in runs)} "
+        f"tracks per set")
+    _ok(f"plan controls: same seed same plan, {facts['first_titles']} first titles from 8 seeds, tempo holds, "
+        f"style changes, fills, next track within {max(facts['waits'])} bars")
+
+
+# ----------------------------------------------------------------------------- offline engine
+
+def _render(genre: str, variant: int, start, seed: int, seconds: float, workers=None) -> tuple:
+    """A clip at unity master, so that its level can be held against the ceiling."""
+    return render_audio_array(seconds, genre=genre, variant=variant, seed=seed, start=start, master=1.0,
+                              workers=workers)
+
+
+def _engine(genre: str, variant: int) -> JungleEngine:
+    return JungleEngine(genre=genre, variant=variant, seed=SEED, start="drop", master=1.0,
+                        workers=default_workers())
+
+
+def _play(engine: JungleEngine, heard: list, done) -> np.ndarray:
+    """Render blocks until ``done(telemetry)``: checks each block, keeps every Telemetry, returns the audio."""
+    blocks = []
+    while True:
+        out, t = engine.render_block()
+        assert out.shape == (2, BLOCK) and np.isfinite(out).all(), "the engine produced a bad block"
+        assert np.abs(out).max() <= PEAK_LIMIT, "a block is above the ceiling"
+        blocks.append(out)
+        heard.append(t)
+        if done(t):
+            return np.concatenate(blocks, axis=1)
+
+
+def _bar_tempos(heard: list) -> list[float]:
+    """The tempo of each bar a stream of telemetry went through."""
+    bars: dict[int, list[float]] = {}
+    for t in heard:
+        bars.setdefault(t.bar_index, []).append(t.bpm)
+    return [max(set(v), key=v.count) for _, v in sorted(bars.items())]
+
+
+def _check_stream(heard: list) -> None:
+    """Consecutive telemetry: time moves forward at the reported tempo, counters never fall, and the
+    tempo moves by at most STEP per bar unless two tracks are being cut together."""
+    for a, b in zip(heard, heard[1:]):
+        assert b.cycle > a.cycle and b.bar_index - a.bar_index in (0, 1), (a.cycle, b.cycle)
+        if b.bar_index == a.bar_index:
+            assert abs(b.cycle - a.cycle - BLOCK * b.bpm / (240.0 * SR)) < 3e-4, (a.cycle, b.cycle, b.bpm)
+        assert b.kick_hits >= a.kick_hits and b.snare_hits >= a.snare_hits
+        assert b.track_index >= a.track_index
+    tempos = _bar_tempos(heard)
+    track = {t.bar_index: t.track_index for t in heard}
+    mixing = {t.bar_index for t in heard if t.mix_title}
+    for bar, (x, y) in enumerate(zip(tempos, tempos[1:]), heard[0].bar_index + 1):
+        if abs(y - x) > STEP + 1e-6:
+            assert track[bar] != track[bar - 1] or {bar - 1, bar} & mixing, f"bar {bar}: tempo {x} -> {y}"
+
+
+def _check_fade(out: np.ndarray, ref: np.ndarray, start: float, end: float) -> None:
+    """``out`` is ``ref`` under a gain that is ``start`` in the first block, ``end`` in the last one
+    and never jumps in between."""
+    loud = np.abs(ref) > 0.02
+    assert loud[:, :BLOCK].any() and loud[:, -BLOCK:].any(), "the reference is too quiet to follow a fade"
+    gain = np.full(ref.shape, np.nan)
+    gain[loud] = out[loud] / ref[loud]
+    assert np.nanmax(np.abs(gain[:, :BLOCK] - start)) < 1e-3, "the fade starts early or from another level"
+    assert np.nanmax(np.abs(gain[:, -BLOCK:] - end)) < 1e-3, "the fade has not arrived"
+    assert min(start, end) - 1e-3 <= np.nanmin(gain) and np.nanmax(gain) <= max(start, end) + 1e-3
+    assert np.nanmax(np.abs(np.diff(gain, axis=1))) <= 0.05, "the gain jumps: this fade clicks"
+
+
+def _job_mixer() -> dict:
+    """Mute, master and one fader on a synchronous engine, against an untouched render of the same set."""
+    ref, _ = _render("jungle", 1, "drop", SEED, 232 * BLOCK / SR)
+    engine = _engine("jungle", 1)
+    played: list[np.ndarray] = []
+
+    def run(blocks: int) -> list:
+        heard: list = []
+        played.append(_play(engine, heard, lambda t: len(heard) == blocks))
+        return heard
+
+    def last(blocks: int, back: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """``blocks`` blocks that end ``back`` blocks ago, and the same stretch of the untouched render."""
+        out = np.concatenate(played, axis=1)
+        end = out.shape[1] - back * BLOCK
+        return out[:, end - blocks * BLOCK:end], ref[:, end - blocks * BLOCK:end]
+
+    def untouched(blocks: int) -> bool:
+        out, want = last(blocks)
+        return np.array_equal(out.astype(np.float32), want)
+
+    try:
+        run(40)
+        assert untouched(40), "an engine driven by hand and render_audio_array disagree"
+
+        engine.apply(("mute", True))
+        run(FADE_BLOCKS)
+        _check_fade(*last(FADE_BLOCKS + 1), 1.0, 0.0)
+        heard = run(20)
+        assert not last(20)[0].any(), "a muted engine does not give digital silence"
+        assert heard[-1].cycle > heard[0].cycle, "the music stops while muted"
+        engine.apply(("mute", False))
+        run(FADE_BLOCKS)
+        _check_fade(*last(FADE_BLOCKS + 1), 0.0, 1.0)
+        run(12)
+        assert untouched(12), "unmuting does not bring the same mix back"
+
+        engine.apply(("master", 0.5))
+        run(FADE_BLOCKS + 12)
+        out, want = last(12)
+        gain = float(np.sum(out * want) / np.sum(np.square(want, dtype=np.float64)))
+        assert 0.05 < gain < 0.95, gain
+        assert np.abs(out - gain * want).max() < 1e-5, "the master volume is not a plain gain"
+        _check_fade(*last(FADE_BLOCKS + 1, back=12), 1.0, gain)
+        engine.apply(("master", 1.0))
+        run(FADE_BLOCKS)
+        _check_fade(*last(FADE_BLOCKS + 1), gain, 1.0)
+        run(12)
+        assert untouched(12), "the master volume at 1 does not bring the same mix back"
+
+        engine.apply(("vol", "breaks", 0.0))
+        heard = run(48)
+        assert max(t.break_env for t in heard[-8:]) < 0.02, "breaks in the meters with their fader at 0"
+        out, want = last(24)
+        change = _db(_rms(out - want))
+        assert change > -40.0, f"the breaks fader at 0 changes the mix by {change:.1f} dBFS only"
+        engine.apply(("vol", "breaks", 0.8))
+        heard = run(48)
+        assert max(t.break_env for t in heard) > 0.05, "the breaks do not come back with their fader"
+    finally:
+        engine.close()
+    return {"gain": gain, "change": change}
+
+
+def _job_tempo() -> list[float]:
+    """A tempo hold and its release on a synchronous engine; returns the tempo of every bar."""
+    low, high = STYLES["liquid"].bpm_range
+    engine = _engine("liquid", 1)
+    heard: list = []
+    try:
+        _play(engine, heard, lambda t: t.bar_index >= 2)
+        home = heard[0].bpm
+        engine.apply(("bpm", home + 5.0))
+        _play(engine, heard, lambda t: t.bar_index >= 8)
+        engine.apply(("bpm", None))
+        _play(engine, heard, lambda t: t.bar_index >= 13)
+    finally:
+        engine.close()
+    _check_stream(heard)
+    tempos = _bar_tempos(heard)
+    assert tempos[0] == tempos[2] == home, tempos
+    assert tempos[3] > home and tempos[7] == home + 5.0, f"a hold 5 BPM up is not reached in 5 bars: {tempos}"
+    assert all(x <= y for x, y in zip(tempos[2:7], tempos[3:8])), tempos
+    assert low <= tempos[12] <= high and abs(tempos[12] - home) < STEP, f"the tempo is not released: {tempos}"
+    return tempos
+
+
+def _job_next() -> dict:
+    """The "next" event and a style change on a synchronous engine."""
+    engine = _engine("jungle", 1)
+    heard: list = []
+    try:
+        _play(engine, heard, lambda t: t.bar_index >= 3)
+        first = heard[-1]
+        engine.apply(("event", "next", {}))
+        _play(engine, heard,
+              lambda t: t.track_index > first.track_index or t.bar_index > first.bar_index + NEXT_BARS)
+        second = heard[-1]
+        assert second.track_index > first.track_index, f"no new track {NEXT_BARS} bars after 'next'"
+        assert second.track_title != first.track_title
+        engine.apply(("genre", "midnight", 2))
+        _play(engine, heard, lambda t: t.genre == "drill" or t.bar_index > second.bar_index + GENRE_BARS)
+        assert (heard[-1].genre, heard[-1].genre_variant) == ("drill", 2), "the telemetry does not follow the style"
+    finally:
+        engine.close()
+    _check_stream(heard)
+    return {"bars": second.bar_index - first.bar_index, "titles": (first.track_title, second.track_title)}
+
+
+def _job_fills() -> int:
+    """Fills and malformed control messages on a synchronous engine: the music goes on.  Returns
+    the number of bars played."""
+    engine = _engine("breakcore", 2)
+    heard: list = []
+    audio = []
+    try:
+        audio.append(_play(engine, heard, lambda t: t.bar_index >= 1))
+        for kind in ("fill", "drop", "build"):
+            engine.apply(("fill", kind))
+            bar = heard[-1].bar_index
+            audio.append(_play(engine, heard, lambda t: t.bar_index >= bar + 2))
+        for message in MALFORMED:
+            engine.apply(message)
+            count = len(heard)
+            audio.append(_play(engine, heard, lambda t: len(heard) >= count + 4))
+        engine.apply(("bpm", None))
+        bar = heard[-1].bar_index
+        audio.append(_play(engine, heard, lambda t: t.bar_index >= bar + 2))
+    finally:
+        engine.close()
+    _check_stream(heard)
+    out = np.concatenate(audio, axis=1)
+    quietest = min(_rms(out[:, i:i + SR]) for i in range(0, out.shape[1] - SR, SR // 2))
+    assert _db(quietest) > -40.0, f"the music stops: one second at {_db(quietest):.1f} dBFS"
+    assert heard[-1].kick_hits > heard[0].kick_hits and heard[-1].snare_hits > heard[0].snare_hits
+    return heard[-1].bar_index + 1
+
+
+def _job_wav(path: str, seconds: float) -> list[float]:
+    """Export a WAV file; returns what the progress callback was given."""
+    for bad in ({"seconds": 0}, {"seconds": -2.0}, {"minutes": 0}, {"minutes": -1.0}):
+        try:
+            render_wav(path + ".bad", **bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"render_wav with {bad} did not raise ValueError")
+    assert not os.path.exists(path + ".bad"), "a refused export left a file"
+    progress: list[float] = []
+    out = render_wav(path, genre="liquid", variant=1, seconds=seconds, seed=SEED, start="drop",
+                     progress_cb=progress.append)
+    assert out == path
+    return progress
+
+
+def _job_speed() -> tuple:
+    """Render the reference clip again, up to five times; the first result and the best time."""
+    first, best = None, math.inf
+    for _ in range(5):
+        t0 = time.perf_counter()
+        result = _render(*REFERENCE)
+        best = min(best, time.perf_counter() - t0)
+        if first is None:
+            first = result
+        if REFERENCE[4] / best >= MIN_SPEED:
+            break
+    return first, best
+
+
+def _check_audio(audio: np.ndarray, seconds: float, drop: bool) -> tuple[float, float]:
+    """Shape, headroom, level and stereo picture of a clip; returns its RMS and peak in dBFS."""
+    assert audio.dtype == np.float32 and audio.shape == (2, round(seconds * SR)), (audio.dtype, audio.shape)
+    assert np.isfinite(audio).all()
+    x = audio.astype(np.float64)
+    peak, level = float(np.abs(x).max()), _db(_rms(x))
+    assert peak <= PEAK_LIMIT, f"peak {_db(peak):.2f} dBFS is above the ceiling"
+    assert np.abs(x.mean(axis=1)).max() < 0.005, "DC offset"
+    assert (-26.0 if drop else -45.0) <= level <= -9.0, f"RMS {level:.1f} dBFS"
+    if drop:
+        quietest = min(_rms(x[:, i:i + SR]) for i in range(0, x.shape[1] - SR + 1, SR // 2))
+        assert _db(quietest) > -32.0, f"one second of a drop at {_db(quietest):.1f} dBFS"
+    assert _rms(x[0] - x[1]) > 0.01 * _rms(x[0] + x[1]), "left and right are the same"
+    correlation = float(np.corrcoef(x[0], x[1])[0, 1])
+    assert correlation > (0.3 if drop else 0.0), f"left / right correlation {correlation:.2f}"
+    return level, _db(peak)
+
+
+def _check_telemetry(heard: list, seconds: float, genre: str, variant: int, drop: bool) -> None:
+    """One Telemetry per block with every field of the documented type and inside its range."""
+    assert len(heard) == math.ceil(seconds * SR / BLOCK), len(heard)
+    low, high = STYLES[genre].bpm_range
+    for t in heard:
+        assert type(t) is Telemetry
+        for kind, names in TELEMETRY_TYPES.items():
+            for name in names:
+                assert type(getattr(t, name)) is kind, f"Telemetry.{name} is a {type(getattr(t, name)).__name__}"
+        for name in TELEMETRY_TYPES[float]:
+            assert math.isfinite(getattr(t, name)), f"Telemetry.{name} = {getattr(t, name)}"
+        for name in UNIT_FIELDS:
+            assert 0.0 <= getattr(t, name) <= 1.0, f"Telemetry.{name} = {getattr(t, name)}"
+        assert low - 1e-6 <= t.bpm <= high + 1e-6 and abs(t.cps - t.bpm / 240.0) < 1e-9, t.bpm
+        assert t.bar_index == int(t.cycle) and abs(t.cycle - t.bar_index - t.cycle_phase) < 1e-9, t.cycle
+        assert t.beat_index == int(t.cycle_phase * 4.0) and t.beat_phase < 1.0 and t.phrase_phase < 1.0
+        for name, size in (("fft_bands", 16), ("fft_peaks", 16), ("waveform", 64)):
+            values = getattr(t, name)
+            assert values.shape == (size,) and values.dtype == np.float32 and np.isfinite(values).all(), name
+        assert t.fft_bands.min() >= 0.0 and t.fft_peaks.max() <= 1.0 and (t.fft_peaks >= t.fft_bands).all()
+        assert np.abs(t.waveform).max() <= 1.0
+        assert t.kick_hits >= 0 and t.snare_hits >= 0 and t.track_index >= 0
+        assert t.break_slice_count in (8, 16) and 0 <= t.break_slice_idx < t.break_slice_count
+        assert t.break_speed != 0.0 and t.break_reversed == (t.break_speed < 0.0)
+        assert 20.0 <= t.bass_pitch_hz <= 500.0 and 50.0 <= t.lead_pitch_hz <= 10000.0
+        assert 12 <= t.chord_root_midi <= 96 and t.chord_quality
+        assert not (t.is_drop and t.is_breakdown)
+        assert (t.genre, t.genre_variant) == (genre, variant), (t.genre, t.genre_variant)
+        assert t.track_title and t.section and t.key_name and t.pattern_text
+        assert 0 <= t.section_bar and (t.section_bars == 0 or t.section_bar < t.section_bars)
+        assert len(set(t.active_layers)) == len(t.active_layers) and set(t.active_layers) <= set(STEMS)
+        assert all(type(a) is int and type(b) is int and 0 <= a < b <= len(t.pattern_text)
+                   for a, b in t.active_spans), t.active_spans
+    _check_stream(heard)
+    assert heard[-1].bar_index >= 3, heard[-1].bar_index
+    assert max(float(t.fft_bands.max()) for t in heard) > 0.2 and max(t.l_rms + t.r_rms for t in heard) > 0.05
+    if drop:
+        assert {"breaks", "bass"} <= set(heard[0].active_layers), heard[0].active_layers
+        assert heard[-1].kick_hits > heard[0].kick_hits and heard[-1].snare_hits > heard[0].snare_hits
+        for name in ("kick_env", "snare_env", "break_env", "bass_env", "energy"):
+            assert max(getattr(t, name) for t in heard) > 0.05, f"Telemetry.{name} stays flat in a drop"
+
+
+def _same_telemetry(a: Telemetry, b: Telemetry) -> bool:
+    return all(np.array_equal(getattr(a, f.name), getattr(b, f.name)) for f in dataclasses.fields(Telemetry))
+
+
+def test_offline_engine() -> tuple:
+    """One batch of offline renders and engine sessions; returns the clip that other renders repeat."""
+    fields = sorted(name for names in TELEMETRY_TYPES.values() for name in names)
+    assert fields == sorted(f.name for f in dataclasses.fields(Telemetry)), "a Telemetry field is not covered"
+
+    other_seed = ("jungle", 1, "drop", SEED + 1, CLIP_SECONDS)
+    liquid = ("liquid", 1, "drop", SEED, CLIP_SECONDS)
+    wanted = [(genre, 1, "drop", SEED, CLIP_SECONDS) for genre in STYLE_ORDER if genre != "jungle"]
+    wanted += [REFERENCE, ("jungle", 0, "drop", SEED, CLIP_SECONDS), ("jungle", 2, "drop", SEED, CLIP_SECONDS),
+               ("atmospheric", 1, None, SEED, CLIP_SECONDS), other_seed]
+    wav_path = str(Path(_TMP.name) / "export.wav")
+    wav_seconds = 3.0
+    jobs = [("next track", _job_next, ()), ("tempo hold", _job_tempo, ()), ("mixer", _job_mixer, ()),
+            ("fills", _job_fills, ()), ("render without workers", _render, (*REFERENCE[:4], 2.5, 0)),
+            ("wav export", _job_wav, (wav_path, wav_seconds))]
+    jobs += [("clip " + "/".join(map(str, clip)), _render, clip) for clip in wanted]
+    after_next, tempos, mixer, fills, inline, progress, *rendered = _farm(jobs, max(2, CPUS // 3), 420.0)
+    clips = dict(zip(wanted, rendered))
+
+    levels, peaks = [], []
+    for (genre, variant, start, _, seconds), (audio, heard) in clips.items():
+        level, peak = _check_audio(audio, seconds, drop=start == "drop")
+        if start == "drop":
+            levels.append(level)
+        peaks.append(peak)
+        _check_telemetry(heard, seconds, genre, variant, drop=start == "drop")
+    _ok(f"offline renders: {len(clips)} clips (six styles, three moods, top of a track, another seed), "
+        f"drops at {min(levels):.1f}..{max(levels):.1f} dBFS RMS, peaks up to {max(peaks):.2f} dBFS, stereo")
+    _ok(f"telemetry: one per block, {len(fields)} fields of the right type and range, time follows the tempo, "
+        f"hits only count up")
+
+    audio, heard = clips[REFERENCE]
+    assert np.array_equal(inline[0], audio[:, :inline[0].shape[1]]), "rendering without workers changes the samples"
+    assert all(_same_telemetry(a, b) for a, b in zip(inline[1], heard)), "... and the telemetry"
+    other, other_heard = clips[other_seed]
+    assert not np.array_equal(other, audio[:, :other.shape[1]]), "another seed gives the same samples"
+    titles = (heard[0].track_title, other_heard[0].track_title)
+    _ok(f"seeds: with and without workers the samples are identical; seed {SEED} plays {titles[0]!r}, "
+        f"seed {SEED + 1} plays {titles[1]!r}")
+
+    with wave.open(wav_path, "rb") as wf:
+        assert (wf.getnchannels(), wf.getsampwidth(), wf.getframerate()) == (2, 2, SR)
+        frames = wf.getnframes()
+        pcm = np.frombuffer(wf.readframes(frames), dtype="<i2").reshape(-1, 2).T / 32767.0
+    assert frames == round(wav_seconds * SR) and frames % BLOCK, f"{frames} frames for {wav_seconds:g} s"
+    assert _db(_rms(pcm)) > -30.0, "the WAV file is silent"
+    assert progress == sorted(progress) and progress[0] > 0.0 and progress[-1] == 1.0, progress
+    # two milliseconds of fade-in, then the array render sample for sample until the end fades out
+    a, b = SR // 500, frames - round(0.1 * wav_seconds * SR)
+    same = clips[liquid][0][:, :frames]
+    assert np.abs(pcm[:, a:b] - same[:, a:b]).max() <= 2.0 / 32767.0, "the WAV and the array differ"
+    assert (np.abs(pcm[:, :a]) <= np.abs(same[:, :a]) + 2.0 / 32767.0).all(), "the WAV does not fade in"
+    assert _rms(pcm[:, :3 * BLOCK]) >= 0.9 * _rms(same[:, :3 * BLOCK]), "the fade-in takes the first hit away"
+    c = b + (frames - b) // 4
+    assert (np.abs(pcm[:, b:]) <= np.abs(same[:, b:]) + 2.0 / 32767.0).all(), "the end of the WAV is not a fade"
+    assert _rms(pcm[:, b:c]) >= 0.5 * _rms(same[:, b:c]), "the WAV ends abruptly"
+    assert np.abs(pcm[:, -BLOCK // 8:]).max() < 0.02, "the WAV does not fade out to silence"
+    _ok(f"render_wav: stereo 16-bit {SR} Hz, exactly {frames} frames for {wav_seconds:.0f} s, the array render "
+        f"sample for sample between a 2 ms fade-in and the fade-out, progress reaches 1.0, ValueError for a "
+        f"duration of zero or less")
+
+    _ok(f"mixer: mute fades to digital silence and back without a click, master 0.5 is a plain gain of "
+        f"{mixer['gain']:.2f}, breaks fader at 0 changes the mix by {mixer['change']:.1f} dBFS")
+    _ok("tempo hold: " + " ".join(f"{x:g}" for x in tempos) + " BPM (5 up from bar 3, released from bar 9)")
+    _ok(f"next track: {after_next['titles'][0]!r} -> {after_next['titles'][1]!r} {after_next['bars']} bars after "
+        f"'next'; a style change shows in the telemetry within {GENRE_BARS} bars")
+    _ok(f"fills and {len(MALFORMED)} malformed messages: {fills} bars without a gap or a bad sample")
+    return clips[REFERENCE]
+
+
+def test_speed(clip: tuple) -> None:
+    (audio, heard), best = _farm([("repeat render", _job_speed, ())], 1, 240.0)[0]
+    assert np.array_equal(audio, clip[0]), "the same seed gives different samples"
+    assert all(_same_telemetry(a, b) for a, b in zip(heard, clip[1], strict=True)), "... different telemetry"
+    speed = REFERENCE[4] / best
+    assert speed >= MIN_SPEED, f"with its sounds cached a render runs at {speed:.1f} times real time"
+    _ok(f"repeat render: sample-identical, {REFERENCE[4]:.0f} s in {best:.2f} s ({speed:.1f} times real time)")
+
+
+# ----------------------------------------------------------------------------- the live engine in trouble
+
+def _job_underruns() -> dict:
+    """A live engine without a player, read faster than it renders and then held up: the feed runs
+    dry, which is counted and logged; when it lasts the engine says that there is no sound, and it
+    takes that back when the sound returns."""
+    said: list[str] = []
+    engine_mod._log = said.append               # what would go to audio.log
+    engine_mod.DRY_SECS = 0.3
+    engine = JungleEngine(genre="jungle", variant=1, seed=SEED, start="drop", master=1.0, workers=2)
+    hold = threading.Event()
+    render_next = engine.render_next
+    bars: list = []
+
+    def held():
+        while bars and hold.is_set():           # the first bar passes, every other one waits for the test
+            time.sleep(0.005)
+        bars.append(render_next())
+        return bars[-1]
+
+    def first_sound(seconds: float) -> bytes:
+        """Read blocks at leisure until one has sound in it."""
+        end = time.monotonic() + seconds
+        while True:
+            pcm, t = engine.live_block()
+            assert len(pcm) == BLOCK * 4
+            if t is not None:
+                return pcm
+            assert not any(pcm), "a block without telemetry is not silent"
+            assert time.monotonic() < end, f"no sound for {seconds:g} s"
+            time.sleep(0.005)
+
+    engine.render_next = held
+    hold.set()
+    try:
+        engine.start_thread()
+        first_sound(90.0)
+        assert engine.underruns == 0 and engine.error is None, "silence before the first bar counts as an underrun"
+
+        blocks = 1                              # read the one bar there is as fast as possible
+        while True:
+            pcm, t = engine.live_block()
+            if t is None:
                 break
+            last = pcm
+            blocks += 1
+            assert blocks < 4000, "the engine renders although it is held up"
+        assert engine.underruns == 1 and not any(pcm) and engine.error is None
+        assert np.abs(np.frombuffer(last, dtype="<i2")[-2:]).max() <= 1, "the sound stops without a fade"
+        _until(lambda: engine.error is not None, 5.0, "a dry feed is not reported", engine.live_block)
+        report = engine.error
+        assert engine.underruns == 1, "one gap is counted more than once"
 
-    # Verify AudioClient contract methods exist
-    required_methods = [
-        "start", "stop", "set_genre", "set_bpm", "set_layer_volume",
-        "set_master", "set_muted", "set_pattern", "reset_patterns",
-        "trigger_fill", "send_event", "poll_telemetry",
-    ]
-    for m in required_methods:
-        assert hasattr(engine.AudioClient, m), f"AudioClient missing method {m!r}"
-    if not tested_direct:
-        print("  [note] AudioClient contract methods verified (no direct in-process mixer class tested)")
+        hold.clear()
+        back = first_sound(30.0)
+        assert engine.error is None, f"the sound is back and the engine still says: {engine.error}"
+        assert np.abs(np.frombuffer(back, dtype="<i2")[:2]).max() <= 1, "the sound comes back without a fade"
+        for _ in range(40):                     # ... and stays, read at the pace of a player
+            engine.live_block()
+            time.sleep(BLOCK / SR)
+        underruns = engine.underruns
+    finally:
+        hold.clear()
+        engine.close()
+    return {"underruns": underruns, "report": report, "blocks": blocks, "said": said}
+
+
+def _job_bad_samples() -> dict:
+    """Samples that are not numbers, first in a rendered bar and then in the master chain: every
+    block that leaves the engine is finite, and the music plays on."""
+    said: list[str] = []
+    engine_mod._log = said.append
+    engine = _engine("jungle", 1)
+    render = engine.renderer.render
+    bass, pad = STEMS.index("bass"), STEMS.index("pad")
+
+    def spoiled(plan):
+        pack = render(plan)
+        if plan.bar == 1:
+            pack.stems[bass, 0, 100:200] = np.nan
+            pack.stems[pad, 1, 300] = -np.inf
+        return pack
+
+    engine.renderer.render = spoiled
+    heard: list = []
+    try:
+        audio = [_play(engine, heard, lambda t: t.bar_index >= 5)]      # _play checks every block
+        assert len(said) == 2 and "bass" in said[0] and "pad" in said[1], said
+        assert max(t.bass_env for t in heard if t.bar_index >= 2) > 0.05, "the bass does not come back"
+
+        engine.desk.ride_db = float("nan")      # the master chain loses its footing
+        out, _ = engine.render_block()
+        assert not out.any() and engine.bad_blocks == 1 and len(said) == 3, (engine.bad_blocks, said)
+        count = len(heard)
+        audio.append(_play(engine, heard, lambda t: len(heard) >= count + 3 * SR // BLOCK))
+        assert engine.bad_blocks == 1 and len(said) == 3, said
+    finally:
+        engine.close()
+    quietest = min(_rms(x[:, i:i + SR]) for x in audio for i in range(0, x.shape[1] - SR, SR // 2))
+    assert _db(quietest) > -40.0, f"the music stops: one second at {_db(quietest):.1f} dBFS"
+    return {"bars": heard[-1].bar_index + 1, "said": said}
+
+
+def test_engine_faults() -> None:
+    # the desk by itself: a block with bad samples in it comes out as numbers, and so do the blocks after it
+    desk = Desk()
+    rng = np.random.default_rng(SEED)
+    good = (0.05 * rng.standard_normal((NSTEMS, 2, BLOCK))).astype(np.float32)
+    bad = good.copy()
+    bad[2, 0, 10], bad[4, 1, 20], bad[5, :, 30:40] = np.nan, np.inf, -np.inf
+    for stems in (good, bad, good, good):
+        mix, out = desk.process(stems)
+        assert np.isfinite(mix).all() and np.isfinite(out).all(), "the desk passes samples that are not numbers"
+    assert _db(_rms(out)) > -40.0, "the desk is silent after a block with bad samples"
+    desk.set_volume("pad", 0.3)
+    desk.ride_db = float("nan")
+    assert not np.isfinite(desk.process(good)[0]).all()
+    desk.reset()
+    mix, out = desk.process(good)
+    assert np.isfinite(mix).all() and _db(_rms(out)) > -40.0, "a desk that was reset does not play"
+    assert desk.target[STEMS.index("pad")] < desk.target[STEMS.index("bass")], "reset() moved the faders"
+
+    if not HAVE_FORK:
+        print("  [skip] live engine faults: this platform cannot fork", flush=True)
+        return
+    dry, spoiled = _farm([("underruns", _job_underruns, ()), ("bad samples", _job_bad_samples, ())], 2, 240.0)
+    said = dry["said"]
+    assert sum("underrun #" in line for line in said) == dry["underruns"] >= 1, said
+    assert "keep up" in dry["report"] and any("no sound" in line for line in said), (dry["report"], said)
+    assert any("sound is back" in line for line in said), said
+    _ok(f"underruns: a feed that runs dry after {dry['blocks']} blocks is counted once and logged, the last block "
+        f"fades out, the engine reports {dry['report']!r} and takes it back when the sound returns")
+    _ok(f"bad samples: NaN and infinity in two stems of a bar and in the master chain, {spoiled['bars']} bars "
+        f"without a bad or a silent second, the desk starts afresh once")
+
+
+# ----------------------------------------------------------------------------- levels
+
+def _steady(seconds: float, seed: int) -> np.ndarray:
+    """Blocks of stems with a steady noise in the drums and the bass."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * SR / BLOCK)
+    blocks = np.zeros((n, NSTEMS, 2, BLOCK), dtype=np.float32)
+    blocks[:, STEMS.index("breaks")] = 0.05 * rng.standard_normal((n, 2, BLOCK))
+    blocks[:, STEMS.index("bass")] = 0.5 * blocks[:, STEMS.index("breaks"), ::-1]
+    return blocks
+
+
+def _heard(desk: Desk, blocks, **marks) -> float:
+    """Play blocks through a desk; the loudness of the last two seconds, LUFS."""
+    power = [desk.loud.power(desk.process(stems, **marks)[0]) for stems in blocks]
+    return desk.loud.lufs(float(np.mean(power[-int(2.0 * SR / BLOCK):])))
+
+
+def _job_marks() -> dict:
+    """What the desk is told about every block of a set from its first drop, next to the bar's marks."""
+    engine = _engine("jungle", 1)
+    told, packs = [], []
+    process, block = engine.desk.process, engine._block
+
+    def listen(stems, **marks):
+        told.append(marks)
+        return process(stems, **marks)
+
+    def watch(r):
+        packs.append(r[2])
+        return block(r)
+
+    engine.desk.process, engine._block = listen, watch
+    try:
+        _play(engine, [], lambda t: t.bar_index >= 6)
+    finally:
+        engine.close()
+    assert len(told) == len(packs) > 0
+    for marks, pack in zip(told, packs):
+        m = pack.marks
+        assert marks == {"full": m.full, "lift": m.lift, "under": m.under}, (m.section, marks, m.full, m.lift, m.under)
+    return {"blocks": len(told), "full": sum(marks["full"] for marks in told), "ride": float(engine.desk.ride_db)}
+
+
+def test_levels() -> None:
+    target, span = Desk.TARGET_LUFS, Desk.RIDE_SPAN_DB
+    blocks = _steady(30.0, SEED)
+    taste = int(8.0 * SR / BLOCK)
+    natural = _heard(Desk(), blocks[:taste])
+
+    def at(lufs: float) -> tuple[np.ndarray, float]:
+        """The programme at about ``lufs``, and where it plays with the ride at rest."""
+        louder = blocks * np.float32(10.0 ** ((lufs - natural) / 20.0))
+        return louder, _heard(Desk(), louder[:taste])
+
+    # the ride listens in the fullest sections only, moves toward the target and stays inside its span
+    rides = []
+    for offset in (-2.0, 2.0, -9.0, 9.0):
+        programme, read = at(target + offset)
+        desk = Desk()
+        _heard(desk, programme)
+        assert desk.ride_db == 0.0, f"the ride moved by {desk.ride_db:+.2f} dB outside the fullest sections"
+        got = _heard(desk, programme, full=True)
+        assert abs(desk.ride_db) <= span + 1e-9 and (desk.ride_db > 0.0) == (read < target), (read, desk.ride_db)
+        if abs(target - read) < span - 0.5:
+            assert abs(got - target) < 0.5, f"a programme at {read:.1f} LUFS plays at {got:.1f} after 30 s"
+        else:
+            assert abs(abs(desk.ride_db) - span) < 1e-9, f"{read:.1f} LUFS: the ride stands at {desk.ride_db:+.2f} dB"
+        rides.append(desk.ride_db)
+    # neither the ride nor the make-up works against a fader the listener has pulled down
+    programme, read = at(target - 2.0)
+    for stem in ("breaks", "bass"):
+        desk = Desk()
+        desk.set_volume(stem, 0.2)
+        _heard(desk, programme, full=True)
+        assert desk.ride_db == 0.0, f"the ride works against the {stem} fader ({desk.ride_db:+.2f} dB)"
+        _heard(desk, programme, lift=2.0, under=1.0)
+        assert desk.ride_db == 0.0 and desk._lift == 1.0, f"the make-up works against the {stem} fader"
+
+    # a lighter section starts with half the make-up its marks allow; the desk then steers it to where
+    # the section is meant to sit, between nothing and all of it, and takes it back when the section ends
+    lift, under = 2.0, 1.0
+    made = []
+    for offset, want in ((-6.0, lift), (6.0, 0.0), (-under - 1.2, 1.2)):
+        programme, read = at(target + offset)
+        desk = Desk()
+        seen = []
+        for stems in programme:
+            desk.process(stems, lift=lift, under=under)
+            seen.append(desk._lift)
+        assert min(seen) >= 0.0 and max(seen) <= lift + 1e-9, (min(seen), max(seen))
+        assert abs(max(seen[: int(0.5 * SR / BLOCK)]) - 0.5 * lift) < 1e-6, "a section does not start at half its make-up"
+        assert np.abs(np.diff(seen)).max() <= Desk.LIFT_RATE_DB * BLOCK / SR + 1e-9, "the make-up moves in a step"
+        assert abs(desk._lift - want) < 0.3, f"a section at {read:.1f} LUFS, meant at {target - under:.1f}: {desk._lift:.2f} dB"
+        assert desk.ride_db == 0.0, "a lighter section moved the ride"
+        made.append(desk._lift)
+        for stems in programme[: int(1.0 * SR / BLOCK)]:
+            desk.process(stems)
+        assert desk._lift == 0.0, "the make-up outlives its section"
+    desk = Desk()
+    for junk in (float("nan"), float("inf"), -1.0):
+        mix, _ = desk.process(blocks[0], lift=junk, under=junk)
+        assert desk._lift == 0.0 and np.isfinite(mix).all(), junk
+
+    marks = _farm([("marks", _job_marks, ())], 1, 240.0)[0]
+    assert marks["full"] > 0 and marks["ride"] != 0.0, f"the ride heard nothing of a first drop: {marks}"
+    _ok("levels: the ride listens in the fullest sections only (" + " ".join(f"{x:+.1f}" for x in rides) + " dB for "
+        "programmes 2 and 9 dB off), a lighter section gets " + " ".join(f"{x:.1f}" for x in made) + f" dB of {lift:g} "
+        f"by how far it is from its place, neither works against a fader; the engine passes the marks of "
+        f"{marks['blocks']} blocks on to the desk")
+
+
+# ----------------------------------------------------------------------------- live client
+
+def _descendants(root: int) -> list[int]:
+    """Process ids below ``root``, read from /proc (none where there is no /proc)."""
+    parents = {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            parents[int(entry.name)] = int((entry / "stat").read_text().rpartition(")")[2].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+    found, level = [], [root]
+    while level:
+        level = [pid for pid, parent in parents.items() if parent in level]
+        found += level
+    return found
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def test_live_client() -> None:
+    if not HAVE_FORK:
+        print("  [skip] live client: this platform cannot fork an audio process", flush=True)
+        return
+    bindir = Path(_TMP.name) / "bin"
+    started, pcm_path = Path(_TMP.name) / "player.started", Path(_TMP.name) / "player.pcm"
+    bindir.mkdir()
+    player = bindir / "paplay"
+    player.write_text(PLAYER.format(python=sys.executable, started=str(started), pcm=str(pcm_path)))
+    player.chmod(0o755)
+
+    heard: list[tuple[float, Telemetry]] = []
+    family: list[int] = []
+    client = AudioClient(genre="jungle", variant=1, backend="paplay", seed=1)
+
+    def listen(seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            t = client.poll_telemetry()
+            assert client.error is None, f"the audio process reports: {client.error}"
+            if t is not None:
+                heard.append((time.monotonic(), t))
+            time.sleep(0.004)
+
+    path = os.environ.get("PATH")
+    os.environ["PATH"] = str(bindir)            # no real player can be found while the client runs
+    try:
+        begun = time.monotonic()
+        client.start()
+        while not heard:
+            assert time.monotonic() - begun < 90.0, "no telemetry 90 s after start()"
+            listen(0.05)
+        waited = time.monotonic() - begun
+        assert client.backend_name == "paplay", client.backend_name
+        audio = [p for p in multiprocessing.active_children() if p.name == "junglekit-audio"]
+        assert len(audio) == 1, audio
+
+        first = len(heard)
+        opened = time.monotonic()
+        listen(0.5)
+        tempo = heard[-1][1].bpm
+        client.set_genre("liquid", 2)
+        client.set_bpm(tempo + 4.0)
+        listen(1.5)
+        client.trigger_fill("fill")
+        client.send_event("next")
+        client.set_layer_volume("pad", 0.4)
+        listen(3.0)
+        client.set_muted(True)
+        listen(1.0)
+        closed = time.monotonic()
+
+        family = [audio[0].pid] + _descendants(audio[0].pid)
+        client.stop()
+        stopped = time.monotonic()
+    finally:
+        client.stop()
+        if path is None:
+            del os.environ["PATH"]
+        else:
+            os.environ["PATH"] = path
+
+    # the audio process, its bank workers and the player are gone
+    assert stopped - closed < 3.0, f"stop() took {stopped - closed:.1f} s"
+    assert client.poll_telemetry() is None
+    assert not [p for p in multiprocessing.active_children() if p.name == "junglekit-audio"]
+    starts = started.read_text().splitlines()
+    family += [int(line.split()[0]) for line in starts]
+    while any(map(_alive, family)) and time.monotonic() < stopped + 3.0:
+        time.sleep(0.05)
+    left = [pid for pid in family if _alive(pid)]
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    assert not left, f"stop() left processes behind: {left}"
+
+    # telemetry kept coming at the pace of the music and followed the controls
+    span = closed - opened
+    window = [t for _, t in heard[first:]]
+    rate = len(window) / span
+    assert rate >= 0.5 * SR / BLOCK, f"{rate:.1f} telemetry updates per second"
+    assert np.diff([at for at, _ in heard[first:]]).max() < 2.0, "telemetry paused for two seconds"
+    music = sum((b.cycle - a.cycle) * 240.0 / b.bpm for a, b in zip(window, window[1:]))
+    assert 0.6 * span <= music <= span + 1.0, f"{music:.1f} s of music in {span:.1f} s"
+    assert window[-1].bar_index >= window[0].bar_index + 2, (window[0].bar_index, window[-1].bar_index)
+    assert ("liquid", 2) in {(t.genre, t.genre_variant) for t in window}, "set_genre did not reach the telemetry"
+    assert max(t.bpm for t in window) >= tempo + 1.0, "set_bpm did not move the tempo"
+
+    # the player was started once, asked for the right format and fed in real time; mute silenced it
+    assert len(starts) == 1, starts
+    assert {"--raw", "--format=s16le", f"--rate={SR}", "--channels=2"} <= set(starts[0].split()), starts[0]
+    pcm = np.fromfile(pcm_path, dtype="<i2")
+    pcm = pcm[:pcm.size // 2 * 2].reshape(-1, 2)
+    assert 0.8 * (closed - begun - waited) * SR <= len(pcm) <= (stopped - begun + 0.5) * SR, len(pcm)
+    loudest = max(_rms(pcm[i:i + SR] / 32768.0) for i in range(0, len(pcm) - SR, SR // 2))
+    assert _db(loudest) > -40.0, f"the player was given silence ({_db(loudest):.1f} dBFS)"
+    assert np.abs(pcm[-SR // 4:]).max() <= 1, "set_muted(True) left more than dither in the stream"
+
+    log = (Path(os.environ["XDG_CACHE_HOME"]) / "junglekit" / "audio.log").read_text()
+    assert "Traceback" not in log, f"audio.log has a traceback:\n{log[-3000:]}"
+    _ok(f"live client (silent player): telemetry {waited:.1f} s after start() at {rate:.0f} per second, "
+        f"{music:.1f} s of music in {span:.1f} s, controls followed, mute silent, stop() in "
+        f"{stopped - closed:.2f} s with none of {len(set(family))} processes left, no traceback in audio.log "
+        f"({log.count('underrun #')} underruns)")
+
+
+def test_client_recovery() -> None:
+    """A player that gives up and an audio process that dies: the client says what happened, the
+    engine moves on to the next player, and ``start()`` brings the sound back."""
+    if not HAVE_FORK:
+        print("  [skip] client recovery: this platform cannot fork an audio process", flush=True)
+        return
+    bindir = Path(_TMP.name) / "bin_recovery"
+    quitter_started, started = Path(_TMP.name) / "quitter.started", Path(_TMP.name) / "second.started"
+    bindir.mkdir()
+    for name, text in (("paplay", QUITTER.format(python=sys.executable, started=str(quitter_started))),
+                       ("pw-cat", PLAYER.format(python=sys.executable, started=str(started),
+                                                pcm=str(Path(_TMP.name) / "second.pcm")))):
+        (bindir / name).write_text(text)
+        (bindir / name).chmod(0o755)
+
+    client = AudioClient(genre="jungle", variant=1, seed=1)     # any player, in the engine's own order
+    family: list[int] = []
+    said: list[str] = []
+
+    def sounding(seconds: float, what: str) -> float:
+        """Poll until telemetry arrives through the second player with no error standing."""
+        begun = time.monotonic()
+        while True:
+            t = client.poll_telemetry()
+            if client.error and client.error not in said:
+                said.append(client.error)
+            if t is not None and client.error is None and client.backend_name == "pw-cat":
+                return time.monotonic() - begun
+            assert time.monotonic() - begun < seconds, f"{what}: {client.status!r} through {client.backend_name!r}"
+            time.sleep(0.004)
+
+    path = os.environ.get("PATH")
+    os.environ["PATH"] = str(bindir)
+    try:
+        client.start()
+        first = sounding(90.0, "no sound through the second player")
+        assert client.status == "on"
+        audio = [p for p in multiprocessing.active_children() if p.name == "junglekit-audio"]
+        assert len(audio) == 1, audio
+        family += [audio[0].pid] + _descendants(audio[0].pid)
+
+        os.kill(audio[0].pid, signal.SIGKILL)
+        _until(lambda: client.error is not None, 5.0, "the client does not notice that its audio process died",
+               client.poll_telemetry)
+        lost = client.error
+        assert "audio process stopped" in lost and client.status == "error: " + lost, (lost, client.status)
+        assert client.poll_telemetry() is None and client.error == lost
+        assert not [p for p in multiprocessing.active_children() if p.name == "junglekit-audio"]
+
+        client.start()
+        assert client.error is None and client.status == "starting", (client.error, client.status)
+        again = sounding(90.0, "no sound after the audio process was started again")
+        audio = [p for p in multiprocessing.active_children() if p.name == "junglekit-audio"]
+        assert len(audio) == 1 and audio[0].pid not in family, audio
+        family += [audio[0].pid] + _descendants(audio[0].pid)
+        client.stop()
+        stopped = time.monotonic()
+    finally:
+        client.stop()
+        if path is None:
+            del os.environ["PATH"]
+        else:
+            os.environ["PATH"] = path
+
+    # each audio process tried the first player once and then played through the second
+    for log in (quitter_started, started):
+        starts = log.read_text().splitlines()
+        assert len(starts) == 2, (log.name, starts)
+        family += [int(line.split()[0]) for line in starts]
+    while any(map(_alive, family)) and time.monotonic() < stopped + 3.0:
+        time.sleep(0.05)
+    left = [pid for pid in family if _alive(pid)]
+    for pid in left:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    assert not left, f"processes left behind: {left}"
+    assert all("paplay" in text for text in said), said
+    _ok(f"client recovery: a player that quits is followed by the next one ({first:.1f} s to sound), a killed "
+        f"audio process shows as {lost!r}, start() brings sound back in {again:.1f} s, none of "
+        f"{len(set(family))} processes left")
 
 
 def main() -> int:
-    print("Running audio_check.py ...")
-    test_presets_registry()
-    test_render_all_genres_and_variants()
-    test_render_wav()
-    test_live_pattern_and_fill_controls()
+    print("Running audio_check.py ...", flush=True)
+    began = time.perf_counter()
+    times: list[str] = []
+
+    def timed(test, *args):
+        t0 = time.perf_counter()
+        try:
+            return test(*args)
+        finally:
+            times.append(f"{test.__name__.removeprefix('test_')} {time.perf_counter() - t0:.1f} s")
+
+    try:
+        timed(test_style_registry)
+        timed(test_bank)
+        timed(test_bank_workers)
+        timed(test_code_keys)
+        timed(test_client_surface)
+        timed(test_planning)
+        clip = timed(test_offline_engine)
+        timed(test_speed, clip)
+        timed(test_levels)
+        timed(test_engine_faults)
+        timed(test_live_client)
+        timed(test_client_recovery)
+    finally:
+        _TMP.cleanup()
+        cache = "a fresh sound cache" if _FRESH_BANK else "the sound cache of JUNGLEKIT_BANK_DIR"
+        print("  times: " + ", ".join(times))
+        print(f"  total run time: {time.perf_counter() - began:.1f} s with {cache}", flush=True)
     print("ALL audio_check TESTS PASSED")
     return 0
 

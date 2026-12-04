@@ -17,8 +17,8 @@ DEFAULTS = {
     "fps": 30,                      # 4 .. 60
     "render_mode": "ascii",         # "ascii" or "blocks" (hi-res half-block pixels)
     "start_scene": "",              # scene key; "" = resume last scene
-    "start_genre": "",              # genre key; "" = follow scene default / saved state
-    "genre_lock": False,            # keep current genre when switching scenes
+    "start_genre": "",              # style key; "" = follow scene default / saved state
+    "genre_lock": False,            # keep the current style when switching scenes
     "scene_cycle_minutes": 5.0,     # auto-cycle interval when autocycle is on (0 = never)
     "autocycle": False,
     "chattiness": 2,                # 0 silent .. 3 chatty
@@ -28,12 +28,10 @@ DEFAULTS = {
     "hud_seconds": 8.0,             # HUD auto-hides after this many idle seconds
     "brightness": 1.0,              # 0.1 .. 1.0
     "master_volume": 0.82,          # 0.0 .. 1.0
-    "bpm": 0.0,                     # 0 = genre default, or 60 .. 260
-    "osc_out": "",                  # optional "host:port" for SuperDirt /dirt/play output
-    "osc_in": 0,                    # optional UDP port to receive external /dirt/play messages
+    "bpm": 0.0,                     # 0 = follow the set, or a tempo to hold (the engine plays 120 .. 200)
 }
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 RENDER_MODES = ("ascii", "blocks")
 AUDIO_BACKENDS = ("auto", "aaudio", "paplay", "pw-cat", "pacat", "aplay", "sox", "ffplay", "mpv")
 GENRE_CHOICES = ("", "liquid", "jungle", "breakcore", "phonk", "atmospheric", "drill")
@@ -49,8 +47,7 @@ RANGES = {
     "chattiness": (0, 3),
     "brightness": (0.1, 1.0),
     "master_volume": (0.0, 1.0),
-    "bpm": (0.0, 260.0),
-    "osc_in": (0, 65535),
+    "bpm": (0.0, 240.0),
 }
 
 # Config keys that saved state overrides unless config.toml was edited afterwards
@@ -182,7 +179,6 @@ def clean_state(st):
     fields = {
         "volumes": lambda v: _each(v, unit, LAYER_KEYS),
         "variants": lambda v: _each(v, _int),
-        "genre_variants": lambda v: _each(v, _int),
         "_config_seen": lambda v: _each(v, _scalar, STATE_KEYS),
         "master": unit,
         "brightness": lambda v: _num(v, 0.1, 1.0),
@@ -193,9 +189,19 @@ def clean_state(st):
         "companion": _text,
         "scene": _text,
         "genre": lambda v: _choice(str(v).strip().lower(), GENRE_CHOICES[1:]),
+        "genre_variant": _int,
         "mode": lambda v: _choice(v, RENDER_MODES),
     }
     out = dict(st)
+    try:
+        version = _int(out.get("_v", 0))
+    except (TypeError, ValueError):
+        version = 0
+    if version < 2:
+        # From state version 2 on a stem fader is at unity gain at 0.8; faders saved
+        # with another law would unbalance the mix, so they start from the style's mix.
+        out.pop("volumes", None)
+        out.pop("levels", None)
     for k, fn in fields.items():
         if k in out:
             try:
@@ -270,8 +276,9 @@ human_name = ""               # what your companion calls you
 fps = 30                      # 4 .. 60
 render_mode = "ascii"         # "ascii" or "blocks" (hi-res half-block pixels)
 start_scene = ""              # "" = resume last scene, or rave/highway/jets/breakmatrix/canopy/skyline/reactor
-start_genre = ""              # "" = follow scene default, or liquid/jungle/breakcore/phonk/atmospheric/drill
-genre_lock = false            # keep current genre when switching scenes (toggle with l)
+start_genre = ""              # style: "" = follow the scene, or atmospheric/liquid/jungle/breakcore/phonk/drill
+                              # (breakcore is Drumfunk, phonk is Halftime, drill is Techstep)
+genre_lock = false            # keep the current style when switching scenes (toggle with l)
 autocycle = false             # auto-cycle scenes (toggle with a)
 scene_cycle_minutes = 5       # 0 = never switch scenes automatically
 chattiness = 2                # 0 silent, 1 quiet, 2 normal, 3 chatty
@@ -279,8 +286,6 @@ boot_sequence = true
 audio = true
 audio_backend = "auto"        # auto, aaudio, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
 master_volume = 0.82
-bpm = 0                       # 0 = use genre default BPM, or set 60 .. 260
+bpm = 0                       # 0 = follow the set, or a tempo to hold, 120 .. 200 (< > nudge, / releases)
 hud_seconds = 8
-# osc_out = "127.0.0.1:57120" # optional SuperDirt OSC /dirt/play mirror
-# osc_in = 0                  # optional UDP port to receive external Tidal /dirt/play
 """

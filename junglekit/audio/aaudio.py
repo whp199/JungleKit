@@ -16,7 +16,7 @@ import time
 
 import numpy as np
 
-from .dsp import BLOCK, SR
+from .core import BLOCK, SR
 
 # Constants from Android NDK <aaudio/AAudio.h>
 AAUDIO_OK = 0

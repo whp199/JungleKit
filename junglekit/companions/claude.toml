@@ -21,34 +21,33 @@ edge = "#a5503a"
 
 [lines]
 greeting = [
-  "Hello again, {human}. I'm {name}—the rational clock is ticking, the virtual breaks are rendered, and the room is live.",
-  "Good to see you. Pure procedural synthesis, TidalCycles pattern math, and truecolor ASCII—let's hear what emerges.",
-  "Welcome to JungleKit. Every drum hit, Rhodes chord, and cowbell you hear is computed from scratch in real time.",
-]
-boot = [
-  "Checking the rational pattern clock, break buffers, and audio pipeline.",
-  "Warming up the filters and calibrating the 16-band analyzer.",
+  "Hello again, {human}. I'm {name}—the studio is warm, the first track is on the deck, and the room is live.",
+  "Good to see you. Modelled drums, a composer that never repeats itself, and truecolor ASCII—let's hear what emerges.",
+  "Welcome to JungleKit. Every drum hit, Rhodes chord, and bell you hear is built from a model—there is not one sample in here.",
 ]
 idle = [
-  "Exact rational time means triplets, 5-tuplets, and 32nd-note snare rushes never drift apart by even a microsecond.",
+  "The drummer is a model too: his backbeats sit a few milliseconds behind the grid, his ghost notes drag a little, and no two hits sound alike.",
   "A great breakbeat lives in the tiny ghost notes between the kick and the snare.",
-  "Press [t] anytime to experiment with Tidal mini-notation—try `amen:0*2 [amen:4 amen:7]` or pipe `| rev`.",
-  "Notice how the audio process streams 16-band FFT and per-stem envelopes back to the visuals every few milliseconds.",
+  "Press [n] whenever you want the next track—the composer mixes it in over a few bars, the way a DJ would.",
+  "Notice how the audio process streams a 16-band spectrum and per-stem envelopes back to the visuals about 47 times a second.",
 ]
 talk = [
-  "TidalCycles treats rhythm as a pure function from a rational time arc to events. Simple idea, infinite grooves.",
-  "The virtual Amen break is synthesized once at startup with layered kicks, modal snare shells, and bus compression—then sliced like hardware.",
-  "If you run SuperDirt externally, pass `--osc-out 127.0.0.1:57120` to mirror JungleKit's live `/dirt/play` events over OSC.",
-  "Press [m] for the stem mixer, [b] for musical variants, or [space] to fire an immediate breakbeat fill.",
+  "The composer designs each track before it plays: a key, a chord loop, a hook, a break, an arrangement. Then it mixes it into the next one.",
+  "Each break starts as a modelled funk drummer on a modelled kit, is recorded to tape, pressed to vinyl, sampled, and pitched up—and only then sliced.",
+  "Every start plays a different set. Start with `--seed 7` and you get the same one each time; `--export-audio set.wav` writes one to disk.",
+  "Press [m] for the stem mixer, [b] to change the mood, or [space] to call a drop: one bar of build, then the crash.",
 ]
 mixer = [
-  "Balancing the stems is half the art—try nudging `grit` up on Phonk or `pad` up on Liquid D&B.",
-]
-editor = [
-  "Mini-notation supports `[subdivide]`, `<slowcat>`, `*fast`, `/slow`, `a(k,n)` Euclidean rhythms, and `| combinators`.",
+  "Balancing the stems is half the art—try a touch more Tops / Perc on Drumfunk, or lift the Pads on Atmospheric.",
 ]
 fill = [
-  "Firing a breakbeat fill—listen for the pitch-ramped slices locking back onto beat one.",
+  "Cued for the next bar—listen for how the drums turn the corner and land back on beat one.",
+]
+next = [
+  "Next track cued. The composer waits for the next eight-bar line and starts the mix there.",
+  "Mixing the next one in. Give it a few bars and the new title takes over the now-playing line.",
+  "On to the next track: a new key, new chords, a new break. Same set.",
+  "Skipping ahead. The track coming in was composed for this set and will not come round again.",
 ]
 quit = [
   "Closing the studio doors cleanly. Thanks for jamming, {human}.",
@@ -56,16 +55,16 @@ quit = [
 ]
 
 [lines.genre]
-liquid = ["Liquid D&B: rolling two-step percussion, lush 9th voicings, and a warm low-passed Reese bass."]
-jungle = ["Jungle: Akai-style pitch-spliced breaks, heavy 808 sub, and dub tape echo."]
-breakcore = ["Breakcore: micro-sliced breaks, distorted 909 gabber kicks, bitcrushing, and sudden silence."]
-phonk = ["Phonk: analog-ratio 1:1.4815 TR-808 cowbells, clipped 808 bass slides, and Memphis tape haze."]
-atmospheric = ["Atmospheric D&B: wide formant pads and airy breakbeats built for cruising altitude."]
-drill = ["Drill 'n' Bass: Euclidean polymeters, acid 303 resonance, and hyper-articulated Think chops."]
+liquid = ["Liquid: jazzy keys and extended chords over rolling breaks, with a warm, round sub underneath."]
+jungle = ["Jungle: busier, harder-chopped breaks, deep sub pressure, and misty pads behind it all."]
+breakcore = ["Drumfunk: the drummer takes the lead—intricate, live-sounding edits over sparse harmony."]
+phonk = ["Halftime: the snare moves to beat three, the breaks go slow-motion, and dub echoes fill the space."]
+atmospheric = ["Atmospheric: deep pads, bells, and breaks that float rather than push—built for cruising altitude."]
+drill = ["Techstep: a cold two-step, a reese bass growling underneath, and pads like city lights."]
 
 [lines.scene]
-rave = ["DJ Gemma-chan's booth—the platters literally spin at `break_speed` and reverse on negative slices."]
-highway = ["Midnight Highway Weave—every cowbell transient flashes the overhead lamps as you overtake traffic."]
+rave = ["DJ Gemma-chan's booth—the platters literally spin at `break_speed` and reverse whenever a slice plays backwards."]
+highway = ["Midnight Highway Weave—every note from the keys and bells flashes the overhead lamps as you overtake traffic."]
 jets = ["Supersonic Fighter Jets—afterburners tied to sub/kick pressure and cockpit HUD synced to the snare."]
 breakmatrix = ["Breakcore Slice Matrix—a direct window into which break slices and waveforms are firing right now."]
 canopy = ["Neon Jungle Canopy—rain particles tied to hi-hats, lightning to snares, and river ripples to the sub."]
