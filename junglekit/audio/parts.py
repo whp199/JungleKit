@@ -9,7 +9,7 @@ plan a few bars ahead to warm the sound bank and then plan the bar again for rea
 
     write_drums   chopped break (4-bar units: home, home', variant, fill), layer kick, snare layer
     write_tops    16th hats / shaker, ride, crashes, rim through the echo, hand percussion, top break
-    write_bass    2-bar bass tiles that restart on every chord
+    write_bass    2-bar bass tiles that restart on every chord (and run on under one chord per bar)
     write_pads    one sustained chord per chord of the progression (plus an airy upper layer)
     write_keys    hook / answer phrases, arpeggios, comping, slow top lines
     write_fx      atmosphere bed, risers, reverse cymbals, impacts, sub drops, small nature sounds
@@ -246,6 +246,74 @@ def _class_w(e: float, mood: str) -> dict:
 _TWO_STEP = ("b04", "b05", "b11", "b14", "s01", "s02", "s09")
 
 
+def _half_bar(c: dict, pbar: int) -> bool:
+    """Bar ``pbar`` of a chop has its full snare on beat 3 and none on beat 2: a half-time bar."""
+    r = c.get("result", "")[16 * pbar:16 * pbar + 16]
+    return r[8:9] == "S" and r[4:5] != "S"
+
+
+def _on_skeleton(c: dict) -> bool:
+    """Every bar of a chop plays its main kicks on 1 and the '&' of 3 and its full snares on 2 and 4, and nothing
+    else of either: the two-step the song book's patterns were written against (``harmony.DRUM_REF``)."""
+    r = c.get("result", "")
+    for b in range(int(c["bars"])):
+        bar = r[16 * b:16 * b + 16]
+        if [i for i, x in enumerate(bar) if x == "K"] != H.DRUM_REF["kick"] or \
+                [i for i, x in enumerate(bar) if x == "S"] != H.DRUM_REF["snare"]:
+            return False
+    return True
+
+
+def _plays_to_beat4(c: dict) -> bool:
+    """A one-bar fill that plays the break as it is up to beat 4: its last beat can follow any other bar."""
+    return c["bars"] == 1 and all(d == s and p == 0 and not r and rt == 1
+                                  for d, s, ln, p, r, g, rt in c["ev"] if d < 12)
+
+
+def _two_step_variant(c: dict) -> bool:
+    """A one-bar chop that keeps the two-step's kicks and snares and adds at most a kick pushing into beat 3."""
+    r = c.get("result", "")[:16]
+    k = {i for i, x in enumerate(r) if x == "K"}
+    return c["bars"] == 1 and [i for i, x in enumerate(r) if x == "S"] == H.DRUM_REF["snare"] and \
+        set(H.DRUM_REF["kick"]) <= k <= set(H.DRUM_REF["kick"]) | {6, 7}
+
+
+_HALF = frozenset(c["id"] for c in SB.CHOP_PATTERNS if all(_half_bar(c, b) for b in range(int(c["bars"]))))
+_SKELETON = frozenset(c["id"] for c in SB.CHOP_PATTERNS if _on_skeleton(c))
+_TWO_STEP_VARIANTS = frozenset(c["id"] for c in SB.CHOP_PATTERNS if _two_step_variant(c))
+_BEAT4 = frozenset(c["id"] for c in SB.CHOP_PATTERNS if "intro-light" not in c["tags"] and _plays_to_beat4(c))
+_TWO_STEP_KINDS = ("drums", "groove", "drop", "peak", "switch", "outro")    # sections that play the full break
+
+
+def _halftime(tr: Track, sec: Sec) -> bool:
+    """A half-time section of a half-time style (Halftime): it stays in half time, bar 3 and fills included."""
+    return tr.style.halftime >= 0.5 and "half-time" in sec.chops
+
+
+def _strict_two_step(tr: Track, sec: Sec) -> bool:
+    """A full-break section of the most two-step style (Techstep): its bars keep the kick and snare on the
+    skeleton (bar 3 may push a kick into beat 3), and the edits are left to the fills."""
+    return tr.style.two_step >= 0.7 and sec.kind in _TWO_STEP_KINDS and not _halftime(tr, sec)
+
+
+def _skeleton_cands(sec: Sec, mood: str, tr: Track, slots) -> list:
+    """Two-step chops for a Techstep bar, whatever the section's chop tags say."""
+    c = _candidates(sec, mood, tr, slots, extra=("basic", "shuffle"))
+    return [(w, x) for w, x in c if x["id"] in _SKELETON]
+
+
+def _half_fill(h: dict, hb: int, f: dict) -> dict:
+    """A fill in half time: bar ``hb`` of the half-time chop ``h`` up to beat 4, then the last beat of the fill
+    ``f`` (one that plays the plain break up to there), so the snare stays on beat 3."""
+    o = 16 * hb
+    head = [(d - o, s, min(ln, 12 - (d - o)), p, r, g, rt) for d, s, ln, p, r, g, rt in h["ev"] if o <= d < o + 12]
+    tail = [e for e in f["ev"] if e[0] >= 12]
+    tags = list(h["tags"]) + [t for t in f["tags"] if t not in h["tags"]]
+    return {"id": f"{h['id']}.{hb}+{f['id']}", "bars": 1, "tags": tags, "slots": list(f["slots"]),
+            "energy": f["energy"], "src_bars": 1, "ev": head + tail,
+            "result": h["result"][o:o + 12] + f["result"][12:16], "desc": f"{h['id']} with the last beat of {f['id']}"}
+
+
 def _pat_weight(c: dict, sec: Sec, cw: dict, mood: str, tr: Track, extra=()) -> float:
     tags = set(c["tags"]) & (set(sec.chops) | set(extra))
     if not tags:
@@ -304,6 +372,12 @@ def _home(tr: Track, sec: Sec, phrase: int, mood: str) -> dict | None:
         if {"intro-light", "half-time"} & set(sec.chops):
             slots.append("any")
         cands = _candidates(sec, mood, tr, slots)
+        if _strict_two_step(tr, sec):
+            # the home of a Techstep groove is the two-step itself, whatever the section's tags lean to
+            cands = [(w, c) for w, c in cands if c["id"] in _SKELETON] or _skeleton_cands(sec, mood, tr, slots) or cands
+        elif _halftime(tr, sec):
+            # a half-time home stays in half time in every bar (the gear change h06 is a visit, not a home)
+            cands = [(w, c) for w, c in cands if c["id"] in _HALF] or cands
         # rinse patterns are short visits (see _unit), never the home of a whole phrase
         calm = [(w, c) for w, c in cands if "rinse" not in c["tags"]] or cands
         if prev is not None:
@@ -338,10 +412,24 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
         nxt = tr.next_sec(sec)
         last_unit = (u + 1) * 4 >= sec.bars
         mi = {"focus": 0, "cruise": 1, "rave": 2}[mood]
-        # bars 5-8 of an 8-bar unit may move one class up or down
+        half = _halftime(tr, sec)
+        strict = _strict_two_step(tr, sec)
+        # bars 5-8 of an 8-bar unit may move one class up or down; a half-time section moves to another half-time
+        # figure, except that the last bars of a drop may double up into full time, and a Techstep groove moves
+        # to another two-step
         h = home
         rinse_bars = 0
-        if u % 2 == 1 and float(rng.random()) < (0.3, 0.5, 0.6)[mi]:
+        move = u % 2 == 1 and float(rng.random()) < (0.3, 0.5, 0.6)[mi]
+        if move and half and not (last_unit and sec.kind in ("drop", "peak")):
+            c = [(w, x) for w, x in _candidates(sec, mood, tr, ["body", "pair", "any"])
+                 if "half-time" in x["tags"] and x["id"] != home["id"]]
+            if c:
+                h = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+        elif move and strict and home["id"] in _SKELETON:
+            c = [(w, x) for w, x in _skeleton_cands(sec, mood, tr, ["body", "pair"]) if x["id"] != home["id"]]
+            if c:
+                h = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+        elif move:
             alt_tags = []
             cw = _class_w(sec.e, mood)
             for t in ("basic", "shuffle", "rinse"):
@@ -367,14 +455,23 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
         # H': one same-role slice swapped
         if not two and float(rng.random()) < (0.5, 0.7, 0.8)[mi]:
             bars[1] = (bars[1][0], bars[1][1], max(bars[1][2], 0.2), int(rng.integers(1 << 16)))
-        # B: bar-3 variant
+        # B: bar-3 variant (in half time another half-time figure, in a Techstep groove another two-step)
         did_b = False
         if float(rng.random()) < SB.PHRASE_RULES["p_bar3"][mood]:
-            extra = () if mood == "focus" else ("switch",)
-            c = _candidates(sec, mood, tr, ["bar3", "body_late"], extra=extra, light_ok=set())
-            c = [(w, x) for w, x in c if x["bars"] == 1]
+            edit = 0.6
+            if half and h["id"] in _HALF:
+                c = [(w, x) for w, x in _candidates(sec, mood, tr, ["body", "any"])
+                     if x["id"] in _HALF and x["bars"] == 1 and x["id"] != h["id"]]
+            elif strict and h["id"] in _SKELETON:
+                c = [(w, x) for w, x in _candidates(sec, mood, tr, ["body"], extra=("basic", "shuffle"))
+                     if x["id"] in _TWO_STEP_VARIANTS and x["id"] != h["id"]]
+            else:
+                extra = () if mood == "focus" else ("switch",)
+                c = _candidates(sec, mood, tr, ["bar3", "body_late"], extra=extra, light_ok=set())
+                c = [(w, x) for w, x in c if x["bars"] == 1]
             if c:
-                bars[2] = (wchoice(rng, [x for _, x in c], [w for w, _ in c]), 0, 0.6, None)
+                b3 = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+                bars[2] = (b3, 0, 0.25 if strict and b3["id"] in _SKELETON else edit, None)
                 did_b = True
         # F: fill, by position in the phrase
         bar_no = u * 4 + 4
@@ -384,9 +481,12 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
         p = EM["fill_prob"][mood][slot] * SB.curve(EM["fill_prob"]["energy_scale"], sec.e)
         if last_unit and not forced and nxt is not None and nxt.kind == "ambient":
             p = 0.0
+        # a fill over a half-time bar keeps the bar up to beat 4 and plays only the fill's last beat
+        half_fill = half and _half_bar(bars[3][0], bars[3][1])
         if last_unit and "snare_build" in sec.out:
             f14 = SB.CHOPS["f14_snare_build_two_bar"]
-            bars[2] = (f14, 0, 0.5, None)
+            if not half_fill:
+                bars[2] = (f14, 0, 0.5, None)
             bars[3] = (f14, 1, 1.0, None)
         elif forced or float(rng.random()) < p:
             if last_unit and "soft_fill" in sec.out and "fill" not in sec.out:
@@ -397,6 +497,14 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
                 c = [(w, x) for w, x in c if x["bars"] == 1 and ("intro-light" not in x["tags"] or "intro-light" in sec.chops)]
                 if falling:
                     c = [(w, x) for w, x in c if x["id"] in _FALLING] or [(1.0, SB.CHOPS[i]) for i in _FALLING[:2]]
+            if half_fill:
+                c = [(w, x) for w, x in c if x["id"] in _BEAT4]
+                if c:
+                    f = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+                    bars[3] = (_half_fill(bars[3][0], bars[3][1], f), 0, 1.0, None)
+                    if did_b and int(SB.PHRASE_RULES["max_consecutive_edit_bars"][mood]) < 2:
+                        bars[2] = (h, 0, 0.0, None)
+                return bars
             pair = None
             if slot in ("end8", "end16") and not falling and float(rng.random()) < (0.1, 0.22, 0.3)[mi]:
                 pc = _candidates(sec, mood, tr, ["end_pair8" if slot == "end8" else "end_pair16"],
@@ -462,8 +570,12 @@ def chop_bar(ctx: Ctx):
                             extra=("fill", "roll", "stutter", "switch"), exclude=("f14_snare_build_two_bar",),
                             light_ok=set())
             c = [(w, x) for w, x in c if x["bars"] == 1]
+            half = _halftime(tr, sec) and _half_bar(pat, pbar)
+            if half:
+                c = [(w, x) for w, x in c if x["id"] in _BEAT4]
             if c:
-                pat, pbar, edit, swap = wchoice(rng, [x for _, x in c], [w for w, _ in c]), 0, 1.0, None
+                f = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+                pat, pbar, edit, swap = (_half_fill(pat, pbar, f) if half else f), 0, 1.0, None
         else:
             pat, pbar, edit, swap = SB.CHOPS["f14_snare_build_two_bar"], 1, 1.0, None
     return pat, pbar, edit, swap
@@ -523,8 +635,11 @@ def write_drums(ctx: Ctx) -> None:
     ghost_p = (0.25, 0.18, 0.10)[mi]
     rng = ctx.rng("drums", ctx.local)
     kick_on = sec.on["kick"]
-    kick_lv = G["kick"] * (1.0 if kick_on >= 1.0 else 0.5) * _trim("kick", e)
+    # a section that holds the layer kick back ("h") takes 2 dB off it, as "h" does to the break: the bass under it
+    # plays on at full, and 6 dB down the layer would sit 12-16 dB under the bass in 30-90 Hz, where it is the weight
+    kick_lv = G["kick"] * (1.0 if kick_on >= 1.0 else db(-2.0)) * _trim("kick", e)
     snare_on = e >= 0.5 and on >= 1.0
+    backbeat = (8,) if _half_bar(pat, pbar) else (4, 12)     # where this bar's full snare lands: beat 3 in half time
     build = ctx.devs.get("snare_build", 0)
     tape = ctx.devs.get("tape_stop", 0) == 1
     stretch = {(f["step"], f["src"]): f for f in pat.get("fx", ()) if f.get("type") == "timestretch"}
@@ -532,6 +647,9 @@ def write_drums(ctx: Ctx) -> None:
     m = ctx.marks
     fit = tempo_fit(tr.brk, ctx.bpm)
     hat_slot = next((i for i in range(32) if roles[i] == "H"), None)
+    # a Techstep two-step plays the skeleton's kicks and snares and no others: a slice that would bring one of the
+    # break's other main kicks or full snares in its tail stops just before it
+    tight = _strict_two_step(tr, sec) and pat["id"] in _SKELETON
     for (st, t, ln, pitch, rev, gain, rt), (_s0, src0, *_r) in zip(mapped, ev_all):
         if not (pbar * 16 <= st < pbar * 16 + 16):
             continue
@@ -541,6 +659,10 @@ def write_drums(ctx: Ctx) -> None:
         role0 = roles[t]
         if role0 == "g" and ln == 1 and hat_slot is not None and float(rng.random()) < ghost_p:
             t, role0 = hat_slot, "H"                       # ghost drop-out: the plain hat instead
+        if tight and not rev and int(rt) <= 1:
+            ln = next((j for j in range(1, min(ln, len(roles) - t))
+                       if (roles[t + j] == "K" and step + j not in H.DRUM_REF["kick"])
+                       or (roles[t + j] == "S" and step + j not in H.DRUM_REF["snare"])), ln)
         slot = base + t
         rate = 2.0 ** ((pitch + sec_pitch) / 12.0)
         src_s = (info.starts[min(64, slot + ln)] - info.starts[slot]) / SR
@@ -586,12 +708,12 @@ def write_drums(ctx: Ctx) -> None:
                     ctx.add("kick", beat, spec("machines:kick", **kw), kick_lv, nudge=nud)
                     ctx.duck.append((beat, 1.0))
                     last_kick = step
-                elif role0 == "S" and (build or (snare_on and step in (4, 12))):
+                elif role0 == "S" and (build or (snare_on and step in backbeat)):
                     lv = G["snare"] * _trim("breaks", e)
                     if build:
                         lo, hi = SB.TRANSITIONS["snare_build"]["auto"]["snare_layer_db"][f"-{build}"]
                         lv = G["snare"] * db(lo + (hi - lo) * step / 16.0 + 8.0)
-                    throw = (ctx.sb % 4 == 3 and step == 12 and float(rng.random()) < (0.4, 0.4, 0.3)[mi])
+                    throw = (ctx.sb % 4 == 3 and step == backbeat[-1] and float(rng.random()) < (0.4, 0.4, 0.3)[mi])
                     ctx.add("breaks", beat, _snare_layer(tr, 0.9), lv, nudge=nud,
                             space=min(0.9, send * (4.5 if throw else 2.0)))
     if tape:
@@ -618,6 +740,7 @@ def _snare_layer(tr: Track, vel: float) -> Spec:
 
 _GARNISH = {g["id"]: g for g in SB.GARNISH}
 _RIDE_WASH = "5.4.5.4.5.4.5.4."      # soft ride eighths, no bell: more wash than stick
+_RIDE_CUT = 0.25                     # s a ride stroke sounds under the bass: its stick and ping, then away
 
 
 def _perc_spec(tr: Track, inst: str, digit: int, k: int = 0, hi: bool = True, take: int = 0) -> Spec | None:
@@ -671,9 +794,17 @@ def _perc_spec(tr: Track, inst: str, digit: int, k: int = 0, hi: bool = True, ta
     return None
 
 
+def _release(ring: float) -> dict:
+    """Event arguments that let a sound go after ``ring`` seconds, the last 60 % of them a fade, as a sampler's
+    release does (0: it sounds to its end)."""
+    return {"dur": ring, "fade_out": 0.6 * ring} if ring > 0.0 else {}
+
+
 def _pattern(ctx: Ctx, inst: str, pat: str, bar: int, gain: float, pan: float, *, human: bool, swing: float = 0.0,
-             space: float = 0.0, echo: float = 0.0, hi: bool = True, keep=None, tag: str = "") -> int:
-    """Lay one bar of a digit pattern ('.' = rest) on the tops bus; returns the number of hits."""
+             space: float = 0.0, echo: float = 0.0, hi: bool = True, keep=None, tag: str = "",
+             ring: float = 0.0) -> int:
+    """Lay one bar of a digit pattern ('.' = rest) on the tops bus; returns the number of hits.  ``ring``: seconds
+    each hit sounds before it is let go (see ``_release``)."""
     n = len(pat)
     off = (bar * 16) % n if n > 16 else 0
     rng = ctx.rng("perc", tag or inst, ctx.local, hi)
@@ -693,7 +824,7 @@ def _pattern(ctx: Ctx, inst: str, pat: str, bar: int, gain: float, pan: float, *
             g *= db(float(rng.normal(0.0, 1.2)))
         if s == 0:
             nud = max(0.0, nud)
-        ctx.add("grit", s / 4.0, sp, g, pan=pan, nudge=nud, space=space, echo=echo)
+        ctx.add("grit", s / 4.0, sp, g, pan=pan, nudge=nud, space=space, echo=echo, **_release(ring))
         if ctx.marks is not None and inst in ("shaker", "tamb", "hat909", "hat808", "ride", "ride909", "open_hat909"):
             ctx.marks.hats.append((s / 4.0, 0.25 + 0.05 * d))
         count += 1
@@ -760,9 +891,12 @@ def write_tops(ctx: Ctx) -> None:
                      space=sp_send, keep=keep)
             if ctx.sb % 4 == 3 and d >= 0.5 and float(ctx.rng("ohturn", ctx.local).random()) < (0.3, 0.5, 0.6)[mi]:
                 sp = _perc_spec(tr, "open_hat909" if hat.startswith("hat") else "ride", 7, 14, take=ctx.local)
-                ctx.add("grit", 3.5, sp, G["hat"] * lvl * 1.3, pan=0.4 * side, space=sp_send * 2.0)
+                ring = _RIDE_CUT if not hat.startswith("hat") and sec.on["bass"] > 0.0 else 0.0
+                ctx.add("grit", 3.5, sp, G["hat"] * lvl * 1.3, pan=0.4 * side, space=sp_send * 2.0, **_release(ring))
         # ride: a soft wash under every full-level break (it is what keeps the top end from closing between the
-        # hits), and the drop's own figure where the energy is there
+        # hits), and the drop's own figure where the energy is there.  Under the bass the strokes are let go after
+        # _RIDE_CUT, as a sampler's release cuts a ride: a ride rings for seconds and every stroke of a figure
+        # would pile onto the ring of the ones before, a wash that fills the top end between the hits of the break
         if drums and sec.on["breaks"] >= 1.0 and e >= 0.3:
             ride = tr.perc.get("ride", "ride")
             if sec.kind in ("drop", "peak", "switch", "groove") and e >= EM["ride_on_energy"][ctx.mood]:
@@ -771,7 +905,7 @@ def write_tops(ctx: Ctx) -> None:
             else:
                 pat, soft = _RIDE_WASH, 0.7
             _pattern(ctx, ride, pat, ctx.sb, G["ride"] * lvl * soft, -0.4 * side, human=ride == "ride",
-                     space=db(-18.0) * (0.6 + 0.8 * tr.style.space))
+                     space=db(-18.0) * (0.6 + 0.8 * tr.style.space), ring=_RIDE_CUT if sec.on["bass"] > 0.0 else 0.0)
         # garnish
         for name in garnish_set(tr, sec, ctx.sb, ctx.mood):
             if name == "rim":
@@ -851,7 +985,10 @@ def bass_pattern(tr: Track, sec: Sec, sb: int) -> dict | None:
 
 
 def _bass_tile(ctx: Ctx, harm, start_sb: int):
-    """Notes of the bass tile that starts at section bar ``start_sb`` -> (notes, bars, patch, pattern)."""
+    """Notes of the bass tile that starts at section bar ``start_sb`` -> (notes, bars, patch, pattern).
+    A tile restarts the 2-bar pattern on a chord of two bars or more. Under one chord per bar the pattern runs on
+    across the chords instead, each bar on its own chord: restarted on every chord, its second bar would never
+    sound and the line would play one bar over and over."""
     tr, sec = ctx.tr, ctx.sec
 
     def make():
@@ -860,6 +997,9 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
             return None
         i, bic, cb = harm.at(start_sb)
         nb = max(1, min(2 - (bic % 2), cb - bic, sec.bars - start_sb))
+        pbar = bic % 2                                   # which bar of the pattern this tile begins with
+        if cb == 1 and any(n[0] >= 16 for n in pat["notes"]):
+            pbar = start_sb % 2                          # (a pattern whose notes all start in its first bar keeps it)
         lv = max(1, min(4, sec.level))
         p_lock = H.BASS_RULES["root_lock_p_by_energy"][lv]
         if sec.role in ("intro", "outro", "breakdown"):
@@ -871,7 +1011,7 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
         use = H.root_lock(pat) if locked else pat
         root, quality = harm.written[i]
         notes = H.bass_to_midi(use, harm.key_pc, root, quality, harm.bass_roots[i], harm.mode, tr.sub_low)
-        first = (bic % 2) * 16
+        first = pbar * 16
         out = []
         for st, ln, midi, slide, vel in notes:
             if not (first <= st < first + nb * 16):
@@ -1457,6 +1597,14 @@ _NATURE = {
 # beds whose top end is steady, and the gain that puts their 5-10 kHz band at the same level
 _SURFACE = {"rain": 0.25, "surf": 0.33, "vinyl": 0.35, "hiss": 0.13}
 
+# The one-shots that mark the big moments (impacts, risers, sub drops) come in takes, so that the set does not
+# hit the same sample at every drop: a track steps through _SHOT_TAKES of them, one shot after the other, and
+# the tracks of a set take turns on _SHOT_SETS sets of them. A take then comes back only after others, across a
+# hand-over too, where the shots of the two tracks meet, and past a track that has no such shot (with two sets,
+# five to nine shots in a hundred would follow one of the same take).
+_SHOT_TAKES = 4
+_SHOT_SETS = 3
+
 
 def _long_low_note(ctx: Ctx) -> bool:
     """Does the bass line open this bar with a long low note? (A sub drop on top of it would swell the
@@ -1527,12 +1675,27 @@ def write_fx(ctx: Ctx) -> None:
         return
     d = ctx.devs
     tune = float((tr.tonic % 12) * 100)
+
+    def take(kind: str, land: int) -> int:
+        """The take of a shot that lands on bar ``land`` of the track: in this track's set, the one after the
+        take of the place before it where such a shot can land (the plan is drawn bar by bar from the track
+        alone, so it counts these places, not the shots heard)."""
+        drops = {c for c, k in tr.cue_in if k == "drop"}
+        if kind == "impact":
+            at = {s.start for p, s in zip(tr.secs, tr.secs[1:]) if "impact" in p.out} | drops | {c + 16 for c in drops}
+        elif kind == "sub_drop":
+            at = {s.start for p, s in zip(tr.secs, tr.secs[1:]) if "sub_drop" in p.out} | {c for c, _k in tr.cue_in}
+        else:
+            at = {s.end for s in tr.secs if {"riser_4", "riser_8"} & set(s.out)} | {c for c, _k in tr.cue_out} | drops
+        n = sum(1 for b in at if b < land)
+        return _SHOT_TAKES * (tr.index % _SHOT_SETS) + (tr.seed + tr.index // _SHOT_SETS + n) % _SHOT_TAKES
+
     for name, n_bars in (("riser_4", 4), ("riser_8", 8)):
         r = d.get(name, 0)
         if r and (r == n_bars or (ctx.sb == 0 and r < n_bars) or (ctx.entry and r < n_bars)):
             dur = r * bar_s
             kind = "tone_riser" if (tr.index + sec.index) % 3 == 0 else "riser"
-            sp = spec("sfx:shot", kind=kind, dur=round(dur, 3), seed=tr.seed % 5, tune=tune)
+            sp = spec("sfx:shot", kind=kind, dur=round(dur, 3), seed=take("riser", ctx.local + r), tune=tune)
             ctx.add("fx", 0.0, sp, G["riser"] * (1.0 if name == "riser_8" else 0.85), space=sp_long * 0.5)
             if m is not None:
                 m.fx.append((0.0, 0.5))
@@ -1553,12 +1716,17 @@ def write_fx(ctx: Ctx) -> None:
             ctx.add("fx", 3.0, bsp, G["break"] * 0.5, offset=info.starts[t] / SR,
                     dur=min(2 * ctx.step_s, (info.starts[t + 2] - info.starts[t]) / SR), echo=1.0, space=0.2)
     if "impact" in ctx.land and EM["moods"][ctx.mood]["impacts"]:
-        sp = spec("sfx:shot", kind="impact", dur=2.0, seed=tr.seed % 3, tune=tune)
+        sp = spec("sfx:shot", kind="impact", dur=2.0, seed=take("impact", ctx.local), tune=tune)
         ctx.add("fx", 0.0, sp, G["impact"], space=0.25)
         if m is not None:
             m.fx.append((0.0, 1.0))
     if "sub_drop" in ctx.land and sec.on["bass"] > 0.0 and not _long_low_note(ctx):
-        sp = spec("sfx:shot", kind="subdrop", dur=round(min(2.5, bar_s), 3), seed=0, tune=tune)
+        # a sine has nothing else to vary: the takes of a sub drop start higher or lower (18 to 25 semitones
+        # above the note they land on, 93 to 138 Hz in C) and are driven a little harder or softer
+        k = take("sub_drop", ctx.local)
+        mc = {"motion": round(0.32 + 0.1 * (k % _SHOT_TAKES) + 0.03 * (k // _SHOT_TAKES), 2),
+              "drive": round(0.4 + 0.1 * (k // _SHOT_TAKES), 2)}
+        sp = spec("sfx:shot", kind="subdrop", dur=round(min(2.5, bar_s), 3), seed=0, tune=tune, macro=mc)
         ctx.add("fx", 0.0, sp, G["subdrop"])
         if m is not None:
             m.fx.append((0.0, 0.8))

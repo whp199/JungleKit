@@ -70,10 +70,12 @@ The studio
     only, pans within +-0.36, arrival 2.1-5.4 ms after the close mics, a floor reflection at
     +4.1 ms / -7 dB, the ceiling at +6.4 ms / -9 dB and four wall reflections at 8-23 ms /
     -11 .. -16 dB, low-passed at 6.5 kHz) and a room pair (``fx.reverb_ir``: RT60 0.24-0.46 s
-    times 0.7 + 0.6 * room, 90 Hz - 11 kHz, bright, width 0.6, -13 .. -7 dB at ``room`` = 0.5
-    and proportional to ``room``: a small live room that is heard between the hits).  The
-    pair's left and right are independent noise, and at the kick's and the snare's body that
-    noise leans 1-3 dB to one side in some draws and not in others, on every hit of the break.
+    times 0.7 + 0.6 * room, 90 Hz - 11 kHz, bright, width 0.6, its side 4 dB down above 3 kHz,
+    -13 .. -7 dB at ``room`` = 0.5 and proportional to ``room``: a small live room that is heard
+    between the hits).  The pair's left and right are independent noise.  Above 3 kHz, where the
+    room makes nearly all of a break's side, that noise would spread the hiss and sizzle between
+    the hits out to the sides (``_ROOM_TOP``); at the kick's and the snare's body it leans 1-3 dB
+    to one side in some draws and not in others, on every hit of the break.
     The break is recorded with the session's draw or with one of six versions of it whose side
     lags its mid by 1-6 ms (``_shifted``): they have the room's width and colour, but their side
     meets the side of the direct sound another way, which moves where a single hit leans and,
@@ -81,16 +83,15 @@ The studio
     out nearest the middle after the master desk, by an estimate from up to three hits of each
     drum played at 168 BPM (``_room_draw``), the session's own unless another one is better by
     ``_DRAW_KEEP``, and never one whose side the estimate puts more than 1 dB from the own
-    version's in a third octave from 100 to 250 Hz or 0.2 dB in all (over 35 other breaks
-    the versions this lets through measure within 1.1 and 0.36 dB).  The estimate reads the
-    dry buses as a build at 168 BPM lays them out, so the tempo the break is played at does
-    not change the choice.  The styles play at 156-174 BPM; held far from 168 a break keeps
-    less of what the choice gains.  Over 12 breaks the mean of the largest of the three
-    leans goes from 0.44 dB with the own version to 0.32 at 168 BPM (0.24 with the best
-    version allowed), from 0.48 to 0.42 at 125 BPM (0.23) and from 0.46 to 0.35 at 200 BPM
-    (0.29).  Mic voicings: kick mic +2.5 dB at 75 Hz, -4.5 dB at 380 Hz,
-    low-pass 9 kHz; snare mic high-pass 95 Hz, +2 dB at 200 Hz, +2.5 dB at 700 Hz, +1.5 dB at
-    5.2 kHz; overheads high-pass 110 Hz and a shelf of -3 .. +2 dB above 8 kHz (``bright``).
+    version's in a third octave from 100 to 250 Hz or 0.3 dB between 100 Hz and 10 kHz (the
+    estimate follows the measured change to 0.2-0.5 dB rms per third octave and 0.14 dB rms
+    between 100 Hz and 10 kHz, so a version let through can measure about that much further
+    out).  The estimate reads the dry buses as a build at 168 BPM lays them out, so the tempo
+    the break is played at does not change the choice.  The styles play at 156-174 BPM; held
+    far from 168 a break keeps less of what the choice gains.  Mic voicings: kick mic +2.5 dB
+    at 75 Hz, -4.5 dB at 380 Hz, low-pass 9 kHz; snare mic high-pass 95 Hz, +2 dB at 200 Hz,
+    +2.5 dB at 700 Hz, +1.5 dB at 5.2 kHz; overheads high-pass 110 Hz and a shelf of -3 .. +2 dB
+    above 8 kHz (``bright``).
     The long bright tail of a break snare is the kit's own: its wires and its ringing head,
     pitched up.  Here the wires only buzz sympathetically (band-limited noise 1.2-7.5 kHz,
     strongest at 3.8 kHz) under kick and tom hits: they follow the 60-250 Hz band of those
@@ -147,7 +148,8 @@ CPU
     per ride or crash stroke, 2-12 ms per drum stroke, about 1.2 s for the recording chain, of
     which about 0.12 s goes to choosing the room pair's version and, at any tempo but 168 BPM,
     0.01-0.08 s to laying out the dry buses a second time for it, 0.3 s per pass of the mastering
-    servo, at most three passes).
+    servo, at most three passes).  At such a tempo the strokes' audio is kept for that second
+    layout until the version is chosen: up to about 30 MB more for a ride break.
     Should the cymbals of a break ever cost more than ``_METAL_MS`` the softest-to-loudest
     neighbours share renders (``_pool``); with the present kit that never happens.
 """
@@ -173,13 +175,15 @@ _SHIFT = 0.001                # s by which the side of each further version lags
 # is about as likely to sit further out as nearer in
 _DRAW_KEEP = 0.2
 # dB by which the side of a version may differ from the session's own after the desk, by the estimate in _room_draw,
-# per third octave from 100 to 250 Hz and in all: the side of the direct sound and the later side of the room add
-# differently in each version, so a version can make a break wider or narrower than its room.  The estimate comes
-# from the excerpts around the kicks and snares and follows the change of the whole loop to 0.2-0.5 dB rms per third
-# octave and 0.14 dB in all (reading it about 0.07 dB low): over 35 other breaks the versions these let through
-# measure within 1.1 dB of the own room's side per third octave and 0.36 dB in all
+# per third octave from 100 to 250 Hz and between 100 Hz and 10 kHz: the side of the direct sound and the later side
+# of the room add differently in each version, so a version can make a break wider or narrower than its room.  The
+# estimate comes from the excerpts around the kicks and snares and follows the change of the whole loop to 0.2-0.5 dB
+# rms per third octave and 0.14 dB rms between 100 Hz and 10 kHz (reading it about 0.07 dB low), so a version let
+# through can measure about that much further from the own room's side than these bounds.  A tighter bound between
+# 100 Hz and 10 kHz turns away versions that measure within a few tenths of a dB of the own room's side, and with
+# them, often, the version that would sit nearest the middle
 _WIDE_LOW = 1.0
-_WIDE_ALL = 0.2
+_WIDE_ALL = 0.3
 _REF_BPM = 168.0              # the tempo at which the versions are judged, whatever the break is played at
 _TAU = 2.0 * math.pi
 
@@ -389,11 +393,17 @@ _EQ_KICK = [("hp", 32.0, 0.7), ("peak", 75.0, 2.5, 1.0), ("peak", 380.0, -4.5, 1
             ("lp", 9000.0, 0.7)]
 _EQ_SNARE = [("hp", 95.0, 0.7), ("peak", 200.0, 2.0, 0.9), ("peak", 700.0, 2.5, 0.8), ("peak", 5200.0, 1.5, 0.8),
              ("lp", 13000.0, 0.7)]
-# What the master desk (render.Desk) does to everything on its way out: an EQ, and on the side alone a
-# shelf at 3 kHz and a high-pass at 75 Hz, whose phase turns the side against the mid in the low mids.
+# What the master desk (render.Desk) does to everything on its way out: an EQ, and on the side alone a shelf
+# and two dips that take the top of the image in and a high-pass at 75 Hz, whose phase turns the side against the
+# mid in the low mids.
 # A break's version of its room is chosen by how its kick, its snare and its loop sit after these (see _room_draw).
-_MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("hs", 11000.0, 3.5)]
-_MASTER_SIDE = [("hs", 3000.0, -1.5), ("hp", 75.0, 0.7071)]
+_MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5)]
+_MASTER_SIDE = [("hs", 3000.0, -2.25), ("peak", 3500.0, -2.0, 2.0), ("peak", 7000.0, -0.5, 1.4), ("hp", 75.0, 0.7071)]
+# The side of the room pair above 3 kHz.  Its left and right are independent noise, about as wide at 5-8 kHz as at
+# 1 kHz, and the room makes nearly all of a break's side above 2 kHz (the overheads' pans add a few tenths of a dB):
+# left open, the hiss and sizzle between the hits spread out to the sides and the snap of the drums loses its middle.
+# Shelved, the room keeps its colour and its decay in the middle and its width below 2 kHz.
+_ROOM_TOP = [("hs", 3000.0, -4.0)]
 # overhead reflections: (ms after the direct sound, dB, left gain, right gain)
 _TAPS = ((4.1, -7.0, 1.0, 1.0), (6.4, -9.0, 1.0, 1.0), (8.3, -11.0, 1.0, 0.55), (11.7, -12.5, 0.5, 1.0),
          (16.9, -14.0, 0.9, 0.4), (23.3, -16.0, 0.45, 0.85))
@@ -1020,6 +1030,13 @@ def _record(bus: np.ndarray, used: list, st: dict) -> np.ndarray:
     return out
 
 
+def _narrowed(ir: np.ndarray) -> np.ndarray:
+    """The room pair ``ir`` (2, n) with its side shelved by ``_ROOM_TOP`` (the mid as it was)."""
+    mid, side = 0.5 * (ir[0] + ir[1]), 0.5 * (ir[0] - ir[1])
+    side = filt.eq(side, _ROOM_TOP, tail=0.0)
+    return np.stack([mid + side, mid - side])
+
+
 def _shifted(ir: np.ndarray) -> list:
     """The room pair ``ir`` (2, n) and ``_DRAWS`` - 1 versions of it whose side lags its mid by ``_SHIFT``,
     twice that, and so on: the mid and the side keep their energy in every band, so every version has the room's
@@ -1071,11 +1088,11 @@ def _room_draw(bus: np.ndarray, n_loop: int, used: list, st: dict, irs: list, sp
     Lean: L-R level of the hit (100 ms of a kick, 60 ms of a snare) between 100 Hz and 10 kHz, averaged over
     the probes of each drum.  Balance: L-R level of the excerpts in that band after the desk, each probe
     weighted by how much of its drum the break holds.  Width: the energy of the excerpts' side after the
-    desk, weighted the same way, per third octave from 100 to 250 Hz and in all; a version whose side
-    differs from the own version's by more than ``_WIDE_LOW`` in one of those bands or by more than
-    ``_WIDE_ALL`` in all is not taken.  Of the others, the version whose largest of |kick lean|, |snare
-    lean| and |balance| is the smallest wins, but the session keeps its own unless another one is better
-    by ``_DRAW_KEEP``."""
+    desk, weighted the same way, per third octave from 100 to 250 Hz and between 100 Hz and 10 kHz; a
+    version whose side differs from the own version's by more than ``_WIDE_LOW`` in one of those bands or
+    by more than ``_WIDE_ALL`` between 100 Hz and 10 kHz is not taken.  Of the others, the version whose
+    largest of |kick lean|, |snare lean| and |balance| is the smallest wins, but the session keeps its own
+    unless another one is better by ``_DRAW_KEEP``."""
     if len(irs) < 2 or not probes:
         return 0
     back = int(0.3 * SR)                    # what still rings into the hit
@@ -1138,7 +1155,7 @@ def _room_draw(bus: np.ndarray, n_loop: int, used: list, st: dict, irs: list, sp
 
 
 # ----------------------------------------------------------------------------------------------
-# loudness (BS.1770 integrated, the measure the calibration sheet uses)
+# loudness (BS.1770 integrated)
 # ----------------------------------------------------------------------------------------------
 
 _KW: dict[int, np.ndarray] = {}           # immutable K-weighting tables per block length
@@ -1398,15 +1415,17 @@ def _render(name, bpm, seed, take, color, crush, room):
         "last": [("peak", 2450.0, -3.5, 1.5), ("peak", 10000.0, float(g.get("air", 0.0)), 1.2), ("lp", 13500.0, 0.9)],
     }
     # the room pair: the session's own and, only when the room microphones are up, its versions with a later side
-    ir = np.asarray(fx.reverb_ir(t60=rt60 * (0.7 + 0.6 * room), predelay=0.006, bright=0.65, bass_mult=1.3,
-                                 er_level_db=-3.0, er_span=0.03, er_count=10, build=0.012, lo_cut=90.0,
-                                 hi_cut=11000.0, width=0.6, seed=1 + seed % 7), dtype=np.float64)
+    ir = _narrowed(np.asarray(fx.reverb_ir(t60=rt60 * (0.7 + 0.6 * room), predelay=0.006, bright=0.65,
+                                           bass_mult=1.3, er_level_db=-3.0, er_span=0.03, er_count=10, build=0.012,
+                                           lo_cut=90.0, hi_cut=11000.0, width=0.6, seed=1 + seed % 7),
+                              dtype=np.float64))
     irs = _shifted(ir) if st["room_gain"] > 0.0 else [ir]
     draw = 0
     if len(irs) > 1:
         # the version is chosen on the buses as a build at _REF_BPM lays them out: the pre-roll of another tempo
-        # moves each stroke by a fraction of a sample, the choke of an open hat and the stretch of the wires' noise
-        # under each hit with it, and the estimate by up to 0.013 dB, which tips a near tie between two versions
+        # moves every stroke by a few dozen samples (-48 .. +32 from 120 to 200 BPM) and the end of the buses by
+        # thousands, the choke of an open hat and the stretch of the wires' noise under each hit with it, and the
+        # estimate by up to 0.013 dB, which tips a near tie between two versions
         other = (lead_ref, n_nat_ref) != (lead, n_nat)
         bus, used, ring = lay(lead_ref, n_nat_ref, other)
         probes = [(int(round(lead_ref + onset[k] * SR)), b, w) for k, b, w in _probes(voices, onset)]

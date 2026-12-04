@@ -3,7 +3,7 @@
 """Objective audio analysis for JungleKit sound design (NumPy + optional Pillow).
 
 Since sound design here is iterated without ears in the loop, this tool turns
-audio into numbers and pictures that can be compared against references:
+audio into numbers and pictures that can be compared with each other:
 
   audio_report.py stats  FILE [--start S --dur D]        loudness / dynamics / stereo / tempo
   audio_report.py ltas   FILE [FILE...] [--png out.png]  1/3-octave long-term spectrum table/plot

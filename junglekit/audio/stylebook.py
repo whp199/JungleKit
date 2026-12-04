@@ -244,7 +244,7 @@ CHOP_PATTERNS = [
    "result": "K-K-2222HgKKS-Hs",
    "fx": [{"type": "timestretch", "step": 4, "src": 4, "len": 4, "factor": 2.0, "grain_ms": 15.0, "xfade": 0.0, "pitch": 0}],
    "desc": "Beat-2 snare smeared across the whole beat. Tuple fallback = eight 1/32 re-triggers; preferred rendering is the fx entry."},
- {"id": "h01_half_basic", "bars": 1, "tags": ["half-time"], "slots": ["any"], "energy": (0.15, 0.55), "src_bars": 1,
+ {"id": "h01_half_basic", "bars": 1, "tags": ["half-time"], "slots": ["any"], "energy": (0.15, 1.0), "src_bars": 1,
    "ev": [(0,0,4,0,0,1.0,1), (4,6,4,0,0,1.0,1), (8,4,4,0,0,1.0,1), (12,6,4,0,0,1.0,1)],
    "result": "K-K-HgHgS-HgHgHg",
    "desc": "Kick slice on 1, snare slice on 3, hat/ghost slices on 2 and 4: half-time from the same break."},
@@ -252,7 +252,7 @@ CHOP_PATTERNS = [
    "ev": [(0,0,2,0,0,1.0,1), (4,6,2,0,0,0.8,1), (8,4,2,0,0,1.0,1), (12,6,2,0,0,0.8,1)],
    "result": "K-..Hg..S-..Hg..",
    "desc": "Half-time with gaps: each quarter has an 8th of sound and an 8th of silence (gated)."},
- {"id": "h03_half_kick_pickups", "bars": 1, "tags": ["half-time"], "slots": ["any"], "energy": (0.25, 0.6), "src_bars": 1,
+ {"id": "h03_half_kick_pickups", "bars": 1, "tags": ["half-time"], "slots": ["any"], "energy": (0.25, 1.0), "src_bars": 1,
    "ev": [(0,0,2,0,0,1.0,1), (2,6,2,0,0,1.0,1), (4,8,2,0,0,1.0,1), (6,6,1,0,0,1.0,1), (7,2,1,0,0,0.85,1), (8,4,4,0,0,1.0,1), (12,6,2,0,0,1.0,1),
          (14,2,2,0,0,0.9,1)],
    "result": "K-HgHgHKS-HgHgK-",
@@ -261,7 +261,7 @@ CHOP_PATTERNS = [
    "ev": [(0,0,2,0,0,1.0,1), (8,4,2,0,0,1.0,1), (16,0,2,0,0,1.0,1), (18,2,2,0,0,0.85,1), (24,4,2,0,0,1.0,1), (28,7,1,0,0,0.8,1), (30,12,2,0,0,0.7,1)],
    "result": "K-......S-......" "K-K-....S-..g.S-",
    "desc": "Very sparse 2-bar dub skeleton: kick on 1, snare on 3, a soft displaced snare at the end; everything else silence for delays to fill."},
- {"id": "h05_half_pitchdown", "bars": 1, "tags": ["half-time", "switch"], "slots": ["any"], "energy": (0.15, 0.5), "src_bars": 1,
+ {"id": "h05_half_pitchdown", "bars": 1, "tags": ["half-time", "switch"], "slots": ["any"], "energy": (0.15, 0.9), "src_bars": 1,
    "ev": [(0,0,2,-5,0,1.0,1), (2,6,1,-5,0,0.8,1), (4,6,1,-5,0,0.7,1), (6,2,2,-5,0,0.85,1), (8,4,2,-5,0,1.0,1), (10,6,1,-5,0,0.7,1), (12,6,1,-5,0,0.8,1),
          (14,6,1,-5,0,0.7,1)],
    "result": "K-H.H.K-S-H.H.H.",
@@ -495,8 +495,9 @@ LAYERS = [
    "width": 0.6,
    "reverb_send_db": -22,
    "active_energy": (0.45, 1.0),
-   "notes": "Must share the main break's chop map (same destination steps) or be an un-chopped 16th top loop. A 160 Hz high-pass is the published "
-           "minimum for a shuffle layer; 300-600 Hz is safer because it removes the second snare body (180-260 Hz)."},
+   "notes": "Must share the main break's chop map (same destination steps) or be an un-chopped 16th top loop. A 160 Hz high-pass is the least "
+           "that takes the second break's kick (body up to about 135 Hz) out from under the main break's; 300-600 Hz is safer because it also "
+           "removes the second snare body (180-260 Hz)."},
  {"id": "sub_kick", "role": "808-style sub under the break's kick slices (weight at 45-65 Hz)",
    "hp_hz": 28,
    "lp_hz": (110, 150),
@@ -1253,7 +1254,7 @@ DJ_TRANSITIONS = [
            "the one."},
  {"id": "double_drop_32", "bars": 32, "a_len": 32, "b_start": 17, "b_cue": ["drop"], "swap_bar": 17, "a_cue": "drop_start_plus_16",
    "b_preroll_bars": 16, "moods": {"focus": 0.0, "cruise": 0.0, "rave": 0.15}, "both_drums_bars": 24, "both_low_bars": 16,
-   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "relative"], "phrase": 16},
+   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 16},
    "step": ["A.low", "B.low", "A.hp_hz", "B.hp_hz", "A.low_lp_hz", "B.low_hp_hz", "A.atmos", "B.atmos"],
    "A": {
      "drums":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],

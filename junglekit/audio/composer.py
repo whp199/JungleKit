@@ -53,6 +53,8 @@ _DJ_FX = {
 }
 _SOON = {"blend16_quick": 1.0, "hp_filter_out_16": 1.0, "echo_out_16": 0.8, "cut_on_one_8": 0.5,
          "reverb_freeze_cut_8": 0.25, "ambient_wash_16": 0.4}
+_MIX_MEMORY = 24      # hand-overs of a mood over which its recipes keep the shares its weights give them
+_MIX_PULL = 1.5       # ... and how hard: a recipe one hand-over behind its share weighs e^1.5 = 4.5 times as much
 
 
 _SOLO_DRUMS_DB = 3.0
@@ -350,6 +352,16 @@ class Composer:
         cue_w = {"start": 0.6, "bassless": 0.15, "drop": 0.3}
         options = []                                       # (weight, recipe, local out bar, B cue, penalty, late)
         front0 = a.local(a.front_from())                   # from here on the listener follows this track
+        # The mood's weights share the set's hand-overs out between the recipes. Most recipes need keys or tempi
+        # that agree, or a certain opening of the new track, and sit out where these do not fit, while the few
+        # that fit any two tracks are always there and would take the others' share. So a recipe weighs the more
+        # the further it fell behind its share over the last hand-overs of this mood, and the less the further it
+        # ran ahead. Kept by track, so that a track designed anew replaces the hand-over of the one it stands in for.
+        mixes = self.hist.setdefault("mixes", {})
+        past = [r for i, (m, r) in sorted(mixes.items()) if i < idx and m == mk][-_MIX_MEMORY:]
+        tw = sum(float(r["moods"].get(mk, 0.0)) for r in SB.DJ_TRANSITIONS) or 1.0
+        due = {r["id"]: math.exp(_MIX_PULL * (len(past) * float(r["moods"].get(mk, 0.0)) / tw - past.count(r["id"])))
+               for r in SB.DJ_TRANSITIONS}
 
         def b_cues(rec):
             cs = [(c, k) for c, k in B.cue_in if k in rec["b_cue"]]
@@ -379,21 +391,25 @@ class Composer:
             beatless = _beatless(rec)                      # the two tracks meet with no beat under them
             first = A.sec_at(max(0, l_out - swap))[0]                        # where the old track is as the mix begins
             fading = A.sec_at(max(0, min(A.bars, l_out) - 1))[0].on["breaks"] < 1.0
-            for c, k in b_cues(rec):
-                if self._recipe_ok(rec, dist, dbpm, B, c):
-                    # a late cue leaves the new track little time before it has to be mixed out again
-                    room = min(1.0, (B.bars - c) / (lo + 32.0)) ** 2
-                    # a fading tail handed to a beatless opening leaves a hole in the set
-                    hole = 0.08 if gap and fading and B.sec_at(c)[0].on["breaks"] <= 0.0 else 1.0
-                    # ... and so do bars in which the recipe has shut everything that either track plays
-                    if empty_run(rec, l_out, c) >= 3:
-                        hole *= 0.02
-                    # ... and a beatless hand-over that does not start in a groove with its pads up: the old
-                    # track's drums dissolve into its own chords, which then give way to the new ones. Out of a
-                    # tail that is drums only, or has thinned out already, it is one long lull
-                    if beatless and (fading or first.on["breaks"] < 1.0 or first.on["pad"] <= 0.0):
-                        hole *= 0.02
-                    options.append((w * cue_w.get(k, 0.3) * room * hole, rec, l_out, c, hole, late))
+            cues = [(c, k) for c, k in b_cues(rec) if self._recipe_ok(rec, dist, dbpm, B, c)]
+            # The cue weights rank the places a recipe can take the new track from; they say nothing about the
+            # recipe itself, so its best cue counts in full. Weighed as they stand, every recipe that can start the
+            # new track from its first bar would come in at twice the weight of one that only drops it in.
+            top = max((cue_w.get(k, 0.3) for _c, k in cues), default=1.0)
+            for c, k in cues:
+                # a late cue leaves the new track little time before it has to be mixed out again
+                room = min(1.0, (B.bars - c) / (lo + 32.0)) ** 2
+                # a fading tail handed to a beatless opening leaves a hole in the set
+                hole = 0.08 if gap and fading and B.sec_at(c)[0].on["breaks"] <= 0.0 else 1.0
+                # ... and so do bars in which the recipe has shut everything that either track plays
+                if empty_run(rec, l_out, c) >= 3:
+                    hole *= 0.02
+                # ... and a beatless hand-over that does not start in a groove with its pads up: the old
+                # track's drums dissolve into its own chords, which then give way to the new ones. Out of a
+                # tail that is drums only, or has thinned out already, it is one long lull
+                if beatless and (fading or first.on["breaks"] < 1.0 or first.on["pad"] <= 0.0):
+                    hole *= 0.02
+                options.append((w * cue_w.get(k, 0.3) / top * room * hole, rec, l_out, c, hole, late))
 
         for strict in (True, False):
             if options:
@@ -402,6 +418,8 @@ class Composer:
                 w = float(rec["moods"].get(mk, 0.0))
                 if not strict:
                     w = 1.0 if rec["id"] in SB.STREAM_RULES["key"]["clash_fallback"] else 0.0
+                elif not soon:
+                    w *= due[rec["id"]]
                 if soon:
                     w = _SOON.get(rec["id"], 0.0) * (0.3 + w)
                     s = int(rec["swap_bar"]) - 1
@@ -435,6 +453,9 @@ class Composer:
             sec, sb = A.sec_at(l_first)
             options.append((1.0, rec, l_first + (-sb) % (4 if soon else 8), B.cue_in[0][0], 1.0, 1.0))
         _w, rec, l_out, cue, _hole, _late = _pick(rng, options)
+        mixes[idx] = (mk, rec["id"])
+        for i in [i for i in mixes if i < idx - 4 * _MIX_MEMORY]:
+            del mixes[i]
         swap = int(rec["swap_bar"]) - 1
         bstart = int(rec["b_start"]) - 1
         g0 = a.glob(l_out) - swap

@@ -81,7 +81,7 @@ crystal   An arpeggio tone. A triangle (harmonics 1 3 5 7 9 at 1/k^1.8, no even 
           two quiet copies one hertz either side for a slow shimmer (measured h3 -18 .. -25 dB
           from note to note, h5 -30 dB), an octave partial at -42 dB and a twelfth at -30 dB that
           outlast the rest. The envelope is that of a digital synth: 40 % of the level is there
-          within 0.3 ms (the tick with which every note of an arpeggio speaks), the rest follows
+          within 0.3 ms (the tick with which every note of this tone speaks), the rest follows
           with a 3.3 ms time constant: 5 ms from 10 to 90 % at velocity 0.8 (4 ms at 1.0, 8 ms at
           0.3). While the key is held the level only sags (2 .. 3 dB over a 0.14 s gate: T60 4.7 s
           and the slow beat), then T60 0.58 s (``decay`` 0.40 .. 0.85 s). ``attack`` 0 = all tick,

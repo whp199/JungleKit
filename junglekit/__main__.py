@@ -74,7 +74,9 @@ def build_parser() -> argparse.ArgumentParser:
             "and mixes it into the next one; the set never repeats and never stops."
         ),
     )
-    p.add_argument("-s", "--scene", help="start on this scene (key or number 1–7, see --list)")
+    p.add_argument("-s", "--scene",
+                   help="start on this scene and in its style, unless the style is locked (key or number 1–7, "
+                        "see --list)")
     p.add_argument("-g", "--genre", metavar="STYLE",
                    help="style of the set: atmospheric, liquid, jungle, breakcore, phonk or drill (see --list)")
     p.add_argument("--genre-variant", type=parse_mood, metavar="MOOD",
@@ -83,8 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="hold this tempo instead of following the set (the engine plays 120..200); "
                         "0 follows the set")
     p.add_argument("--seed", type=int, metavar="N",
-                   help="replay set N: the same tracks in the same order "
-                        "(default: a different set on every start; --export-audio uses 42)")
+                   help="replay set N, the number the app shows for every set: the same tracks in the same "
+                        "order (default: a different set on every start; --export-audio uses 42)")
     p.add_argument("--mode", choices=("ascii", "blocks"), help="render mode (ascii or hi-res blocks)")
     p.add_argument("--fps", type=int, help="frames per second (4..60, default 30)")
     p.add_argument("-c", "--companion", help="companion id (gemma, neon, claude, or custom)")

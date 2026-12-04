@@ -301,11 +301,11 @@ def _synth_hits(bar_index, phase, g, variant):
 class Telemetry:
     """Real-time audio telemetry streamed from the audio engine to visual scenes."""
 
-    # Timing
+    # Timing; a cycle is one bar of four beats
     bpm: float = 166.0
-    cps: float = 166.0 / 240.0
-    cycle: float = 0.0
-    cycle_phase: float = 0.0
+    cps: float = 166.0 / 240.0    # bars per second (bpm / 240)
+    cycle: float = 0.0            # bars since the start of the set, with how far into the current one
+    cycle_phase: float = 0.0      # how far into the current bar, 0..1
     beat_index: int = 0
     beat_phase: float = 0.0
     bar_index: int = 0
@@ -349,7 +349,6 @@ class Telemetry:
     genre: str = "atmospheric"
     genre_variant: int = 0
     pattern_text: str = ""        # one-line now-playing text for displays that do not build their own
-    active_spans: tuple[tuple[int, int], ...] = ()   # (start, end) character ranges of it to highlight
     active_layers: tuple[str, ...] = ()
 
     # Now playing ("" / 0 = unknown)

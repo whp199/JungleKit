@@ -143,7 +143,6 @@ def _extreme_telemetries(genre: str) -> list[Telemetry]:
         is_drop=True,
         is_breakdown=False,
         pattern_text=SEP.join((LONG_TITLE, LONG_SECTION, LONG_KEY, "C#maj9#11", f"mixing into {LONG_MIX_TITLE}")),
-        active_spans=((0, len(LONG_TITLE)),),
         active_layers=tuple(STEM_KEYS),
         track_title=LONG_TITLE,
         track_index=15_624,
@@ -214,7 +213,6 @@ def test_synthetic_telemetry():
                 assert bool(tm.mix_title) == tm.mix_in and tm.mix_title != tm.track_title, at
                 for part in (tm.track_title, tm.section, tm.key_name, tm.mix_title):
                     assert part in tm.pattern_text, f"{at}: {part!r} not in {tm.pattern_text!r}"
-                assert all(0 <= a < b <= len(tm.pattern_text) for a, b in tm.active_spans), at
 
                 if prev is not None:
                     assert tm.cycle > prev.cycle and tm.bar_index >= prev.bar_index, at
@@ -752,6 +750,82 @@ def test_headless_app_engine_client():
           f"{len(audio.calls)} engine calls)")
 
 
+def test_app_restarts_audio():
+    """An audio process that dies is started again after a pause, by the same client and so in the same set; one
+    that dies again at once waits longer the next time, and the HUD says that the audio restarted once the sound
+    is back."""
+    from types import SimpleNamespace
+    from junglekit import app as app_mod
+    from junglekit.audio import engine
+    from junglekit.config import load_config
+
+    steady = Telemetry.synthetic(20.0, genre="liquid", genre_variant=1)
+
+    class Dying(FakeAudio):
+        """After each start its audio process plays for the number of frames in ``lives``, then dies without a
+        word, as one that the system killed would."""
+        lives = (12, 0, 1 << 30)
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.proc, self.left, self.starts, self.deaths = None, 0, [], []
+
+        def start(self):
+            super().start()
+            self.proc, self.status = object(), "starting"
+            self.left = self.lives[min(len(self.starts), len(self.lives) - 1)]
+            self.starts.append(time.time())
+
+        def poll_telemetry(self):
+            if self.proc is None:
+                return None
+            if self.left <= 0:
+                self.proc, self.status = None, "stopped"
+                self.deaths.append(time.time())
+                return None
+            self.left -= 1
+            self.status = "on"
+            return steady
+
+    shots: dict[int, list[str]] = {}
+    third: list[int] = []
+
+    def on_read(n: int):
+        if n:
+            shots[n - 1] = ["".join(row) for row in application.cv.ch]
+        if len(audio.starts) == 3 and not third:
+            third.append(n)
+        if third and n >= third[0] + 30:
+            application.running = False         # the scene is played out
+
+    with _fake_clock(), _no_sound_players():
+        opts = SimpleNamespace(no_audio=False, mute=False, no_boot=True, screensaver=False, scene="rave",
+                               genre="liquid", genre_variant=1, bpm=None, seed=11, mode="blocks", fps=30,
+                               companion="neon", show_companion=True)
+        real_client = engine.AudioClient
+        engine.AudioClient = Dying
+        try:
+            application = app_mod.App(load_config(), {}, opts)
+        finally:
+            engine.AudioClient = real_client
+        audio = application.audio
+        fake_term = FakeTerminal([[] for _ in range(600)], size=(120, 36), on_read=on_read)
+        application.run(term=fake_term)
+
+    starts, deaths = audio.starts, audio.deaths
+    assert len(starts) == 3 and len(deaths) == 2, f"{len(starts)} starts, {len(deaths)} deaths in {fake_term.reads} frames"
+    assert [c[1:] for c in audio.calls].count(("start",)) == 3 and audio.init["seed"] == 11, audio.calls
+    pauses = [b - a for a, b in zip(deaths, starts[1:])]
+    assert 1.8 <= pauses[0] <= 3.0, f"started again {pauses[0]:.2f} s after it died"
+    assert 4.8 <= pauses[1] <= 6.0, f"a process that died again at once was started again after {pauses[1]:.2f} s"
+    back = [n for n, rows in shots.items() if n >= third[0] and any("AUDIO RESTARTED" in row for row in rows)]
+    assert back, "the HUD never says that the audio restarted"
+    assert not any("AUDIO RESTARTED" in row for n, rows in shots.items() if n < third[0] for row in rows), \
+        "the HUD says that the audio restarted before it has sound"
+    print(f"  [ok] app restarts audio (started again {pauses[0]:.1f} s after it died, {pauses[1]:.1f} s after it died "
+          f"again at once, the same set, 'AUDIO RESTARTED' when the sound is back; {fake_term.reads} frames)")
+
+
 def test_tempo_at_start():
     from types import SimpleNamespace
     from junglekit import app as app_mod
@@ -782,6 +856,82 @@ def test_tempo_at_start():
     assert "tempo_hold" not in saved, f"saved state: {saved}"
     assert start(config=170.0, state=saved).tempo_hold == 170.0 and start(state=saved).tempo_hold is None
     print(f"  [ok] tempo at start ({len(asked)} pairs of --bpm and config bpm, a hold is not saved)")
+
+
+def test_style_and_set_at_start():
+    from types import SimpleNamespace
+    from junglekit import app as app_mod, ui
+    from junglekit.__main__ import build_parser, pick_style
+    from junglekit.audio import engine, styles
+    from junglekit.config import DEFAULTS, load_state
+
+    def start(state=None, config=None, audio=False, **cli):
+        opts = SimpleNamespace(**{**cli, "no_audio": not audio, "no_boot": True})
+        return app_mod.App({**DEFAULTS, **(config or {})}, state or {}, opts)
+
+    # A style asked for wins, then a scene asked for brings its own (unless the style is locked); otherwise the
+    # set comes back in the style it was left in, and a first start plays Atmospheric
+    left = {"scene": "rave", "genre": "atmospheric"}
+    cases = [
+        ({}, {}, {}, "atmospheric"),
+        (left, {}, {}, "atmospheric"),
+        (left, {}, {"scene": "highway"}, "phonk"),
+        (left, {"start_scene": "highway"}, {}, "phonk"),
+        ({"scene": "skyline", "genre": "phonk"}, {}, {}, "phonk"),
+        ({"scene": "skyline", "genre": "phonk", "genre_lock": True}, {}, {}, "phonk"),
+        ({**left, "genre_lock": True}, {}, {"scene": "highway"}, "atmospheric"),
+        (left, {"start_genre": "liquid"}, {"scene": "highway"}, "liquid"),
+        (left, {"start_genre": "liquid"}, {"genre": "drill"}, "drill"),
+    ]
+    for state, config, cli, want in cases:
+        got = start(state, config, **cli).genre
+        assert got == want, f"state {state}, config {config}, command line {cli}: starts in {got}, not {want}"
+
+    # A session that changed the style twice comes back in the style it was left in, not in its scene's
+    order = list(styles.STYLE_ORDER)
+    with _fake_clock():
+        application = start({"scene": "skyline", "genre": "atmospheric"})
+        application.run(term=FakeTerminal([["g"], ["g"], ["q"]]))
+    want = order[(order.index("atmospheric") + 2) % len(order)]
+    assert application.genre == want != SCENES[application.scene_idx].default_genre, application.genre
+    assert start(load_state()).genre == want, f"saved state {load_state()}"
+
+    # The set number is the engine's seed: the one given with --seed, or a short one of the app's own. The boot
+    # screen and the help page show it, and the farewell gives the command that plays the set again from its
+    # first track, in the style, mood and held tempo it began with, whatever the saved state and config.toml say.
+    starts = [({}, {"seed": 48213, "genre": "liquid", "genre_variant": 2, "bpm": 170.0}, 48213),
+              ({}, {}, None),
+              ({"bpm": 170.0}, {"bpm": 0.0}, None)]
+    with _no_sound_players():
+        real_client = engine.AudioClient
+        engine.AudioClient = FakeAudio
+        try:
+            sets = [(start(audio=True, config=config, **cli), config, asked) for config, cli, asked in starts]
+        finally:
+            engine.AudioClient = real_client
+    for application, config, asked in sets:
+        n = application.audio.init["seed"]
+        assert type(n) is int and (n == asked if asked is not None else 1 <= n <= 999_999), f"set {n}"
+        boot = dict(ui.boot_lines(application))
+        assert str(n) in boot.get("Set number", "") and len(boot["Set number"]) <= 47, f"boot screen: {boot}"
+        cv = Canvas(120, 36)
+        ui.draw_help(cv, application)
+        assert any(f"--seed {n}" in "".join(row) for row in cv.ch), f"the help page does not show set {n}"
+        began = (application.genre, application.genre_variant, application.tempo_hold)
+        assert began[2] == application.audio.init["bpm"], began
+        application.cycle_genre(1)
+        application.cycle_genre_variant(1)
+        text = re.sub(r"\x1b\[[0-9;]*m", "", application.farewell())
+        found = re.search(r"\bjunglekit (--seed .*) plays it again", text)
+        assert found, f"the farewell does not say how to hear set {n} again: {text!r}"
+        args = vars(build_parser().parse_args(found.group(1).split()))
+        left_in = {"scene": "highway", "genre": application.genre, "genre_variant": application.genre_variant}
+        again = start(left_in, config, **args)
+        assert (again.audio_enabled, args["seed"]) == (False, n), found.group(0)
+        assert (again.genre, again.genre_variant, again.tempo_hold) == began, f"{found.group(0)} after {left_in}"
+    assert "--seed" not in start().farewell(), "a session without sound names a set"
+    print(f"  [ok] style and set at start ({len(cases)} starts, a session's style comes back, "
+          f"{len(sets)} sets shown and replayable)")
 
 
 def test_cli_smoke():
@@ -873,7 +1023,9 @@ def main() -> int:
         test_scene_performance()
         test_headless_app_fuzz()
         test_headless_app_engine_client()
+        test_app_restarts_audio()
         test_tempo_at_start()
+        test_style_and_set_at_start()
         test_cli_smoke()
         print("ALL fuzz TESTS PASSED")
         return 0

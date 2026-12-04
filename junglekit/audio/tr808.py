@@ -598,7 +598,10 @@ def _ma(ratio: float, dm: float, shelf, rng):
     env = _rise(t, 0.005) * np.exp(-t / td)
     spec = [("hp1", _fc(1061.0 * ratio)), ("hp", _fc(10620.0 * ratio), 2.27)] + ([shelf] if shelf else [])
     gain = math.sqrt(float(np.mean(np.abs(filt.response(np.linspace(0.0, SR / 2, 1025), spec)) ** 2)))
-    return filt.eq(gen.white(n, rng) * env, spec, tail=0.05), _CREST["ma"] * gain * float(env.max())
+    # the high-pass leaves white noise flat up to the top, an eighth of it over 20 kHz; the output stage and any
+    # recorder stop at 20 kHz. That cut is not part of the level (``gain``): what is heard stays as loud
+    return filt.eq(gen.white(n, rng) * env, spec + [("blp", 20000.0, 8)], tail=0.05), \
+        _CREST["ma"] * gain * float(env.max())
 
 
 # ----------------------------------------------------------------------------- metal: cb, ch, oh, cy

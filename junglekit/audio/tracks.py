@@ -204,7 +204,7 @@ VOICES = {
     "lead": ("leads", ("glide", "vox", "koto", "harp")),
     "pad_top": ("leads", ("vox", "pan", "flute")),
 }
-# share of a style's tracks whose sub sits a fourth deeper (D1 36.7 Hz .. C sharp 2 69.3 Hz)
+# share of a style's tracks whose sub sits a tone deeper (D1 36.7 Hz .. C sharp 2 69.3 Hz)
 _DEEP_SUB = {"atmospheric": 0.18, "liquid": 0.12, "jungle": 0.20, "breakcore": 0.12, "phonk": 0.35, "drill": 0.30}
 _BASS_PATCH_BY_TAG = {
     "808-drop": ("sub808", "sub"), "rolling": ("sub", "deep", "sub808"), "dubby": ("deep", "sub"),
@@ -256,7 +256,7 @@ class Track:
     arp_inst: tuple = ("mallets", "pluck")
     top_inst: tuple = ("leads", "vox")
     bass_patch: dict = field(default_factory=dict)     # pattern id -> patch
-    sub_low: int = 31                                  # lowest note of the sub's slot octave (26 = a deep track)
+    sub_low: int = H.REGISTER["sub_root"][0]           # lowest note of the sub's slot octave (26 = a deep track)
     bed: str = "rain"
     brk: dict = field(default_factory=dict)            # kwargs of breakbeat.render
     brk_top: dict = field(default_factory=dict)
@@ -487,6 +487,10 @@ def _bass_patch(rng, pat: dict, style: Style, flavour: str, level: int) -> str:
     wanted = list(_BASS_PATCH_BY_TAG.get(tag, ("sub", "deep")))
     if tag == "jazzy" and flavour != "liquid_jazzy" and style.jazz < 0.6:
         wanted = ["deep", "fm", "sub"]
+    if style.reese >= 0.7 and level >= 3 and tag != "jazzy":
+        # a reese style (Techstep) plays its grooves and drops on the reese, whatever the line; the light line
+        # of its intros, builds and breakdowns stays a sub, and a walking line keeps its round bass
+        return pick_patch(rng, "bass", ["reese"], None, "sub")
     if level >= 3 and tag in ("rolling", "call-response", "dubby") and float(rng.random()) < style.reese * 0.6:
         wanted = ["reese"] + wanted
     w = [1.0 / (1 + i) for i in range(len(wanted))]
@@ -504,9 +508,22 @@ def _catalog() -> dict:
         return {}
 
 
-def _pick_break(rng, style: Style, mood: Mood, bpm: float, recent: list, top: bool = False, avoid: str = "") -> dict:
+# The style's taste picks the main break, and a set would play the few breaks it likes best over and over while
+# others wait for hours. A break that no track of the last _BREAK_MEMORY had for its main one weighs
+# _BREAK_UNHEARD times as much: in two hours a set plays all of them, and the style still leans the same way
+# (on average its breaks are as busy and as bright as before, within 0.025). The top layer of a track is not
+# one of the main breaks of the last two tracks, nor one of their tops (_TOP_GAP).
+_BREAK_MEMORY = 32
+_BREAK_UNHEARD = 4.0
+_TOP_GAP = 2
+
+
+def _pick_break(rng, style: Style, mood: Mood, bpm: float, recent: list, top: bool = False, avoid=(),
+                unheard=()) -> dict:
+    """A break for a track: ``recent`` are the main breaks of the tracks before, the last few of which are not
+    used again; none of ``avoid`` is used, and a main break in ``unheard`` is the more likely."""
     cat = _catalog()
-    names = [n for n in cat if n != avoid]
+    names = [n for n in cat if n not in avoid]
     if not names:
         return {"name": "", "bpm": float(round(bpm)), "seed": int(rng.integers(3)), "take": 0, "color": "s950",
                 "crush": 0.5, "room": 0.5}
@@ -525,7 +542,7 @@ def _pick_break(rng, style: Style, mood: Mood, bpm: float, recent: list, top: bo
             x *= 1.6
         if style.two_step > 0.5 and ("straight" in feel or "two" in feel or "tight" in feel):
             x *= 1.5
-        w.append(x + 0.02)
+        w.append((x + 0.02) * (_BREAK_UNHEARD if not top and n in unheard else 1.0))
     name = wchoice(rng, fresh, w)
     colors = _SAMPLER_BY_STYLE.get(style.key, ("s950",))
     color = colors[int(rng.integers(len(colors)))] if not top else "s1000"
@@ -544,20 +561,22 @@ def _kick_for(rng, style: Style, tonic: int) -> dict:
         name = wchoice(rng, ["glide_fast", "twostep", "glide_slow"], [0.3 + style.amen, 0.6 - 0.4 * style.amen + 0.3, 0.25])
     kw = dict(KICK_SHEETS[name])
     # land the tail on the key note or its fifth, whichever is nearest the sheet's own tail inside F1..B1 (43.7 to
-    # 61.7 Hz: every key has one of the two there). A higher tail sits on the body of the break's own kick
-    # (95-135 Hz), where the master's glue listens (from 100 Hz up): the two reach it as one hot hit and the whole
-    # mix ducks on every kick. Lower down the layer is the weight under the break's kick, as it is meant to be.
-    best, best_d = 0.0, 99.0
+    # 61.7 Hz: every key has one of the two there). A tail of 63-74 Hz rings just under the body of the break's own
+    # kick (95-135 Hz) and adds to it where the master's glue listens (from 100 Hz up), which makes the glue pull
+    # harder on every kick; lower down the layer is the weight under the break's kick, as it is meant to be.
+    # Only the tail moves: the sweep starts where the sheet starts it, since a sweep moved down with the tail
+    # (a fourth or a fifth for many keys) loses the 160 Hz-1 kHz punch that carries the kick on small speakers.
+    best, best_d = kw["f1"], 99.0
     for pc in (tonic % 12, (tonic + 7) % 12):
         for m in range(24, 48):
             if m % 12 != pc:
                 continue
             hz = H.midi_hz(m)
             if 43.5 <= hz <= 63.0:
-                st = 12.0 * math.log2(hz / kw["f1"])
-                if abs(st) < best_d:
-                    best, best_d = st, abs(st)
-    kw["tune"] = round(best, 2)
+                st = abs(12.0 * math.log2(hz / kw["f1"]))
+                if st < best_d:
+                    best, best_d = hz, st
+    kw["f1"] = round(best, 2)
     kw["sheet"] = name
     return kw
 
@@ -600,7 +619,9 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
         ee = float(min(em["e_max"], max(em["e_min"], e * scale)))
         on = {st: _CODE.get(ch, 0.0) for st, ch in zip(CODE_STEMS, code)}
         chops = tuple(meta.get("chops", ()))
-        if style.halftime >= 0.5 and chops and float(rng_for("ht", seed, index, i).random()) < style.halftime * 0.75:
+        # a half-time style plays that share of its drum sections in half time; the rest, and the last bars of
+        # some half-time drops (parts._unit), double up for the lift
+        if style.halftime >= 0.5 and chops and float(rng_for("ht", seed, index, i).random()) < style.halftime:
             chops = ("half-time",) + tuple(c for c in chops if c in ("intro-light", "switch"))
         secs.append(Sec(i, name, at, int(bars), ee, level_of(ee), meta["type"], on, dict(auto), chops,
                         tuple(meta.get("out", ())), roles[i][0], roles[i][1], str(meta.get("txt", ""))))
@@ -754,17 +775,24 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     if t.bass_main is not None and t.bass_alt is not None and "reese" not in t.bass_patch.values():
         # one bass sound per track unless the alternative is the mid-range layer
         t.bass_patch[t.bass_alt["id"]] = t.bass_patch[t.bass_main["id"]]
-    # a deep track: the sub's octave starts at D1 (36.7 Hz) instead of G1 (49 Hz), so roots from D to F sharp
-    # land below 47 Hz (an upright bass has no such notes)
+    # a deep track: the sub's octave starts at D1 (36.7 Hz) instead of E1 (41.2 Hz), so D and D sharp roots land
+    # below 40 Hz as well (an upright bass has no such notes)
     if "upright" not in t.bass_patch.values() and \
             float(rng_for("deep", seed, index).random()) < _DEEP_SUB.get(style.key, 0.15):
         t.sub_low = 26
 
     # drums
     recent_breaks = list(hist.get("breaks", []))
-    t.brk = _pick_break(rng, style, mood, play, recent_breaks)
-    t.brk_top = _pick_break(rng, style, mood, play, recent_breaks, top=True, avoid=t.brk["name"])
+    # the breaks of the tracks before, by track: one designed anew, after the one before it was dropped unheard,
+    # takes that one's place
+    drums = {i: v for i, v in hist.get("drums", {}).items() if index - _BREAK_MEMORY <= i < index}
+    heard = {m for m, _top in drums.values()}
+    tops = [top for _i, (_m, top) in sorted(drums.items())][-_TOP_GAP:]
+    t.brk = _pick_break(rng, style, mood, play, recent_breaks, unheard=[n for n in _catalog() if n not in heard])
+    t.brk_top = _pick_break(rng, style, mood, play, recent_breaks, top=True, avoid=[t.brk["name"], *tops])
     hist.setdefault("breaks", []).append(t.brk["name"])
+    drums[index] = (t.brk["name"], t.brk_top["name"])
+    hist["drums"] = drums
     t.kick = _kick_for(rng, style, tonic)
     t.perc = _perc_palette(rng, style, mood, hmood)
     t.swing = float(51.0 + 3.0 * float(rng.random()))

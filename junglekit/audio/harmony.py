@@ -56,9 +56,9 @@ GRID_MS = {   # bpm: (16th ms, dotted-8th ms, quarter ms, bar s, 8 bars s, 16 ba
     174: (86.21, 258.6, 344.8, 1.3793, 11.03, 22.07),
 }
 
-SUB_ROOT = {  # pitch class -> (MIDI, Hz): the ONE sub-bass slot of a chord root (MIDI 31..42 = 49.0..92.5 Hz)
-    0: (36, 65.41), 1: (37, 69.30), 2: (38, 73.42), 3: (39, 77.78), 4: (40, 82.41), 5: (41, 87.31),
-    6: (42, 92.50), 7: (31, 49.00), 8: (32, 51.91), 9: (33, 55.00), 10: (34, 58.27), 11: (35, 61.74),
+SUB_ROOT = {  # pitch class -> (MIDI, Hz): the ONE sub-bass slot of a chord root (MIDI 28..39 = 41.2..77.8 Hz)
+    0: (36, 65.41), 1: (37, 69.30), 2: (38, 73.42), 3: (39, 77.78), 4: (28, 41.20), 5: (29, 43.65),
+    6: (30, 46.25), 7: (31, 49.00), 8: (32, 51.91), 9: (33, 55.00), 10: (34, 58.27), 11: (35, 61.74),
 }
 TONIC_WEIGHTS = {   # pitch class of the track tonic -> prior; mild preference for sub roots at 55..73 Hz
     9: 0.10, 10: 0.10, 11: 0.10, 0: 0.10, 1: 0.10, 7: 0.09, 2: 0.09, 8: 0.08, 5: 0.07, 4: 0.06, 6: 0.06, 3: 0.05,
@@ -558,8 +558,10 @@ LOW_INTERVAL_LIMIT = {   # interval in semitones -> lowest allowed MIDI note for
     1: 52, 2: 51, 3: 48, 4: 46, 5: 46, 6: 46, 7: 34, 8: 43, 9: 41, 10: 41, 11: 41,
     13: 40, 14: 39, 15: 36, 16: 34}
 REGISTER = {             # MIDI limits per layer: (lowest, highest, target centroid)
-    "sub_root": (31, 42, None),   # G1 49.0 Hz .. F#2 92.5 Hz : every chord root has exactly one slot here
-    "sub_any":  (29, 45, None),   # F1 43.7 Hz .. A2 110 Hz : passing notes fold into this window
+    # E1 41.2 Hz .. D#2 77.8 Hz : every chord root has exactly one slot here. It starts at E1 so that E, F and F#
+    # roots fill the octave under 47 Hz, the floor of a full mix; the other roots sit between G1 and D#2
+    "sub_root": (28, 39, None),
+    "sub_any":  (29, 45, None),   # F1 43.7 Hz .. A2 110 Hz : passing notes fold into this window (above an E1 root)
     "pad":      (43, 86, 64),
     "keys":     (50, 81, 63),
 }
@@ -1162,7 +1164,7 @@ def lil_ok(notes):
     return True
 
 def sub_slot(pc, low=None):
-    """MIDI note of the sub-bass slot of a pitch class (31..42, see SUB_ROOT).  low = lowest note of the slot octave
+    """MIDI note of the sub-bass slot of a pitch class (28..39, see SUB_ROOT).  low = lowest note of the slot octave
     of a track whose sub sits deeper (26: D1 36.7 Hz .. C#2 69.3 Hz)."""
     lo = REGISTER["sub_root"][0] if low is None else int(low)
     return lo + (pc - lo) % 12
@@ -1327,15 +1329,17 @@ def fit_note(midi, key_pc, mode, chord, strict=False):
 
 def bass_to_midi(pattern, key_pc, chord_root, quality, bass_root=None, mode=None, low=None):
     """Realise a bass pattern for one chord -> [(step16, len_steps, midi, slide_steps, vel)].
-    low = lowest note of the track's sub slot octave (see sub_slot); the folding window moves with it.
+    low = lowest note of the track's sub slot octave (see sub_slot); a slot deeper than the default one takes the
+    folding window down with it, to two semitones under its lowest root (C1 under a D1 slot).
     bass_root overrides the chord root (pedal points / slash chords): then only root, fifth and octave are used.
     mode = tonic mode of the track: notes of 4 steps or more other than R and 8 are then passed through
     fit_note(strict=True), so long bass notes stay inside mode + chord and off the chord's avoid notes; shorter
     notes may stay chromatic (approach tones)."""
     lo, hi, _ = REGISTER["sub_any"]
-    if low is not None:
-        lo, hi = lo + int(low) - REGISTER["sub_root"][0], hi + int(low) - REGISTER["sub_root"][0]
-    root = sub_slot((key_pc + (chord_root if bass_root is None else bass_root)) % 12, low)   # 31..42 = 49.0 .. 92.5 Hz
+    if low is not None and int(low) < REGISTER["sub_root"][0]:
+        d = lo - (int(low) - 2)
+        lo, hi = lo - d, hi - d
+    root = sub_slot((key_pc + (chord_root if bass_root is None else bass_root)) % 12, low)   # 28..39 = 41.2 .. 77.8 Hz
     if bass_root is None:
         adapt = BASS_REF_ADAPT[FAMILY[quality]]
     else:

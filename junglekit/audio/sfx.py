@@ -29,8 +29,8 @@ riser       White noise through a 2-pole band-pass whose centre runs 2 -> 12 kHz
             that the band above 11 kHz follows a fixed build-up curve: 33 dB
             in all, 14 dB of it in the last min(0.9 s, 0.3 dur) and 19 dB before (9 dB/s for a
             2.9 s riser, 7 dB/s for 3.6 s), soft knee; the whole signal gains 17 dB. Build-ups
-            longer than 3.6 s start 8 dB lower per doubling (the fader travels 23 dB over 4 bars
-            and 31 dB over 8), so a long one creeps in. Under the noise a faint low tone climbs
+            longer than 3.6 s start 8 dB lower per doubling (at 164 BPM the fader travels 22 dB over
+            4 bars and 30 dB over 8), so a long one creeps in. Under the noise a faint low tone climbs
             onto the tonic (A3..G#4: C4 = 262 Hz) from the dominant a fourth below, or through a
             whole octave when dur >= 4.5 s, linear in Hz, gaining 8 dB and ending 16 dB under the
             noise; it is one voice in the centre with two quieter ones 4 cents either side, so
@@ -138,11 +138,11 @@ noisefill   A snare-roll-like run of noise strokes for fills of 1/4 to 1 beat: t
             moving with the key within a tritone), with a crescendo of 4 + 14 motion dB. The last
             stroke is the loudest and rings 0.1 s past dur.
 
-What the shots aim at: a riser gains 34 dB above 11 kHz, 7-8 dB/s at first and 14 dB in its last
-0.9 s, and 24 and 32 dB over 4 and 8 bars; a tone riser runs 650 -> 910 Hz in 2.4 s, linear in Hz; a
-sweep runs 0.4 -> 16 kHz in 2.2-2.4 s; a crash rings with a T60 of 2.7-2.9 s, and a reverse cymbal of
-one or two bars swells 28 and 35 dB; a sub drop falls 110 -> 36 Hz, fading 18 dB over one bar; an
-impact is a low boom and a bright burst; a roll is 32nd notes, 46 ms apart at 164 BPM.
+What the shots aim at (bars at 164 BPM): a riser gains 34 dB above 11 kHz, 7-8 dB/s at first and 14 dB
+in its last 0.9 s, its fader 22 and 30 dB over 4 and 8 bars; a tone riser runs 650 -> 910 Hz in 2.4 s,
+linear in Hz; a sweep runs 0.4 -> 16 kHz in 2.2-2.4 s; a crash rings with a T60 of 2.7-2.9 s, and a
+reverse cymbal of one or two bars swells 28 and 35 dB; a sub drop falls 110 -> 36 Hz, fading 18 dB over
+one bar; an impact is a low boom and a bright burst; a roll is 32nd notes, 46 ms apart.
 """
 from __future__ import annotations
 
@@ -372,7 +372,8 @@ def _build_db(tau: np.ndarray, dur: float) -> np.ndarray:
     The aim for a riser of 3.6 s: 34 dB in all, 7-8 dB/s at first and 14 dB in the last 0.9 s.
     Here: 14 dB over the last ``min(0.9 s, 0.3 dur)`` and 19 dB over everything before,
     joined by a soft knee. Build-ups longer than 3.6 s start lower, by 8 dB per doubling
-    of ``dur`` (4 bars: 24 dB of fader in all, 8 bars: 32 dB), so that a long one creeps in.
+    of ``dur`` (at 164 BPM and tone 0.5, 4 bars: 22 dB of fader in all, 8 bars: 30 dB; up to 2.5 dB
+    more at other tones, whose band does less of the climb), so that a long one creeps in.
     """
     t_f = min(0.9, 0.3 * dur)
     early = 19.0 + _long_db(dur)

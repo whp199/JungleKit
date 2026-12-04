@@ -17,7 +17,7 @@ DEFAULTS = {
     "fps": 30,                      # 4 .. 60
     "render_mode": "ascii",         # "ascii" or "blocks" (hi-res half-block pixels)
     "start_scene": "",              # scene key; "" = resume last scene
-    "start_genre": "",              # style key; "" = follow scene default / saved state
+    "start_genre": "",              # style key; "" = resume last style (a start_scene brings its own)
     "genre_lock": False,            # keep the current style when switching scenes
     "scene_cycle_minutes": 5.0,     # auto-cycle interval when autocycle is on (0 = never)
     "autocycle": False,
@@ -276,7 +276,8 @@ human_name = ""               # what your companion calls you
 fps = 30                      # 4 .. 60
 render_mode = "ascii"         # "ascii" or "blocks" (hi-res half-block pixels)
 start_scene = ""              # "" = resume last scene, or rave/highway/jets/breakmatrix/canopy/skyline/reactor
-start_genre = ""              # style: "" = follow the scene, or atmospheric/liquid/jungle/breakcore/phonk/drill
+                              # (a scene named here brings its own style unless the style is locked)
+start_genre = ""              # style: "" = resume last style, or atmospheric/liquid/jungle/breakcore/phonk/drill
                               # (breakcore is Drumfunk, phonk is Halftime, drill is Techstep)
 genre_lock = false            # keep the current style when switching scenes (toggle with l)
 autocycle = false             # auto-cycle scenes (toggle with a)

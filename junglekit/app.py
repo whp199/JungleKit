@@ -15,7 +15,7 @@ from . import ui
 from .canvas import AnsiEncoder, Canvas
 from .companion import Companion, load_all
 from .config import clean_config, clean_state, clean_value, config_snapshot, resolve_state, save_state
-from .scenes import SCENES, resolve_scene_index
+from .scenes import SCENES, get_scene_class, resolve_scene_index
 from .telemetry import GENRE_DEFAULT_BPMS, Telemetry
 from .term import Terminal
 
@@ -99,12 +99,13 @@ class App:
             cid = "gemma" if "gemma" in self.companions else next(iter(self.companions))
         self.companion = Companion(self.companions[cid], cfg.get("human_name") or None)
 
-        # Scenes
+        # Scenes: the one asked for (command line, then config.toml), else the last session's
         self.scene_classes = SCENES
         self.scenes = {}
         self.variants = dict(state.get("variants", {}))
-        start_scene = (getattr(opts, "scene", None) or cfg.get("start_scene")
-                       or state.get("scene") or (SCENES[0].key if SCENES else "rave"))
+        asked_scene = next((s for s in (getattr(opts, "scene", None), cfg.get("start_scene"))
+                            if s and get_scene_class(s) is not None), None)
+        start_scene = asked_scene or state.get("scene") or (SCENES[0].key if SCENES else "rave")
         self.scene_idx = resolve_scene_index(start_scene, default=0)
 
         # Render mode, brightness, FPS, companion pin
@@ -127,13 +128,16 @@ class App:
             raw_fps = cfg.get("fps", 30)
         self.fps = max(4, min(60, int(raw_fps)))
 
-        # Style, mood, tempo & stem volumes
+        # Style, mood, tempo & stem volumes. A style asked for (command line, then config.toml) wins; a scene
+        # asked for brings its own style, unless the style is locked and there is one to keep; otherwise the
+        # set comes back in the style it was left in, and a first start plays the default style.
         self.genre_locked = bool(state.get("genre_lock", cfg.get("genre_lock", False)))
         saved_style = resolve_style(state.get("genre"))
-        scene_style = resolve_style(getattr(SCENES[self.scene_idx], "default_genre", None)) if SCENES else None
+        scene_style = None
+        if asked_scene and SCENES and not (self.genre_locked and saved_style):
+            scene_style = resolve_style(getattr(SCENES[self.scene_idx], "default_genre", None))
         self.genre = (resolve_style(getattr(opts, "genre", None))
                       or resolve_style(cfg.get("start_genre"))
-                      or (saved_style if self.genre_locked else None)
                       or scene_style
                       or saved_style
                       or DEFAULT_STYLE)
@@ -151,6 +155,12 @@ class App:
         self._cli_mute = bool(getattr(opts, "mute", False))
         self._mute_toggled = False
         self.muted = bool(self._cli_mute or state.get("muted", False))
+
+        # The set number is the composer's seed: the same number, style, mood and held tempo give the same set.
+        # The app's own numbers are short, to be read off the screen and typed back in with --seed.
+        seed = getattr(opts, "seed", None)
+        self.set_number = int(seed) if seed is not None else random.randint(1, 999_999)
+        self._set_start = (self.genre, self.genre_variant, self.tempo_hold)
 
         # Audio engine client
         self.audio_enabled = bool(cfg.get("audio", True)) and not bool(getattr(opts, "no_audio", False))
@@ -203,7 +213,7 @@ class App:
             master=self.master,
             muted=self.muted,
             backend=self.cfg.get("audio_backend") or "auto",
-            seed=getattr(self.opts, "seed", None),
+            seed=self.set_number,
         )
 
     @property
@@ -715,7 +725,16 @@ class App:
             _config_seen=config_snapshot(self.cfg),
         ))
 
+    # A dead audio process is started again after these pauses, one after the other; a minute of
+    # sound since the last start makes the next pause the first again.
+    AUDIO_RESTART_SECS = (2.0, 5.0, 15.0, 60.0)
+    AUDIO_SETTLED_SECS = 60.0
+
     def run(self, term=None):
+        self._audio_restarts = 0            # starts of a dead audio process since there was sound for a minute
+        self._audio_due: float | None = None        # when the next one is due
+        self._audio_restarted: float | None = None  # when the last one was made, until it has sound
+        self._audio_back: float | None = None       # since when it has had sound
         if self.audio is not None and self.audio_enabled:
             self.audio.start()
         own_term = term is None
@@ -759,6 +778,40 @@ class App:
         if err is not None and sys.exception() is None:
             raise err
 
+    def _keep_audio(self, now: float):
+        """Start the audio process again when it is gone while audio is on: it was killed, ran the
+        system out of memory, or ended after giving up on the players. The pauses between starts
+        grow, so that a process that is killed again at once, as an out-of-memory victim would be,
+        costs the machine little. The set starts again from its opening under the same number, and
+        the HUD says so once the sound is back; until then the word about the fault stays up."""
+        audio = self.audio
+        if audio is None or not self.audio_enabled or not getattr(audio, "enabled", True):
+            return
+        sounding = self.audio_error is None and now - self._live_at < 1.0
+        if self._audio_restarted is not None and sounding and self._live_at >= self._audio_restarted:
+            self._audio_restarted = None
+            self._flash("AUDIO RESTARTED", now)
+            self.flash_until = now + 4.0             # a word about the sound stays up longer than a key's tag
+            self.hud_until = max(self.hud_until, now + float(self.cfg.get("hud_seconds", 8.0)))
+        if getattr(audio, "proc", None) is not None or self.audio_error is None:
+            # a process is there: it plays, starts, or deals with a fault of its own
+            if not sounding:
+                self._audio_back = None
+            elif self._audio_back is None:
+                self._audio_back = now
+            elif now - self._audio_back >= self.AUDIO_SETTLED_SECS:
+                self._audio_restarts = 0
+            return
+        self._audio_back = None
+        if self._audio_due is None:
+            steps = self.AUDIO_RESTART_SECS
+            self._audio_due = now + steps[min(self._audio_restarts, len(steps) - 1)]
+        elif now >= self._audio_due:
+            self._audio_due = None
+            self._audio_restarts += 1
+            self._audio_restarted = now
+            audio.start()
+
     def _loop(self):
         term = self.term
         frame_dt = 1.0 / self.fps
@@ -780,16 +833,33 @@ class App:
             dt = max(0.0, min(max(0.1, 1.5 * frame_dt), now - last))
             last = now
             self.step(dt, now)
+            self._keep_audio(now)
             gain = self.draw(now)
             out = self.enc.encode(self.cv, gain)
             if out:
                 term.write(out)
 
+    def replay_command(self) -> str:
+        """The command line that plays this session's set again from its first track.
+
+        The composer starts from the set number and the style, mood and held tempo the set began with. A
+        plain start comes back in the style and mood the session ended in, so the command names them."""
+        genre, mood, hold = self._set_start
+        cmd = f"junglekit --seed {self.set_number} -g {genre} --genre-variant {style_registry().MOODS[mood].key}"
+        if hold:
+            return cmd + f" --bpm {hold:g}"
+        # A set that followed its tracks' tempo: config.toml's tempo would be held otherwise
+        return cmd + (" --bpm 0" if held_tempo(self.cfg.get("bpm")) else "")
+
     def farewell(self) -> str:
         line = self.companion.line("quit")
         r, g, b = (int(v * 255) for v in self.companion.accent)
         mins = (time.time() - self.started) / 60.0
+        took = human_duration(mins) if mins >= 1 else "under a minute"
         s = f"\x1b[38;2;{r};{g};{b}m{self.companion.name}\x1b[0m: {line}" if line else ""
-        s += (f"\n\x1b[2m  set {human_duration(mins) if mins >= 1 else 'under a minute'}"
-              f" · {self.style_title} · {self.mood_label} · {self.bpm:.0f} BPM\x1b[0m")
+        # Without sound there was no set to name or to play again
+        head = f"set {self.set_number} · {took}" if self.audio is not None else f"set {took}"
+        s += f"\n\x1b[2m  {head} · {self.style_title} · {self.mood_label} · {self.bpm:.0f} BPM\x1b[0m"
+        if self.audio is not None:
+            s += f"\n\x1b[2m  {self.replay_command()} plays it again\x1b[0m"
         return s

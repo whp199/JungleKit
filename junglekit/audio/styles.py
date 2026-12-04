@@ -54,7 +54,7 @@ class Style:
     reese: float = 0.3             # reese / mid bass against pure sub
     space: float = 0.6             # reverb and delay depth
     nature: float = 0.4            # rain, surf, birds, night beds
-    halftime: float = 0.0          # chance of half-time drum feel
+    halftime: float = 0.0          # share of the drum sections played in half time (0.5 and up: a half-time style)
     minor: float = 0.75            # minor / modal-minor centres against major and lydian
     volumes: dict = field(default_factory=lambda: dict(DEFAULT_VOLUMES))
 
@@ -77,7 +77,7 @@ STYLES: dict[str, Style] = {s.key: s for s in (
     Style("breakcore", "Drumfunk", "intricate live-sounding edits over sparse harmony", 170.0, (166.0, 174.0),
           brightness=0.45, jazz=0.5, amen=0.75, two_step=0.05, reese=0.3, space=0.55, nature=0.3, minor=0.8),
     Style("phonk", "Halftime", "slow-motion breaks, dub space, tape haze", 160.0, (156.0, 164.0),
-          brightness=0.35, jazz=0.4, amen=0.4, two_step=0.2, reese=0.35, space=0.9, nature=0.6, halftime=0.8, minor=0.85),
+          brightness=0.35, jazz=0.4, amen=0.4, two_step=0.2, reese=0.35, space=0.9, nature=0.6, halftime=0.9, minor=0.85),
     Style("drill", "Techstep", "cold two-step, reese bass, city-light pads", 172.0, (168.0, 174.0),
           brightness=0.4, jazz=0.3, amen=0.35, two_step=0.8, reese=0.8, space=0.6, nature=0.25, minor=0.95),
 )}

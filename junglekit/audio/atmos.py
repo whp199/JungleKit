@@ -1366,8 +1366,8 @@ def _riaa(f: np.ndarray) -> np.ndarray:
 _VINYL_HP = 135.0               # high-pass of the bed, Hz
 _VINYL_TICK_DB = 5.0            # median of the drawn peak level of a dust tick over the surface-noise RMS around it,
                                 # before the fold under _VINYL_TOP_DB, dB
-_VINYL_TOP_DB = 9.5             # loudest click: any louder and it stands over the crests of the surface noise itself
-                                # and jumps out of a quiet passage instead of crackling
+_VINYL_TOP_DB = 9.5             # loudest click: it already stands 0.5-1.3 dB over the crests of the surface noise
+                                # itself; any louder and it jumps out of a quiet passage instead of crackling
 _VINYL_TICK_S = 40e-6           # median length of the bump a grain of dust makes (10-20 um at 0.35 m/s), s
 _VINYL_SCAN_S = 8e-6            # scanning loss of the stylus tip (Gaussian sigma), s
 _CLICK_N, _CLICK_LEAD = 2048, 256    # samples per click, samples before the top of its bump

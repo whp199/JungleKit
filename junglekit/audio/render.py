@@ -23,6 +23,7 @@ sweep, bus compressor) is set per bar by the plan.
 """
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -116,7 +117,6 @@ class Marks:
     key_name: str = ""
     track_index: int = 0
     text: str = ""                 # ready-made now-playing line
-    spans: tuple = ()
     mix_title: str = ""            # the other track while two are in the mix
     mix_in: bool = False           # True: ``mix_title`` is coming in; False: it is on its way out
     genre: str = "atmospheric"
@@ -879,17 +879,23 @@ class Desk:
     their distance. A lighter section with drums gets a make-up of its own, up to what its ``Marks``
     allow: as arranged such sections come out further under the fullest ones than they are meant to,
     some by much more than others, so the desk listens to each and gives it what it needs to sit
-    where it was meant to, and no more. Behind the clipper a true-peak guard looks after what lies
-    between the samples.
+    where it was meant to, and no more. Both listen to the mix as it would come out with every fader
+    at unity, so a fader the listener moves changes what it moves and nothing else: while one is
+    off unity, a copy of the chain masters that mix for them to hear. Behind the clipper a true-peak
+    guard looks after what lies between the samples.
 
     ``process`` returns the mastered mix before the listener's volume (what the meters see) and the
     same after it (what is played). Adds ``latency`` samples of delay (limiter look-ahead and guard).
     """
 
     INPUT_DB = 3.5                 # composer level -> mastering level: the ride of an average track rests near zero
-    EQ = (("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("hs", 11000.0, 3.5), ("blp", 18500.0, 3))
+    # the bell at 4.5 kHz gives the top of the mix back a little of the level that the side EQ below takes out of it
+    EQ = (("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5),
+          ("blp", 18500.0, 3))
+    # the top of the image closer in, by about 3 dB from 3 to 8 kHz: the snap of the drums stays in the middle and the
+    # hiss and sizzle between the hits do not spread out to the sides; the air above 10 kHz keeps a little more width
+    SIDE_EQ = (("hs", 3000.0, -2.25), ("peak", 3500.0, -2.0, 2.0), ("peak", 7000.0, -0.5, 1.4))
     SIDE_HP = 75.0                 # the side falls 12 dB/octave below this; the sub is mono because its sources are
-    SIDE_EQ = (("hs", 3000.0, -1.5),)   # the top of the image a little closer in: the punch of the drums is in the middle
     WIDTH = 1.0
     GLUE = dict(thresh_db=-16.0, ratio=2.0, attack_ms=30.0, release_ms=220.0, knee_db=8.0,
                 makeup_db=0.5, sc_hp=100.0)
@@ -907,6 +913,7 @@ class Desk:
     LIFT_MOVE_DB = 0.5             # per second, at most, once the section has been heard for LIFT_WAIT seconds
     LIFT_WAIT = 1.0
     LIFT_TAU = 3.0                 # seconds of the section the reading covers
+    SETTLE = 2.0                   # seconds of the same blocks after which the chain plays what its copy plays
 
     def __init__(self, volumes: dict | None = None, master: float = 0.82, muted: bool = False):
         vols = dict.fromkeys(STEMS, FADER_UNITY)
@@ -940,6 +947,8 @@ class Desk:
         self._trim_prev = 0.0                 # ride and lift as last applied
         self._power = 10.0 ** ((self.TARGET_LUFS + 0.691) / 10.0)
         self.lufs = self.TARGET_LUFS          # loudness reading of recent full sections
+        self._unity_chain = None              # copy of the chain that masters the mix at unity while a fader is off it
+        self._unity_t = 0.0                   # seconds every fader has been back at unity while the copy still runs
         self.levels = np.zeros((NSTEMS, 2), dtype=np.float32)    # per stem (rms, peak) after the fader
         self.gr_db = 0.0
 
@@ -978,14 +987,17 @@ class Desk:
         y[over] = np.sign(x[over]) * (a + r * np.tanh((ax[over] - a) / r))
         return y
 
-    def _faded(self) -> bool:
-        """The listener has taken the drums or the bass out of the mix. What is heard then says little
-        about the track, and neither the ride nor the make-up is there to undo a fader."""
-        return bool(min(self.gain[STEM_INDEX["breaks"]], self.gain[STEM_INDEX["bass"]]) < 0.5)
+    def _master(self, mix: np.ndarray, chain: tuple) -> np.ndarray:
+        """Mid/side EQ, glue, limiter, clipper and true-peak guard of ``chain`` on a trimmed sum."""
+        eq, comp, lim, tp = chain
+        ms = eq.process(np.stack([0.5 * (mix[0] + mix[1]), 0.5 * (mix[0] - mix[1])]))
+        mix = np.stack([ms[0] + ms[1], ms[0] - ms[1]]).astype(np.float64)
+        mix = comp.process(mix)
+        return tp.process(self._clip(lim.process(mix)))
 
     def _ride(self, mix: np.ndarray, full: bool) -> None:
         """Update the loudness reading and the ride from a mastered block."""
-        if not full or self._faded():
+        if not full:
             return
         dt = mix.shape[1] / SR
         self._power += (self.loud.power(mix) - self._power) * (1.0 - math.exp(-dt / self.RIDE_TAU))
@@ -997,7 +1009,7 @@ class Desk:
     def _make_up(self, mix: np.ndarray, lift: float, under: float) -> None:
         """Listen to a lighter section and steer its make-up, between nothing and ``lift`` dB, to where
         the section sits ``under`` LU below the level the fullest sections are held at."""
-        if lift <= 0.0 or self._faded():
+        if lift <= 0.0:
             return
         dt = mix.shape[1] / SR
         p = self.loud.power(mix)
@@ -1019,6 +1031,12 @@ class Desk:
         if not np.isfinite(stems).all():
             # one sample that is not a number would stay in the filters and the loudness ride for good
             stems = np.nan_to_num(stems, nan=0.0, posinf=0.0, neginf=0.0)
+        unity = bool((self.gain == 1.0).all() and (self.target == 1.0).all())
+        if not unity and self._unity_chain is None:
+            # a fader leaves unity: until now the chain has heard the mix at unity, so a copy of it, made
+            # before this block, goes on mastering that mix for the ride and the make-up to listen to
+            self._unity_chain = copy.deepcopy((self.eq, self.comp, self.lim, self.tp))
+            self._unity_t = 0.0
         if np.array_equal(self.gain, self.target):
             st = stems * self.gain[:, None, None]
         else:
@@ -1041,17 +1059,28 @@ class Desk:
             self._lift += max(-step, min(step, self._goal - self._lift))
         trim = self.ride_db + self._lift
         if trim == self._trim_prev:
-            mix *= self.in_gain * 10.0 ** (trim / 20.0)
+            trim_g = self.in_gain * 10.0 ** (trim / 20.0)
         else:
-            mix *= self.in_gain * 10.0 ** (np.linspace(self._trim_prev, trim, n, endpoint=False) / 20.0)
+            trim_g = self.in_gain * 10.0 ** (np.linspace(self._trim_prev, trim, n, endpoint=False) / 20.0)
             self._trim_prev = trim
-        ms = self.eq.process(np.stack([0.5 * (mix[0] + mix[1]), 0.5 * (mix[0] - mix[1])]))
-        mix = np.stack([ms[0] + ms[1], ms[0] - ms[1]]).astype(np.float64)
-        mix = self.comp.process(mix)
-        mix = self.tp.process(self._clip(self.lim.process(mix)))
+        mix *= trim_g
+        heard = None
+        if self._unity_chain is not None:
+            heard = stems.sum(axis=0, dtype=np.float64)
+            heard *= trim_g
+        mix = self._master(mix, (self.eq, self.comp, self.lim, self.tp))
         self.gr_db = self.comp.last_gr + self.lim.last_gr_db
-        self._ride(mix, full)
-        self._make_up(mix, lift, under)
+        if heard is None:
+            heard = mix
+        else:
+            heard = self._master(heard, self._unity_chain)
+            # back at unity, the chain forgets the faded blocks within a second or two and then plays what the
+            # copy plays: from there on its own output is the mix at unity again
+            self._unity_t = self._unity_t + n / SR if unity else 0.0
+            if self._unity_t >= self.SETTLE:
+                self._unity_chain = None
+        self._ride(heard, full)
+        self._make_up(heard, lift, under)
         tgt = self._out_target()
         if tgt == self.out_gain:
             out = mix * tgt
@@ -1319,7 +1348,7 @@ class Meter:
             stereo_width=float(self.width), energy=float(self.energy), flux=float(self.spec.flux),
             chaos=float(self.chaos), is_drop=bool(m.is_drop), is_breakdown=bool(m.is_breakdown),
             genre=str(m.genre), genre_variant=int(m.variant),
-            pattern_text=str(m.text), active_spans=tuple(m.spans), active_layers=tuple(m.layers),
+            pattern_text=str(m.text), active_layers=tuple(m.layers),
             track_title=str(m.title), track_index=int(m.track_index), section=str(m.section),
             section_bar=int(m.section_bar), section_bars=int(m.section_bars), key_name=str(m.key_name),
             mix_title=str(m.mix_title), mix_in=bool(m.mix_in),

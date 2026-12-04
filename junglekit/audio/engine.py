@@ -87,9 +87,14 @@ BACKENDS = [
     ]),
 ]
 
-STALL_SECS = 5.0               # a player that takes no audio for this long is replaced
+STALL_SECS = 3.0               # a player that takes no audio for this long is replaced
+STALL_NOTE_SECS = 1.0          # ... and the UI hears of it after this long
+SETTLED_SECS = 0.5             # audio a player has to take before a note about a failure goes away
 HEALTHY_SECS = 60.0            # a player that ran this long before it failed has not let us down
-PLAYER_TRIES = 3               # early exits or stalls after which a player is not started again
+PLAYER_TRIES = 3               # early exits or stalls after which a player is tried only when no other plays
+RETRY_SECS = (0.5, 1.0, 2.0, 5.0, 10.0)    # pauses between rounds of trying every player while none plays
+GIVE_UP_SECS = 60.0            # ... and how long that goes on before the audio process gives up
+WAITING = "waiting for the sound server (see audio.log)"
 FIRST_WAIT_SECS = 6.0          # the first bar may wait this long for its sounds: nothing plays yet
 BREAK_FIRST_WORKERS = 3        # with this many workers, one builds the first break while the rest build the first bar
 LATE_BARS = 16                 # a sustained sound that was not ready when it was due may come in this much later
@@ -194,13 +199,15 @@ class _Late:
         self.entered += len(extra)
         return dataclasses.replace(plan, events=[*plan.events, *extra])
 
-    def note(self, plan: BarPlan, pos: int, bar: int) -> None:
+    def note(self, plan: BarPlan, pos: int, bar: int) -> set:
         """Take over what the renderer has left out of the bar it has just rendered (the bar began
-        at sample ``pos``): everything that goes on beyond the bar."""
+        at sample ``pos``): everything that goes on beyond the bar. Returns the keys of the sounds
+        taken over."""
         out = self.renderer.left_out
         if not out:
-            return
+            return set()
         spb = 60.0 / float(plan.bpm)
+        taken = set()
         for ev in out:
             if (ev.stem not in LATE_FADE or not isinstance(ev.src, Spec) or ev.choke or ev.reverse
                     or ev.src.key in self.bank.failed):
@@ -209,8 +216,10 @@ class _Late:
             if ev.dur > 0.0 and at + ev.dur < 4.0 * spb + LATE_MIN:
                 continue                                    # over with this bar
             self.waiting.append((ev, pos + int(round(at * SR)), bar))
+            taken.add(ev.src.key)
         out.clear()
         del self.waiting[:-256]
+        return taken
 
 
 # ----------------------------------------------------------------------------- engine
@@ -325,7 +334,12 @@ class JungleEngine:
             plan = late.bring_in(plan, self.bars)
         pack = self._sound(self.renderer.render(plan))
         if late is not None:
-            late.note(plan, pos, self.bars)
+            # what the bar was rendered without is read before _Late takes over the sustained part of
+            # it: the drum hits it drops would otherwise go unnamed
+            out = list(self.renderer.left_out)
+            taken = late.note(plan, pos, self.bars)
+            if out:
+                self._rendered_without(plan.bar, out, taken)
         self.bars += 1
         self._marks, self._bpm, self._trying = pack.marks, pack.bpm, 0.0
         self.render_times.append(time.perf_counter() - t0 - (self.bank.waited - waited))
@@ -384,6 +398,30 @@ class JungleEngine:
         if fresh:
             names = ", ".join(fn if k == 1 else f"{fn} x{k}" for fn, k in Counter(fresh).items())
             _log(f"bar {bar}: {len(fresh)} sound{'s' if len(fresh) > 1 else ''} not ready when planned ({names})")
+
+    def _rendered_without(self, bar: int, events: list, late: set) -> None:
+        """Name in the log the sounds that bar ``bar`` was rendered without because they were not
+        ready by its deadline, the way ``_planned_without`` names those of the plan: each once, in
+        the first bar it is missing. Those in ``late`` go on beyond the bar and come in late, once
+        they are there. A sound that failed to build is the bank's to report."""
+        bank = self.bank
+        for key in [k for k in self._unready if k in bank.mem]:
+            del self._unready[key]
+        fresh: list[str] = []
+        coming = 0
+        for ev in events:
+            sp = ev.src
+            if not isinstance(sp, Spec) or sp.key in bank.failed or sp.key in self._unready:
+                continue
+            self._unready[sp.key] = bar
+            fresh.append(sp.fn)
+            coming += sp.key in late
+        while len(self._unready) > 256:
+            del self._unready[next(iter(self._unready))]
+        if fresh:
+            names = ", ".join(fn if k == 1 else f"{fn} x{k}" for fn, k in Counter(fresh).items())
+            _log(f"bar {bar}: {len(fresh)} sound{'s' if len(fresh) > 1 else ''} not ready when rendered ({names})"
+                 + (f"; {coming} will come in late" if coming else ""))
 
     def _sound(self, pack: Pack) -> Pack:
         """See that a rendered bar holds numbers only. One sample that is not a number would stay in
@@ -668,19 +706,32 @@ def _open_aaudio():
 
 
 _strikes: dict[str, int] = {}       # in the audio process: how often each player has let us down
+_why: dict[str, str] = {}           # ... and why each player that the last try passed over did not play
+NOT_FOUND = "not on PATH"
 
 
-def _open_backend(preferred: Optional[str] = None):
+def _ended(code: Optional[int]) -> str:
+    """How a process ended, in words for the log: ``code 1``, ``signal 9`` (``returncode`` < 0)."""
+    if code is None:
+        return "no exit status"
+    return f"signal {-code}" if code < 0 else f"code {code}"
+
+
+def _open_backend(preferred: Optional[str] = None, every: bool = False):
     """Start a player: ``(sink, name)``, or ``(None, None)`` when no player is left to try.
 
     The players are tried in their usual order, except that those which have exited early or
-    stalled before (``_strikes``) come after the others, and not at all after ``PLAYER_TRIES``
-    such failures. A player that exits right after its start has failed once more."""
+    stalled before (``_strikes``) come after the others, and after ``PLAYER_TRIES`` such failures
+    only in a round that tries ``every`` player. A player that exits right after its start has
+    failed once more. Why each player tried before the one returned did not play is in ``_why``,
+    with its exit status: that tells a missing sound server from a missing player."""
+    _why.clear()
     order = BACKENDS
     if preferred and preferred != "auto":
         order = [b for b in BACKENDS if b[0] == preferred] + [b for b in BACKENDS if b[0] != preferred]
     for name, cmd in sorted(order, key=lambda b: _strikes.get(b[0], 0)):
-        if _strikes.get(name, 0) >= PLAYER_TRIES:
+        if _strikes.get(name, 0) >= PLAYER_TRIES and not every:
+            _why[name] = f"left out after {_strikes[name]} failures"
             continue
         if name == "aaudio":
             if preferred != "aaudio" and not _is_android():
@@ -688,13 +739,16 @@ def _open_backend(preferred: Optional[str] = None):
             sink = _open_aaudio()
             if sink is not None:
                 return sink, name
+            _why[name] = "could not be opened"
             continue
         if not shutil.which(cmd[0]):
+            _why[name] = NOT_FOUND
             continue
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
-        except OSError:
+        except OSError as exc:
+            _why[name] = f"could not be started ({exc.strerror or exc})"
             continue
         fd = proc.stdin.fileno()
         try:
@@ -708,24 +762,68 @@ def _open_backend(preferred: Optional[str] = None):
         except BlockingIOError:
             pass
         except OSError:
+            try:
+                code = proc.wait(timeout=0.1)       # the pipe broke: the player is on its way out
+            except Exception:
+                code = proc.poll()
             _close_player(proc)
             _strikes[name] = _strikes.get(name, 0) + 1
+            _why[name] = f"write failed ({_ended(code)})"
             continue
         time.sleep(0.22)
-        if proc.poll() is None:
+        code = proc.poll()
+        if code is None:
             return _PipeSink(proc), name
         _close_player(proc)
         _strikes[name] = _strikes.get(name, 0) + 1
+        _why[name] = f"exited at once ({_ended(code)})"
     return None, None
 
 
-def _no_player() -> str:
-    """Why there is no player, for the UI."""
-    if _strikes:
-        return "no audio player keeps running (tried " + ", ".join(sorted(_strikes)) + ")"
+def _failures() -> str:
+    """What the last try found about the players that are there and did not play, for the log ("" when
+    it found none such: players that are not installed are no news)."""
+    return ", ".join(f"{name} {why}" for name, why in _why.items() if why != NOT_FOUND)
+
+
+def _refused() -> bool:
+    """Did the last try start a player that would not play? When every player that is there does that
+    at once, the sound server is away; one that is only left out for failing before is not news."""
+    return any(why != NOT_FOUND and not why.startswith("left out") for why in _why.values())
+
+
+def _installed(preferred: Optional[str] = None) -> bool:
+    """Is there anything to play through: AAudio on Android, or a player on PATH?"""
+    if preferred == "aaudio" or _is_android():
+        return True
+    return any(cmd is not None and shutil.which(cmd[0]) for _, cmd in BACKENDS)
+
+
+def _no_player() -> tuple[str, str]:
+    """Why there is nothing to play through: (for the UI, for the log). The boot screen's row holds 47
+    characters, so the UI's word points to the log, which names the players and what to install."""
+    names = ", ".join(cmd[0] for _, cmd in BACKENDS if cmd is not None)
     if _is_android():
-        return "AAudio unavailable and no player found (try: pkg install pulseaudio or mpv)"
-    return "no audio player found (install pulseaudio-utils/pipewire, alsa-utils, sox or mpv)"
+        return ("no AAudio and no audio player (see audio.log)",
+                f"no audio player: AAudio could not be opened and none of {names} is on PATH"
+                " (try: pkg install pulseaudio or mpv)")
+    return ("no audio player found (see audio.log)",
+            f"no audio player: none of {names} is on PATH (install one: pulseaudio-utils or pipewire,"
+            " alsa-utils, sox, ffmpeg or mpv)")
+
+
+def _server_mark() -> tuple:
+    """The sockets of the sound servers (PipeWire, PulseAudio) as they are now. A server that comes
+    back makes its socket anew, so a change here is the moment to try the players again."""
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    mark = []
+    for sock in ("pipewire-0", os.path.join("pulse", "native")):
+        try:
+            st = os.stat(os.path.join(run, sock))
+            mark.append((st.st_ino, st.st_ctime_ns))
+        except OSError:
+            mark.append(None)
+    return tuple(mark)
 
 
 def _log_path() -> str:
@@ -733,6 +831,15 @@ def _log_path() -> str:
     d = os.path.join(base, "junglekit")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "audio.log")
+
+
+def _ui_log(msg: str) -> None:
+    """A line in audio.log from the UI's side: what the audio process could not write itself."""
+    try:
+        with open(_log_path(), "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
 
 
 def _tell(conn, msg: tuple, wait: float = 0.0) -> bool:
@@ -748,7 +855,13 @@ def _tell(conn, msg: tuple, wait: float = 0.0) -> bool:
 
 
 def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
-    """Entry point of the forked audio child process."""
+    """Entry point of the forked audio child process.
+
+    A player that dies or stalls is replaced by the next one. When none will play (the sound server
+    is away: it restarts, crashed, or the machine is waking up), all of them are tried again in rounds
+    further and further apart while the engine and the set wait where they were, for ``GIVE_UP_SECS``
+    before the process gives up. Every failure is named in audio.log with the players' exit status;
+    the UI is told in words that fit the boot screen's row and point to the log."""
     if ui_conn is not None:
         ui_conn.close()
     ppid0 = init.get("ppid") or os.getppid()
@@ -769,6 +882,13 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
 
+    if not _installed(backend):
+        # nothing to play through: said before an engine and its workers are started for nothing
+        word, why = _no_player()
+        _log(why)
+        _tell(conn, ("error", word), 1.0)
+        return
+
     engine: Optional[JungleEngine] = None
     sink = None
     try:
@@ -782,24 +902,31 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
             seed=init.get("seed", 42),
             workers=int(init.get("workers", default_workers())),
         )
-    except Exception as exc:
+    except Exception:
         _log("engine init failed:\n" + traceback.format_exc())
-        _tell(conn, ("error", f"audio engine init failed: {exc}"), 1.0)
+        _tell(conn, ("error", "audio engine failed to start (see audio.log)"), 1.0)
         return
 
     try:
         engine.start_thread()               # start composing while the player opens
         _strikes.clear()
         sink, name = _open_backend(backend)
-        if sink is None:
-            _tell(conn, ("error", _no_player()), 1.0)
-            return
-
-        started = last_io = time.monotonic()
+        now = time.monotonic()
+        started = last_io = now
+        fed = 0                             # bytes the player has taken since the note went up, or since its start
         pending: Any = b""
         held: deque = deque()
-        told: tuple | None = None           # the last word the UI has taken about the sound
+        told: tuple = ("starting", None)    # the last word the UI has taken about the sound
         note: str | None = None             # a player's failure that is being dealt with
+        down = 0.0                          # since when no player plays (0.0: one does)
+        rounds = 0                          # tries of the players that found none since one last took audio
+        retry_at, mark = 0.0, ()
+        if sink is None:
+            down, rounds, note = now, 1, WAITING
+            retry_at, mark = now + RETRY_SECS[0], _server_mark()
+            _log(f"no audio player plays: {_failures() or _no_player()[1]}; trying again in {RETRY_SECS[0]:g} s")
+        elif _failures():
+            _log(f"{_failures()}: playing through {name}")
         while True:
             while conn.poll():
                 try:
@@ -815,11 +942,46 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
             if os.getppid() != ppid0:
                 return
             # Whether there is sound, and through which player, is offered to the UI again on every
-            # round until the pipe has taken it; only telemetry may be dropped.
+            # round until the pipe has taken it; only telemetry may be dropped. A player is named only
+            # once the first bar is on its way to it: until then the UI says that audio is starting.
             fault = engine.error or note
-            word = ("error", fault) if fault else ("ready", name)
+            word = ("error", fault) if fault else ("ready", name) if engine._started else ("starting", None)
             if word != told and _tell(conn, word):
                 told = word
+
+            if sink is None:
+                # No player plays: all of them are tried again when the next round is due, or at once
+                # when a sound server has come back. Nothing takes blocks from the engine meanwhile, so
+                # its render thread idles at its lead and the set waits where it was.
+                now = time.monotonic()
+                if now < retry_at and _server_mark() == mark:
+                    try:
+                        select.select([conn], [], [], min(0.1, retry_at - now))
+                    except (OSError, ValueError):
+                        time.sleep(0.05)
+                    continue
+                sink, name = _open_backend(backend, every=True)
+                now = time.monotonic()
+                if sink is None:
+                    rounds += 1
+                    if _refused():
+                        note = WAITING
+                    if now - down >= GIVE_UP_SECS:
+                        _log(f"no audio player has played for {now - down:.0f} s ({rounds} tries, the last: "
+                             f"{_failures() or _no_player()[1]}): giving up")
+                        _tell(conn, ("error", "no audio player keeps running (see audio.log)"), 1.0)
+                        return
+                    pause = RETRY_SECS[min(rounds, len(RETRY_SECS)) - 1]
+                    retry_at, mark = now + pause, _server_mark()
+                    _log(f"try {rounds}: {_failures() or _no_player()[1]}; trying again in {pause:g} s")
+                    continue
+                _log(f"{name} plays again after {now - down:.1f} s without a player"
+                     + (f" ({_failures()})" if _failures() else ""))
+                down = 0.0
+                started = last_io = now
+                fed = 0
+                engine._fade_in = True              # the set comes back in rather than with a step
+                continue
 
             if not pending:
                 pcm, telem = engine.live_block()
@@ -832,36 +994,58 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
             n = sink.write(pending)
             now = time.monotonic()
             if n > 0:
+                if now - last_io >= STALL_NOTE_SECS:
+                    _log(f"player {name} took no audio for {now - last_io:.1f} s")
                 pending = pending[n:]
                 last_io = now
-                note = None
+                fed += n
+                # a note stays until the player has taken some audio: one that goes on failing at
+                # once would otherwise never let the UI see it
+                if note is not None and fed >= SETTLED_SECS * SR * 4:
+                    note, rounds = None, 0
                 continue
             if n == 0 and now - last_io < STALL_SECS:
+                if note is None and now - last_io >= STALL_NOTE_SECS:
+                    note, fed = f"{name} is not taking audio", 0
                 sink.wait(conn, 0.05)
                 continue
 
             # The player died or stalled: replace it. One that had served well for a while is started
             # again; one that fails early is remembered, and the next on the list gets its turn.
+            proc = getattr(sink, "proc", None)
+            code = None
+            if proc is not None:
+                try:
+                    # a pipe that broke was closed by a player on its way out: its exit status follows at once
+                    code = proc.wait(timeout=0.1) if n < 0 else proc.poll()
+                except Exception:
+                    code = proc.poll()
             sink.close()
             sink = None
             pending = b""
             lived = last_io - started
-            note = f"{name} stopped taking audio - restarting" if n == 0 else f"{name} exited - restarting"
-            _log(f"player {name} {'stalled' if n == 0 else 'exited'} after {lived:.1f} s")
+            note, fed = (f"{name} stopped taking audio - restarting" if n == 0 else f"{name} exited - restarting"), 0
+            _log(f"player {name} " + (f"stalled after {lived:.1f} s" if n == 0
+                                      else f"exited ({_ended(code)}) after {lived:.1f} s"))
             if lived >= HEALTHY_SECS:
                 _strikes.pop(name, None)
             else:
                 _strikes[name] = _strikes.get(name, 0) + 1
             time.sleep(0.15)
             sink, name = _open_backend(backend)
+            now = time.monotonic()
             if sink is None:
-                time.sleep(0.30)
-                sink, name = _open_backend(backend)
-            if sink is None:
-                _log("no player left to try: " + ", ".join(f"{k} failed {v}x" for k, v in sorted(_strikes.items())))
-                _tell(conn, ("error", _no_player()), 1.0)
-                return
-            started = last_io = time.monotonic()
+                down, rounds = now, rounds + 1
+                if _refused():
+                    note = WAITING
+                pause = RETRY_SECS[min(rounds, len(RETRY_SECS)) - 1]
+                retry_at, mark = now + pause, _server_mark()
+                _log(f"no audio player plays: {_failures() or _no_player()[1]}; trying again in {pause:g} s")
+                continue
+            if _failures():
+                _log(f"{_failures()}: playing through {name}")
+            started = last_io = now
+            engine._fade_in = True                  # the new stream comes in rather than with a step
     finally:
         if sink is not None:
             sink.close()
@@ -893,6 +1077,7 @@ class AudioClient:
         self.muted = bool(muted)
         self.backend = backend
         self.seed: Optional[int] = None if seed is None else int(seed)   # None: a new set on every start
+        self._drawn: Optional[int] = None   # the set number drawn for the last start, when none was given
         self._backend_name: Optional[str] = None
         self._error: Optional[str] = None
         self.status: str = "off" if not self.enabled else "starting"
@@ -901,6 +1086,8 @@ class AudioClient:
         self.proc = None
         self._unsent: dict[Any, tuple] = {}
         self._closing = False               # stop() is taking the audio process down
+        self._died = False                  # the last audio process died (rather than being stopped)
+        self._stale = False                 # the word shown is about the process before this one
 
     @property
     def backend_name(self) -> Optional[str]:
@@ -917,27 +1104,53 @@ class AudioClient:
     # -- process lifecycle
     def start(self) -> None:
         """Start the audio process. Does nothing while one is running; after ``stop()``, or after
-        the process has died, it starts a new one."""
+        the process has died, it starts a new one.
+
+        After a death the new process plays the same set again from its opening, and the word about
+        the death stands until the new one has sound or a word of its own: a start that fails again
+        does not flash 'starting' between two errors."""
         if not self.enabled:
             return
         if self.proc is not None:
             if self.proc.is_alive():
                 return
             self._lost()                    # it died and nobody has looked since
+        again = self._died
+        if self.seed is None and not (again and self._drawn is not None):
+            self._drawn = int(time.time()) & 0xFFFFFF
+        if again:
+            # a set that has been heard begins anew from its opening: there is no picking it up mid-way
+            _ui_log("the audio process is started again" + (": the set begins anew from its opening"
+                                                            if self.last_telemetry is not None else ""))
         ctx = mp.get_context("fork")
         parent, child = ctx.Pipe()
         init = {
             "genre": self.genre, "variant": self.variant, "bpm": self.bpm,
             "volumes": dict(self.volumes), "master": self.master, "muted": self.muted,
-            "seed": (int(time.time()) & 0xFFFFFF) if self.seed is None else self.seed, "ppid": os.getpid(),
+            "seed": self._drawn if self.seed is None else self.seed, "ppid": os.getpid(),
         }
-        self._error = None
+        if not again:
+            self._error = None
+        self._stale = self._error is not None
+        self._died = False
         self._backend_name = None
-        self.status = "starting"
+        self.status = "error: " + self._error if self._stale else "starting"
         self._unsent.clear()
-        self.proc = ctx.Process(target=audio_main, args=(child, init, self.backend, parent),
-                                daemon=True, name="junglekit-audio")
-        self.proc.start()
+        proc = ctx.Process(target=audio_main, args=(child, init, self.backend, parent),
+                           daemon=True, name="junglekit-audio")
+        try:
+            proc.start()
+        except OSError as exc:
+            # the system would not fork it (short of memory, say): this counts as a death, so the next
+            # start is a start again
+            for end in (parent, child):
+                end.close()
+            _ui_log(f"the audio process could not be started: {exc}")
+            self._error = "audio process could not start (see audio.log)"
+            self._died, self._stale = True, False
+            self.status = "error: " + self._error
+            return
+        self.proc = proc
         child.close()
         self.conn = parent
 
@@ -956,14 +1169,18 @@ class AudioClient:
             self._unsent.clear()
         finally:
             self._closing = False
+        self._died = self._stale = False
         if self.status != "off":
             self.status = "stopped"
 
-    def _reap(self, patience: float) -> None:
-        """Wait for the audio process to end, help it along if it does not, and forget it."""
+    def _reap(self, patience: float) -> Optional[int]:
+        """Wait for the audio process to end, help it along if it does not, and forget it. Returns
+        its exit code (negative: the signal that ended it), or None when it had to be helped."""
         proc, self.proc = self.proc, None
         try:
             proc.join(timeout=patience)
+            if not proc.is_alive():
+                return proc.exitcode
             for kill in (proc.terminate, proc.kill):
                 if not proc.is_alive():
                     break
@@ -971,6 +1188,7 @@ class AudioClient:
                 proc.join(timeout=1.0)
         except Exception:
             pass
+        return None
 
     def poll_telemetry(self) -> Optional[Telemetry]:
         """Drain pipe messages and return the newest Telemetry of this drain (or None)."""
@@ -988,9 +1206,16 @@ class AudioClient:
                     self.status = "on"
                     self._backend_name = msg[1]
                     self._error = None
+                    self._stale = False
                 elif kind == "error":
                     self._error = str(msg[1])
                     self.status = "error: " + self._error
+                    self._stale = False
+                elif kind == "starting":            # a fault before the first bar is over; no sound yet
+                    self.status = "starting"
+                    self._backend_name = None
+                    self._error = None
+                    self._stale = False
             if self.proc is not None and not self.proc.is_alive():
                 self._lost()                # gone without the pipe saying so
         except (EOFError, OSError):
@@ -1005,7 +1230,9 @@ class AudioClient:
 
     def _lost(self) -> None:
         """The pipe to the audio process is gone. Unless ``stop()`` is doing that, the process has
-        died: say so (its own last word stands, if it had one) and clear the way for ``start()``."""
+        died: say so and clear the way for ``start()``. A process that was killed, or ended with an
+        error, cannot write that to audio.log itself, so it is written from here; one that ended
+        on its own after a last word (it gave up on the players) leaves that word standing."""
         if self.conn is not None:
             try:
                 self.conn.close()
@@ -1017,10 +1244,25 @@ class AudioClient:
             if not self.status.startswith("error"):
                 self.status = "stopped"
             return
-        if self.proc is not None:
-            self._reap(1.0)
-        if self._error is None:
-            self._error = "the audio process stopped (see audio.log)"
+        code = self._reap(1.0) if self.proc is not None else None
+        word = None
+        if code is not None and code < 0:
+            try:
+                name = signal.Signals(-code).name
+            except ValueError:
+                name = "an unknown signal"
+            oom = ", as the system does when it runs out of memory" if -code == signal.SIGKILL else ""
+            _ui_log(f"the audio process was killed by signal {-code} ({name}{oom})")
+            word = f"audio process killed (signal {-code}, see audio.log)"
+        elif code:
+            _ui_log(f"the audio process ended with exit code {code}")
+            word = f"audio process exited (code {code}, see audio.log)"
+        elif self._error is None or self._stale:
+            _ui_log("the audio process ended without saying why")
+        if word is not None or self._error is None or self._stale:
+            self._error = word or "the audio process stopped (see audio.log)"
+        self._stale = False
+        self._died = True
         self.status = "error: " + self._error
 
     def _send(self, *msg: Any) -> None:

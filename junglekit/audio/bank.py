@@ -34,7 +34,9 @@ the queue so that it is there for a later one.
 The workers are looked after. One that dies, is stopped for long or does not come back from a job
 is replaced, and its job goes to another worker; a sound is given up only when two workers have
 died or hung while they were building it. Workers that keep dying as fast as they are replaced
-(beyond one loss of the whole pool) are given up, and sounds are then built on demand.
+(beyond one loss of the whole pool) are given up, and sounds are then built on demand. A worker
+hands the memory of each build back to the system, and one that has built many sounds or holds much
+memory all the same makes way for a fresh one, so that a long set does not grow the pool.
 
 The ``Bank`` object is used from one thread only. Workers are forked in ``start()``; call it before
 the process starts any threads. (A replacement is forked later, from the thread that uses the
@@ -69,6 +71,9 @@ from .core import SR
 BANK_VERSION = 2                 # bump to throw away every cached sound by hand (the keys follow the code by themselves)
 BUILD_LIMIT_S = 120.0            # a worker that builds one sound for longer than this is replaced
 STOP_LIMIT_S = 5.0               # ... and so is a worker that has been stopped for this long
+WORKER_JOBS = 400                # a worker makes way for a fresh one after this many sounds ...
+WORKER_MB = 250.0                # ... or once this much memory is its own: what a long run of builds
+#                                  leaves behind in a process goes back to the system only when it ends
 PRUNE_KEEP_S = 600.0             # cache files written or read this recently stay when the cache is pruned:
 #                                  another program (the app beside an export) may be using them
 _PKG = __name__.rsplit(".", 1)[0]
@@ -534,11 +539,12 @@ def prune(directory: str | None = None, limit_mb: float = 1024.0, keep_s: float 
 # A bank and its workers talk over one socket pair per worker: pickled messages, each behind its
 # length in eight bytes. A job is (fn, args, key, persist, code), or None to end the worker; code
 # is the fingerprint of the code that the key was made from. The worker answers twice: (key, None,
-# None, False) as soon as it starts on the job, and then the reply, (key, True, value, was it
-# built) or (key, False, what went wrong, False). The bank reads all of this piece by piece without
-# ever blocking, so that a worker which is stopped or dies in the middle of a reply holds nobody
-# up. The first answer tells it whose doing a death was: a worker that goes before it has started
-# on a sound was not killed by that sound.
+# None, False, False) as soon as it starts on the job, and then the reply, (key, True, value, was
+# it built, last) or (key, False, what went wrong, False, last), where last says that the worker
+# ends after this reply and wants a fresh one in its place. The bank reads all of this piece by
+# piece without ever blocking, so that a worker which is stopped or dies in the middle of a reply
+# holds nobody up. The first answer tells it whose doing a death was: a worker that goes before it
+# has started on a sound was not killed by that sound.
 
 _MORE = object()        # a reply is on its way
 _GONE = object()        # the worker has closed its end
@@ -635,6 +641,30 @@ def _own_stdio() -> None:
         setattr(sys, name, new)
 
 
+def _trimmer():
+    """glibc's malloc_trim, which hands the free memory of the heap back to the system; None where the
+    C library has no such function."""
+    try:
+        import ctypes
+        trim = ctypes.CDLL(None).malloc_trim
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        return trim
+    except Exception:
+        return None
+
+
+def _own_mb() -> float:
+    """Memory that this process holds on its own (not shared with its parent or the other workers), in
+    MB; 0.0 where the system does not say."""
+    try:
+        with open("/proc/self/smaps_rollup", "rb") as f:
+            return sum(int(line.split()[1]) for line in f
+                       if line.startswith((b"Private_Clean:", b"Private_Dirty:"))) / 1024.0
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
 def _worker_main(sock, directory: str, ppid: int) -> None:
     global _ACTIVE_DIR
     _ACTIVE_DIR = directory
@@ -643,6 +673,14 @@ def _worker_main(sock, directory: str, ppid: int) -> None:
         os.nice(4)
     except OSError:
         pass
+    # A build leaves its scratch arrays to malloc, which keeps the freed memory for later; over a long
+    # set that adds up in every worker. It is handed back after each job (and at the start, for what
+    # this process has let go of from its parent), and a worker that holds much all the same, or has
+    # built many sounds, makes way for a fresh one.
+    trim = _trimmer()
+    if trim is not None:
+        trim(0)
+    jobs, last = 0, False
     began = [(0.0, 0.0)]      # start of the build that runs, and the standstill counted until then
     still = [0.0]             # seconds this process has stood still so far
 
@@ -676,22 +714,30 @@ def _worker_main(sock, directory: str, ppid: int) -> None:
             return
         fn, args, key, persist, code = job
         try:
-            sock.sendall(_frame((key, None, None, False)))      # the job is here and begun
+            sock.sendall(_frame((key, None, None, False, False)))      # the job is here and begun
         except OSError:
             return
         began[0] = (time.monotonic(), still[0])
         try:
             value, built = _obtain(Spec(fn, args, key, persist, code), directory)
-            data = pickle.dumps((key, True, value, built), protocol=pickle.HIGHEST_PROTOCOL)
+            data = pickle.dumps((key, True, value, built, last), protocol=pickle.HIGHEST_PROTOCOL)
         except Exception:
             text = f"{fn} {args[:200]}\n{traceback.format_exc()}"
-            data = pickle.dumps((key, False, text, False), protocol=pickle.HIGHEST_PROTOCOL)
+            data = pickle.dumps((key, False, text, False, last), protocol=pickle.HIGHEST_PROTOCOL)
+        value = None
         began[0] = (0.0, 0.0)
         try:
             sock.sendall(len(data).to_bytes(8, "big"))
             sock.sendall(data)
         except OSError:
             return
+        if last:
+            return
+        del data
+        jobs += 1
+        if trim is not None:
+            trim(0)
+        last = jobs >= WORKER_JOBS or _own_mb() > WORKER_MB
 
 
 class _Worker:
@@ -732,6 +778,7 @@ class Bank:
         self.deadline: float | None = None   # live: ``get`` waits no longer than this (time.monotonic())
         self.waited = 0.0                    # time ``get`` has spent waiting for workers under a deadline
         self.lost = 0                        # workers that died or had to be replaced
+        self.retired = 0                     # workers that made way for fresh ones after building their share
         self.in_worker = None                # called in a freshly forked worker: the owner lets go of what
         #                                      the worker has inherited from it and will never use
         self._log = log
@@ -747,6 +794,7 @@ class Bank:
         self._size = 0                       # workers of the pool as ``start`` forked it
         self._lost_at = 0.0
         self._spawn_at = 0.0                 # no replacement is forked before this time
+        self._fresh = 0                      # retired workers whose successors are still to be forked
         self._watched = 0.0                  # last look at the worker processes: time, and CPU time used by then
         self._cpu = 0.0
         self._started = False                # ``start`` has forked workers
@@ -1100,10 +1148,10 @@ class Bank:
             if msg is _MORE:
                 return
             job = w.job
-            if msg is _GONE or job is None or type(msg) is not tuple or len(msg) != 4 or msg[0] != job.key:
+            if msg is _GONE or job is None or type(msg) is not tuple or len(msg) != 5 or msg[0] != job.key:
                 self._lose(w, "died" if msg is _GONE else "answered out of turn")
                 return
-            key, ok, value, built = msg
+            key, ok, value, built, last = msg
             if ok is not None:
                 break
             w.began = True                  # it has started on the job; the sound itself comes later
@@ -1117,6 +1165,22 @@ class Bank:
             self._store(key, value)
         else:
             self._fail(key, value)
+        if last:
+            self._retire(w)
+
+    def _retire(self, w: _Worker) -> None:
+        """Let a worker go that ends after its reply (it has built its share), and have a fresh one
+        forked in its place. Unlike a loss this is no news, and it does not count against the pool."""
+        if w not in self._workers:
+            return
+        self._workers.remove(w)
+        try:
+            w.sock.close()
+        except Exception:
+            pass
+        self._zombies.append(w.pid)                 # gone in a moment: reaped without waiting
+        self._fresh += 1
+        self.retired += 1
 
     def _hand_out(self, now: float) -> None:
         if not (self._queue or self._later):
@@ -1243,11 +1307,15 @@ class Bank:
             self._reap()                    # the rest are reaped by ``pump``
 
     def _refill(self, now: float) -> None:
-        """Fork replacements for lost workers."""
-        while len(self._workers) < self.n_workers and now >= self._spawn_at and not self._closed:
+        """Fork replacements for lost workers, and fresh ones for retired workers at once."""
+        while len(self._workers) < self.n_workers and (now >= self._spawn_at or self._fresh) and not self._closed:
             if self._spawn():
-                self._say(f"bank: worker {self._workers[-1].pid} started as a replacement")
+                if self._fresh:
+                    self._fresh -= 1
+                else:
+                    self._say(f"bank: worker {self._workers[-1].pid} started as a replacement")
             else:
+                self._fresh = 0
                 self._after_loss(now)
                 break
 

@@ -41,10 +41,10 @@ Requirements:
 * A terminal with 24-bit colour and a monospace font that has the block and box-drawing glyphs.
 * Optional: Pillow, only for `--snapshot`.
 
-The first seconds of a new track are composed while the previous one plays. On the very first
-start the opening is beatless so that music begins within about a second, while the first break is
-still being built. A sound that is not ready when its bar comes up is left out of that bar rather
-than waited for, and `~/.cache/junglekit/audio.log` says which. Built sounds are kept in
+The first seconds of a new track are composed while the previous one plays. Every start opens with
+eight beatless bars, so the music begins within about a second while the first break is still being
+built. A sound that is not ready when its bar comes up is left out of that bar rather than waited
+for, and `~/.cache/junglekit/audio.log` says which. Built sounds are kept in
 `~/.cache/junglekit/bank` (up to 1 GB, least recently
 used files are removed first), so later starts are quicker. After an update, the sounds whose code
 changed are built again the same way.
@@ -52,10 +52,10 @@ changed are built again the same way.
 A few ways to start it:
 
 ```bash
-junglekit                                   # where you left off
+junglekit                                   # where you left off (Atmospheric the very first time)
 junglekit -g atmospheric --genre-variant focus
 junglekit -g jungle --genre-variant rave -s canopy
-junglekit --seed 7                          # replay set number 7
+junglekit --seed 7 -g liquid                # set number 7, in Liquid
 junglekit --no-audio                        # visuals only
 junglekit --screensaver                     # no HUD, scenes change by themselves, any key exits
 junglekit --export-audio set.wav --minutes 10 -g liquid
@@ -135,8 +135,9 @@ playing, the chord, the section and the drops all reach the visuals about 47 tim
 | 6 | `skyline` | waterfront skyline whose windows are a spectrum analyser | `cobalt_dusk`, `amber_rain`, `emerald_night` |
 | 7 | `reactor` | plasma torus, stereo scope and beat ring | `plasma_ring`, `acid_torus`, `monochrome_scope` |
 
-Each scene starts with a style of its own; press `l` to keep the style you have when you change
-scenes.
+Each scene brings a style of its own when you change to it, or start on it with `-s` or
+`start_scene`; press `l` to keep the style you have. A plain start comes back in the style and mood
+you left, and the very first start plays Atmospheric.
 
 ## How the music is made
 
@@ -147,16 +148,17 @@ scenes.
   drums and cymbals as resonating heads and plates) is recorded with close, overhead and room
   microphones, sent through tape and vinyl, sampled by a model of a twelve-bit sampler and pitched
   up by changing the clock, which is where the tight, high sound of jungle breaks comes from.
-* *Drum machines* (`tr808.py`, `tr909.py`): the sixteen voices of the TR-808 and the eleven of
-  the TR-909, built from the circuits: bridged-T resonators, the six-oscillator metal of the 808's
-  hats and cowbell, the 909's swept kick and its six-bit cymbal samples.
+* *Drum machines* (`tr808.py`, `tr909.py`, `machines.py`): the voices of the TR-808 and the
+  TR-909, built from the circuits: bridged-T resonators, the six-oscillator metal of the 808's
+  hats, the 909's six-bit cymbal samples. Under the break's own kick plays a layer kick whose
+  pitch glides down onto the track's key.
 * *Bass* (`bass.py`): sub, 808 boom, reese, FM, deep and upright bass on one voice that glides and
   never clicks.
 * *Keys, mallets, pads, leads* (`keys.py`, `mallets.py`, `pads.py`, `leads.py`): tine and FM
   electric pianos, a workstation piano, organ and sampled-chord stabs; vibraphone, bells, kalimba,
   marimba and music box; string, choir, glass and tape pads; flute, pan pipes, voice, harp and koto.
 * *Atmosphere and effects* (`atmos.py`, `sfx.py`): rain, surf, wind, forest and city at night,
-  vinyl surface and tape hiss; risers, reverse cymbals, impacts, sub drops, thunder and chimes.
+  vinyl surface; risers, reverse cymbals, impacts, sub drops, thunder and chimes.
 
 **The composer** (`composer.py`, `tracks.py`, `parts.py`, with its song book in `stylebook.py` and
 `harmony.py`). A track is drawn from 12 arrangements, 86 chord progressions and 81 ways of chopping
@@ -164,7 +166,7 @@ a break, in a key that fits the track before it. The composer writes the basslin
 the melody and its variations, decides where the bass drops out and where the fills go, and keeps
 varying the bars as it goes. A DJ model then chooses one of ten ways to bring
 the next track in (long blend with a bass swap, quick cut on the one, echo out, double drop, and
-so on) and when to do it.
+so on), each about as often as the mood calls for, and when to do it.
 
 **The desk** (`render.py`, `engine.py`). Each of the two decks has seven stem buses with filters,
 ducking, and sends to convolution reverbs and a tempo-synced echo. The master bus has a mid/side
@@ -172,9 +174,10 @@ equaliser, a glue compressor, a look-ahead limiter, a soft clipper and a true-pe
 hand on the master fader brings the fullest sections of every track to about -13.5 LUFS, so the
 drops of a set land at the same loudness; lighter grooves, builds, bridges and breakdowns sit a
 little to a few dB under them, and a lighter section whose drums come out quieter than it was
-arranged gets up to 2 dB of make-up. Neither works against a fader you have pulled down. True
-peaks stay below -1 dBTP, and the stereo image narrows below about 75 Hz (the sub sources
-themselves are mono).
+arranged gets up to 2 dB of make-up. Both listen to the mix as it would sound with every fader at
+unity, so a fader you move changes what it moves and nothing else. True peaks stay below -1 dBTP.
+The stereo image narrows below about 75 Hz (the sub sources themselves are mono) and a little above
+3 kHz, so the snap of the drums stays in the middle.
 
 Audio runs in its own process at 48 kHz, so the picture can never make the sound stutter. Sounds
 are built by background workers a few bars before they are needed.
@@ -188,18 +191,21 @@ junglekit --export-audio drop.wav --minutes 2 -g jungle --variant rave --start d
 
 `--export-audio` writes a 48 kHz, 16-bit stereo WAV faster than real time. `--seed N` chooses the
 set: the same seed gives the same tracks in the same order, in the app and in an export (an export
-uses seed 42 unless told otherwise; the app picks a new set on every start). `--start drop` begins
-at a track's first drop instead of its intro.
+uses seed 42 unless told otherwise). The app picks a new set number on every start and shows it on
+the boot screen and in the help (`?`). When you quit, it prints the command that plays the set again
+from its first track, for example `junglekit --seed 48213 -g atmospheric --genre-variant focus`: a
+set number gives the same set in the style, mood and tempo it began with. `--start drop` begins at
+a track's first drop instead of its intro.
 
 ## Command line
 
 | Flag | |
 |---|---|
-| `-s`, `--scene SCENE` | start on a scene, by key or number |
+| `-s`, `--scene SCENE` | start on a scene, by key or number; its style comes along unless the style is locked |
 | `-g`, `--genre STYLE` | style of the set |
 | `--genre-variant MOOD` | `focus`, `cruise` or `rave` (or `0`, `1`, `2`) |
 | `--bpm BPM` | hold this tempo (120 to 200) instead of following the set |
-| `--seed N` | replay set N |
+| `--seed N` | replay set N (the number the app shows) |
 | `--mode ascii\|blocks` | render mode |
 | `--fps N` | frames per second, 4 to 60 (default 30) |
 | `-c`, `--companion ID` | `gemma`, `neon`, `claude` or one of your own |
@@ -224,7 +230,13 @@ in `~/.config/junglekit/state.json` and comes back on the next start; a line you
 The companions (Gemma-chan, Neon-chan and Claude) are TOML files in `junglekit/companions/`. To
 add your own, copy one to `~/.config/junglekit/companions/` and change it; `C` cycles through them.
 
-If there is no sound, the reason is on the boot screen and in `~/.cache/junglekit/audio.log`.
+If there is no sound, the reason is on the boot screen and in the mixer, and
+`~/.cache/junglekit/audio.log` names every player that was tried and how it ended, with what to
+install when there is none. When the sound server goes away (a PipeWire or PulseAudio restart, a slow
+resume from suspend), the set waits where it was and comes back by itself as soon as a player plays
+again; the players are tried for a minute. If the audio process ends (it gave up, or the system ran
+out of memory), the app starts it again after 2, 5 and 15 seconds and then every minute; the set
+then begins again from its opening, and the HUD says AUDIO RESTARTED once the sound is back.
 
 ## Tests
 

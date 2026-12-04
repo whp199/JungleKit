@@ -83,8 +83,9 @@ ch oh cr rd  6-bit PCM. The original is a recording of real cymbals, so the sour
     groups in two speeds, the rattle of the hat pair (one pair of cymbals for both hat samples), a
     stick tick, and for the ride a 0.2 s ping over tone partials and a wash that swells for 60 ms.
     It is "recorded" at the playback clock, divided by its own 10 ms RMS envelope (so that six bits
-    are always used: the decay comes back in analogue) and stored as 64 levels at an RMS of 0.3 of
-    full scale: 8192 samples closed hat (0.20 s), 24576 open hat (0.61 s), 32768 crash and ride
+    are always used: the decay comes back in analogue; the ride's 2 ms stick hit is over before that
+    envelope rises and keeps its own level) and stored as 64 levels at an RMS of 0.3 of full scale:
+    8192 samples closed hat (0.20 s), 24576 open hat (0.61 s), 32768 crash and ride
     (0.82 s). Clock: a two-gate CMOS oscillator, 1 / (2.2 x 12 k x 470 pF) = 80.6 kHz, halved by a
     flip-flop: 40 kHz x 2^(tune/12); the machine has TUNE on crash and ride only (6.8 k + 10 k pot:
     29 .. 71 kHz), and a 30 kHz clock is `tune` = -5. Playback is exact: a zero-order hold
@@ -747,17 +748,23 @@ def _hat_pair():
     return hp
 
 
-def _to_rom(x: np.ndarray) -> np.ndarray:
+def _to_rom(x: np.ndarray, tick: np.ndarray | None = None) -> np.ndarray:
     """The level compressor, the 6-bit converter and the playback VCA's transfer curve.
 
     The recording is divided by its own 10 ms RMS envelope (the decay comes back in analogue), set to
     an RMS of 0.3 of full scale and stored as 64 codes. On playback the weighted resistors (5 k ..
     160 k) feed 22 ohm, so a code is (code - 31.5) x 0.68 mV on the collector of the swing VCA, whose
     emitter current is base current x (exp(v / 25.85 mV) - 1): the staircase keeps its 64 steps but
-    they are no longer equal. Returns that curve at unit gain (+1.56 .. -0.68)."""
+    they are no longer equal. Returns that curve at unit gain (+1.56 .. -0.68).
+
+    ``tick`` (a stick hit of a millisecond or two, at the start) joins behind the compressor: it is over
+    before a 10 ms detector has risen, so it reaches the converter at its own level, and the top codes
+    clip what is left over."""
     e = np.sqrt(smooth(x * x, 0.010 * _FCK / SR))
     y = x / np.maximum(e, 1e-4 * float(np.max(e)))
     y *= 0.30 / math.sqrt(float(np.mean(y * y)))
+    if tick is not None:
+        y[:len(tick)] += tick
     s = (np.clip(np.rint(y * 31.5 + 31.5), 0.0, 63.0) - 31.5) * (1.0 / 31.5)
     return np.expm1(_K_PCM * s) * (1.0 / _K_PCM)
 
@@ -767,6 +774,7 @@ def _rom(kind: str) -> np.ndarray:
     if rom is not None:
         return rom
     rng = rng_for("tr909.rom", kind)
+    tick = None
     if kind in ("ch", "oh"):
         closed = kind == "ch"
         k, m = (8192, 16384) if closed else (24576, 32768)
@@ -809,10 +817,10 @@ def _rom(kind: str) -> np.ndarray:
                           lambda fc: 2.8 * (fc / 1000.0) ** -0.3, sigma=3.5, p_fast=0.3, fast_mult=0.5,
                           slow_mult=1.1)
         x = (plo + phi) + 0.28 * (wlo + whi) + 0.42 * (tlo + thi)
-        nt = 320
-        x[:nt] += 0.8 * np.exp(-t[:nt] / 0.0006) * _noise_rom(rng, nt, [("bhp", 2500.0, 2), ("blp", 11000.0, 2)])
+        nt = 120                                 # the stick on the bow: about 2 ms, under the compressor (_to_rom)
+        tick = np.exp(-t[:nt] / 0.001) * _noise_rom(rng, nt, [("bhp", 2500.0, 2), ("blp", 11000.0, 2)])
     x += 10.0 ** (-64.0 / 20.0) * _noise_rom(rng, k, [("blp", 17000.0, 6)])      # microphone and tape noise
-    rom = _CACHE[("rom", kind)] = _to_rom(x)
+    rom = _CACHE[("rom", kind)] = _to_rom(x, tick)
     return rom
 
 

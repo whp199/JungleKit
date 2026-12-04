@@ -34,7 +34,7 @@ idle = [
 talk = [
   "The composer designs each track before it plays: a key, a chord loop, a hook, a break, an arrangement. Then it mixes it into the next one.",
   "Each break starts as a modelled funk drummer on a modelled kit, is recorded to tape, pressed to vinyl, sampled, and pitched up—and only then sliced.",
-  "Every start plays a different set. Start with `--seed 7` and you get the same one each time; `--export-audio set.wav` writes one to disk.",
+  "Every start plays a different set, and its number is on the boot screen and the help page. Start with `--seed` and that number to hear it again; `--export-audio set.wav` writes one to disk.",
   "Press [m] for the stem mixer, [b] to change the mood, or [space] to call a drop: one bar of build, then the crash.",
 ]
 mixer = [
@@ -44,7 +44,7 @@ fill = [
   "Cued for the next bar—listen for how the drums turn the corner and land back on beat one.",
 ]
 next = [
-  "Next track cued. The composer waits for the next eight-bar line and starts the mix there.",
+  "Next track cued. The composer waits for the next four-bar line and starts the mix there.",
   "Mixing the next one in. Give it a few bars and the new title takes over the now-playing line.",
   "On to the next track: a new key, new chords, a new break. Same set.",
   "Skipping ahead. The track coming in was composed for this set and will not come round again.",

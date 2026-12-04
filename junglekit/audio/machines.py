@@ -8,16 +8,18 @@
 with no sub (body 95-135 Hz, gone after 60 ms); the weight on the records comes from a second,
 synthetic layer. Two families of that layer are covered by one model with five numbers:
 
-    gliding sine kick   pitch 250-420 Hz -> 55-90 Hz, time constant 5-13 ms (fast) or 27-32 ms
-                        (slow); level -20 dB after 100-240 ms; click 1-11 dB under the body with a
-                        centroid of 2.3-7.5 kHz lasting 1-4 ms; clean (2nd harmonic <= -20 dB)
-    soft two-step kick  pitch 110-280 Hz -> 60-70 Hz, time constant 10-14 ms; -20 dB after
+    gliding sine kick   pitch 250-420 Hz -> a tail of 44-62 Hz, time constant 5-13 ms (fast) or
+                        27-32 ms (slow); level -20 dB after 100-240 ms; click 1-11 dB under the body
+                        with a centroid of 2.3-7.5 kHz lasting 1-4 ms; clean (2nd harmonic <= -20 dB)
+    soft two-step kick  pitch 110-280 Hz -> a tail of 44-62 Hz, time constant 10-14 ms; -20 dB after
                         125-165 ms; soft click 13-16 dB under the body; warm (2nd harmonic -6 dB,
                         3rd -14 dB)
 
 The body is a sine whose frequency follows ``f1 + (f0 - f1) * exp(-t / tc)`` (plus an optional slow
 sag), with explicit 2nd and 3rd harmonics for warmth, so the spectrum is exactly what was asked
-for and nothing aliases. ``tune`` (semitones) lets the composer land the tail on the key note.
+for and nothing aliases. The composer lands the tail ``f1`` on the key note (F1..B1, under the body
+of the break's own kick) and leaves the sweep's start where the sheet has it; ``tune`` (semitones)
+moves the whole kick, sweep and tail together.
 """
 from __future__ import annotations
 

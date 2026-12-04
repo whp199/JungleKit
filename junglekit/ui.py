@@ -757,18 +757,33 @@ HELP_KEYS: list[tuple[str, str]] = [
 HELP_KEY_W = max(len(k) for k, _ in HELP_KEYS)
 
 
+def set_number(app) -> int | None:
+    """The number of the set that is playing (the composer's seed), or None while the app runs without sound."""
+    return getattr(app, "set_number", None) if getattr(app, "audio", None) is not None else None
+
+
 def draw_help(cv, app):
     acc, acc2 = app.companion.accent, app.companion.accent2
     n = len(HELP_KEYS)
     # A blank line above and below the list once the box clears the HUD rows with them
     pad = 1 if cv.h >= n + 8 else 0
     x, y, w, h = _center_box(cv, HELP_KEY_W + 40, n + 2 + 2 * pad)
-    panel(cv, x, y, w, h, acc, title="? JUNGLEKIT CONTROLS")
+    title = "? JUNGLEKIT CONTROLS"
+    panel(cv, x, y, w, h, acc, title=title)
     shown = max(0, min(n, h - 2 - 2 * pad))
     for i, (k, d) in enumerate(HELP_KEYS[:shown]):
         ry = y + 1 + pad + i
         cv.text(x + 3, ry, k, acc2)
         cv.text(x + 5 + HELP_KEY_W, ry, _fit(d, w - 8 - HELP_KEY_W), TEXT)
+
+    # The set's number and the flag that plays it again sit in the top border, right of the title, so the
+    # list keeps its rows
+    n_set = set_number(app)
+    if n_set is not None:
+        for tag in (f" set {n_set} · --seed {n_set} ", f" set {n_set} "):
+            if len(tag) <= w - len(title) - 8:
+                cv.text(x + w - 2 - len(tag), y, tag, DIM)
+                break
 
     # The closing hint sits in the bottom border, the way the title sits in the top one
     footer = "press any key to close"
@@ -796,8 +811,11 @@ def boot_lines(app):
         audio = f"online · {app.audio.backend_name}"
     else:
         audio = "starting"
+    lines.append(("Style", f"{app.style_title} · {app.mood_label}"))
+    n_set = set_number(app)
+    if n_set is not None:
+        lines.append(("Set number", f"{n_set} · --seed {n_set} plays it again"))
     return lines + [
-        ("Style", f"{app.style_title} · {app.mood_label}"),
         ("Audio output", audio),
         ("Visual decks", f"{len(app.scene_classes)} procedural scenes"),
         ("Companion link", f"{app.companion.name.upper()} online"),

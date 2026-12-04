@@ -122,7 +122,7 @@ greeting = [
 idle = [
   "There's a calm inside 170 BPM—when the drums move fast enough, the chords feel weightless.",
   "Gemma insists Drumfunk is 'relaxing.' I prefer Liquid over a rainy waterfront, personally.",
-  "Press [n] when you want a new track. I'll wait for the phrase to turn and bring it in from there.",
+  "Press [n] when you want a new track. I'll wait for the next four-bar line and bring it in from there.",
   "Watch the sub-bass envelope bend the perspective lines. Everything here is listening to the mix.",
 ]
 talk = [
@@ -139,7 +139,7 @@ fill = [
   "Cued for the next bar. Listen for where the drums land.",
 ]
 next = [
-  "Next track. I'll bring it in at the turn of the phrase.",
+  "Next track. I'll bring it in on the next four-bar line.",
   "Changing the record, {human}. A few more bars of this one, then the new one takes the room.",
   "Something new on the second deck. Let it rise through the mix.",
   "Moving on. Every track in this set is played once, then it's gone.",
