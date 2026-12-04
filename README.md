@@ -163,14 +163,17 @@ you left, and the very first start plays Atmospheric.
 
 **The composer** (`composer.py`, `tracks.py`, `parts.py`, with its song book in `stylebook.py` and
 `harmony.py`). A track is drawn from 12 arrangements, 86 chord progressions and 81 ways of chopping
-a break, in a key that fits the track before it. The composer writes the bassline, the chords,
-the melody and its variations, decides where the bass drops out and where the fills go, and keeps
-varying the bars as it goes. A DJ model then chooses one of ten ways to bring
-the next track in (long blend with a bass swap, quick cut on the one, echo out, double drop, and
-so on), each about as often as the mood calls for, and when to do it.
+a break, in a key that fits the track before it, never on that track's chord progression and,
+wherever another fits, not on its bass lines. The composer writes the bassline, the chords, the
+melody and its variations, decides where the bass drops out and where the fills go, and keeps
+varying the bars as it goes. A DJ model then chooses one of ten ways to bring the next track in
+(long blend with a bass swap, quick cut on the one, echo out, double drop, and so on), each about
+as often as the mood calls for where the two tracks' keys and tempos allow it, and when to do it.
 
 **The desk** (`render.py`, `engine.py`). Each of the two decks has seven stem buses with filters,
-ducking, and sends to convolution reverbs and a tempo-synced echo. The master bus has a mid/side
+ducking, and sends to convolution reverbs and a tempo-synced echo; the lead bus holds the sharpest
+onsets of its patches (a sampled chord stab, a bell) a little under the rest, so that they never
+pull the whole mix down at the master's limiter. The master bus has a mid/side
 equaliser, a glue compressor, a look-ahead limiter, a soft clipper and a true-peak guard. A slow
 hand on the master fader brings the fullest sections of every track to about -13.5 LUFS, so the
 drops of a set land at the same loudness; lighter grooves, builds, bridges and breakdowns sit a
@@ -236,8 +239,8 @@ If there is no sound, the reason is on the boot screen and in the mixer, and
 `~/.cache/junglekit/audio.log` names every player that was tried and how it ended, with what to
 install when there is none (or, when the audio engine itself failed to load, why). When the sound
 server goes away (a PipeWire or PulseAudio restart, a slow resume from suspend), the set waits where
-it was and comes back by itself: at once when the server makes its socket anew (within about a second
-when it starts serving a moment later), otherwise at the next round of tries, at most ten seconds
+it was and comes back by itself: at once when the server makes its socket anew (within a second or two
+when it serves a moment after that), otherwise at the next round of tries, at most ten seconds
 later; the players are tried for about a minute. If the audio process
 ends (it gave up, or the system ran out of memory), the app starts it again after 2, 5 and 15 seconds
 and then every minute; the set then begins again from its opening, and the HUD says AUDIO RESTARTED

@@ -148,6 +148,14 @@ def _ptrim(inst: tuple) -> float:
     return db(_PATCH_DB.get(inst[1], 0.0))
 
 
+# The dry peaks of the lead bus are held under this (dBFS, at the composer's level; render._PeakGuard).  Levelled by
+# loudness as above, a sampled-chord stab or a bell over a comp hits 3-4 dB harder at its onsets than a held line
+# does: -9 dBFS beside breaks at -7.5, and those onsets landed on the master's limiter, which took the whole mix down
+# with them.  Held here, only such onsets come down (the lead's loudness by 0.1-0.5 dB, its sends ring on as they
+# were); a lead that stays under it passes untouched.
+_LEAD_PEAK_DB = -13.0
+
+
 def break_spec(kw: dict) -> Spec:
     return spec("breakbeat:render", _persist=True, **kw)
 
@@ -1119,6 +1127,9 @@ _BASS_DB = {"reese": -2.0}
 # The light line that a reese style plays on its reese (_line_patch) was written for the sub. It keeps the sub's
 # level (no reese trim), so that its sine carries the weight the sub did, and its saws stand this far under the
 # reese's own (body 0.6, 4.4 dB): at full body they pile 125-400 Hz onto the body of the breaks in a calm groove.
+# On a deep root the sub's weight is its octave, which the reese has not got (write_bass): there the sine keeps the
+# reese trim, since lifted it plays a bare fundamental 2 dB over the band that is already the loudest, and the saws
+# take the trim back through the body so that they stand where they do on the roots above.
 _LIGHT_REESE_BODY = 0.6
 
 
@@ -1159,9 +1170,13 @@ def write_bass(ctx: Ctx) -> None:
         seq.append(row)
     macro = {"glide": glide}
     trim = _BASS_DB.get(patch, 0.0)
-    if patch == "reese" and tr.bass_patch.get(pat["id"], "sub") != "reese":
-        trim, macro["body"] = 0.0, _LIGHT_REESE_BODY
     lowest = min(n[2] for n in notes)
+    if patch == "reese" and tr.bass_patch.get(pat["id"], "sub") != "reese":
+        # the light line (_LIGHT_REESE_BODY): the sub's level, or on a deep root the reese's, saws alike in both
+        if lowest <= _DEEP_ROOT + 1:
+            macro["body"] = round(_LIGHT_REESE_BODY / db(trim), 3)
+        else:
+            trim, macro["body"] = 0.0, _LIGHT_REESE_BODY
     if patch in ("sub", "deep") and lowest <= _DEEP_ROOT:
         macro["tone"] = 0.75                     # the lowest roots need their harmonics to be heard
     if patch in ("sub", "sub808", "deep", "fm") and lowest <= _DEEP_ROOT + 1:
@@ -1831,6 +1846,10 @@ def write_fx(ctx: Ctx) -> None:
 # ----------------------------------------------------------------------------- buses
 
 _BASS_OPEN = {"upright": 5.0, "fm": 3.0, "reese": 4.0}
+# The light line on the reese (_LIGHT_REESE_BODY) opens it three times, not four: in a calm groove its saws at
+# 250-400 Hz sit on the body of the breaks and the pads. Never under 300 Hz, where the saws would be filtered away and
+# the line would play as the sub it stands in for.
+_LIGHT_REESE_OPEN = (3.0, 300.0)
 # The kick's energy trim (stylebook) lifts the layer kick by up to 1.6 dB in the calmer grooves over this curve, where
 # it would otherwise sit about 10 dB under a held bass at 30-90 Hz. A sheet that reaches its tail at once and holds it
 # (glide_fast: 4.5 dB more at 30-90 Hz over its first 120 ms than the other sheets) stands within about 3 dB of the
@@ -1935,8 +1954,10 @@ def track_buses(ctx: Ctx, irs: dict) -> dict:
     if blp is None:
         v = SB.curve(EM["bass"]["lp_hz"], e)
         blp = (v, v)
-    mult = _BASS_OPEN.get(patch, 1.0)
-    blp = (max(blp[0] * mult, 110.0), max(blp[1] * mult, 110.0))
+    mult, floor = _BASS_OPEN.get(patch, 1.0), 110.0
+    if pat and patch == "reese" and tr.bass_patch.get(pat["id"], "sub") != "reese":
+        mult, floor = _LIGHT_REESE_OPEN
+    blp = (max(blp[0] * mult, floor), max(blp[1] * mult, floor))
     if sec.on["bass"] <= 0.0 and "bass_lp" not in sec.auto:
         # the bus holds the drone alone. Under a root at or below G1 it lets the 2nd and 3rd harmonics through, which
         # carry that root on small speakers; a higher root is heard itself and keeps the floor, which holds its
@@ -1961,6 +1982,6 @@ def track_buses(ctx: Ctx, irs: dict) -> dict:
     elif "pad_swell" in ctx.land:
         pg = (db(4.0), 1.0)
     out["pad"] = Bus(gain=pg, lp=plp if min(plp) < 15000.0 else None, q=0.75, space=irs["hall"])
-    out["lead"] = Bus(space=irs["hall"], echo=irs["echo"])
+    out["lead"] = Bus(space=irs["hall"], echo=irs["echo"], peak=_LEAD_PEAK_DB)
     out["fx"] = Bus(space=irs["long"], echo=irs["throw"])
     return out

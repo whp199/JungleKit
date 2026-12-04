@@ -1235,6 +1235,18 @@ _AIR_HZ = 11000.0
 _AIR_KEEP_DB = 2.0
 _AIR_MAX_DB = 3.0
 
+# Breaks that turn boxy in a big room: (room from which it applies, the producer's cut).  The cross-stick, the
+# shaker and the soft kick of a soul-jazz break leave its body to the room, and with the room microphones far up
+# the room's boom at 160-200 Hz sits over everything that plays there: 2 dB less, an octave wide, and the kit
+# sounds like a kit in a room again rather than a box.
+_BOXY = {"rim_city": (0.8, [("peak", 180.0, -2.0, 1.0)])}
+
+
+def _boxy(name: str, room: float) -> list:
+    """The producer's cut for a break that turns boxy in a big room: an EQ list, empty for every other."""
+    b = _BOXY.get(name)
+    return list(b[1]) if b is not None and room >= b[0] else []
+
 
 def _sampler_loss(color: str, speed: float) -> float:
     """dB that the converter filters of sampler ``color`` take off at 10 and 12.5 kHz (the mean of the two) once
@@ -1514,6 +1526,9 @@ def _render(name, bpm, seed, take, color, crush, room):
     w *= 1.0 / (float(np.max(np.abs(w))) + 1e-12)
     air = min(_AIR_MAX_DB, 0.5 * (_sampler_loss(color, speed) - _AIR_KEEP_DB))
     gate = _hit_gate(w) if air > 0.0 else None
+    # his last touch, and on a boxy break in a big room one more: taken after the room is chosen, so the choice
+    # does not change
+    last = chain["last"] + _boxy(name, room)
 
     def master(top_db: float, os: int) -> np.ndarray:
         # clip, then the top octaves are soft-clipped on their own (the dense "air" of a sampled record)
@@ -1522,7 +1537,7 @@ def _render(name, bpm, seed, take, color, crush, room):
             o += gate * (filt.eq(o, [("peak", _AIR_HZ, air, 1.0)], tail=0.02) - o)
         # the saturator makes its own harmonics above 12 kHz on every hit: the sampler's output filter
         # (12 dB/octave at 13.5 kHz) and the producer's last touch at 10 kHz come after it
-        o = filt.eq(o, chain["last"], tail=0.02)
+        o = filt.eq(o, last, tail=0.02)
         o = fx.mono_below(o, 95.0)
         o -= np.mean(o[:, :n_bars], axis=1, keepdims=True)
         o *= core.db2lin(-1.0) / (float(np.max(np.abs(o))) + 1e-12)

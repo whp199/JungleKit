@@ -1255,14 +1255,16 @@ DJ_TRANSITIONS = [
  {"id": "double_drop_32", "bars": 32, "a_len": 32, "b_start": 17, "b_cue": ["drop"], "swap_bar": 17, "a_cue": "drop_start_plus_16",
    "b_preroll_bars": 16, "moods": {"focus": 0.0, "cruise": 0.0, "rave": 0.15}, "both_drums_bars": 24, "both_low_bars": 0,
    "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 16},
-   "step": ["A.low", "B.low", "A.hp_hz", "B.hp_hz", "A.atmos", "B.atmos"],
+   "step": ["A.low", "B.low", "A.hp_hz", "B.hp_hz", "A.atmos", "B.atmos", "A.drums"],
+   "rest": {"A.drums": (17, 1.0)},
    "A": {
-     "drums":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+     "drums":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5, -1.5,
+                    -1.5, -1.5, -1.5, -1.5],
      "low":         [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99],
      "music":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99],
      "atmos":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99, -99],
-     "hp_hz":       [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150, 150,
-                    150, 150, 150],
+     "hp_hz":       [30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300,
+                    300, 300, 300],
      "lp_hz":       [18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000,
                     18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000],
    },
@@ -1279,12 +1281,17 @@ DJ_TRANSITIONS = [
                     18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000, 18000],
    },
    "end": {"A": "cut everything on the bar line after bar 32", "B": "all 0 dB"},
-   "fx": {"bar16": "bass_out_1bar + dropout_1beat on both; one snare_build only (A's)", "bar17": "crash + impact (B)"},
-   "notes": "Bar 17 is the first bar of a drop in BOTH tracks; both drums run together at full level for 16 bars. One harmony at a time, as a "
+   "fx": {"bar16": "bass_out_1bar + dropout_1beat on both; one snare_build only (A's)",
+          "bar17": "crash + impact (B); A's drums rest on beat 1", "bar33": "crash (B)"},
+   "notes": "Bar 17 is the first bar of a drop in BOTH tracks; both breaks run together for 16 bars. One harmony at a time, as a "
            "DJ plays it: B's drop comes in whole on the one, its kick, bass, chords and atmosphere, while A keeps only its break, "
-           "high-passed at 150 Hz like a deck with its low EQ killed. A's chords and lead fade out over bar 16 as B's rise, and A's bass "
-           "and kick leave with the drop-outs of bar 16, so no two basses or pads ever sound together and the keys need only be "
-           "a fifth or less apart for the 16 bars of rising pre-drop under A."},
+           "1.5 dB down and high-passed at 300 Hz like a deck with its low EQ killed: its snap, ghosts and hats ride over B's "
+           "groove, a little denser and brighter than B alone, where a second body under it would stack two snares on every "
+           "backbeat into the limiter and leave the two drops far louder than B's own drop after them. A rests on the first "
+           "beat of bar 17, so B's drop lands alone on the one, and comes back on the next hit. A's chords and lead fade out over "
+           "bar 16 as B's rise, and A's bass and kick leave with the drop-outs of bar 16, so no two basses or pads ever sound "
+           "together and the keys need only be a fifth or less apart for the 16 bars of rising pre-drop under A. B's crash on "
+           "bar 33 covers A's cut."},
  {"id": "ambient_wash_16", "bars": 16, "a_len": 16, "b_start": 1, "b_cue": ["start"], "swap_bar": 9,
    "b_preroll_bars": 0, "moods": {"focus": 0.3, "cruise": 0.05, "rave": 0.0}, "both_drums_bars": 0, "both_low_bars": 0,
    "requires": {"bpm_delta_max": 99.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 8, "b_first_type": ["ambient", "teaser"]},

@@ -90,6 +90,7 @@ class Bus:
     echo: Spec | None = None                     # impulse response of the echo send
     comp: tuple | None = None                    # (thresh_db, ratio, attack_ms, release_ms, makeup_db)
     mute: tuple = ()                             # ((beat0, beat1), ...) silent spans (drop-outs); tails ring on
+    peak: float | None = None                    # dBFS the dry signal's peaks are held under (_PeakGuard), None: free
 
 
 @dataclass(slots=True)
@@ -270,9 +271,68 @@ class _Edge:
         self.voices = voices            # held choke voices that began before the line
 
 
+def _sliding_min(x: np.ndarray, w: int) -> np.ndarray:
+    """m[i] = min(x[i : i + w]); length len(x) - w + 1."""
+    m, span = x, 1
+    while span * 2 <= w:
+        m = np.minimum(m[:-span], m[span:])
+        span *= 2
+    if span < w:
+        m = np.minimum(m[:-(w - span)], m[w - span:])
+    return m
+
+
+class _PeakGuard:
+    """A look-ahead peak limiter on a bus's dry signal that adds no delay.
+
+    The bus holds what it will play a little ahead of the bar being rendered, so the limiter reads its next
+    ``AHEAD`` samples there instead of holding the signal back: every peak over the ceiling is met by a gain that
+    has fallen to it over the ``AHEAD`` samples before, and that comes back up with an exponential release. Below
+    the ceiling the bus passes untouched, sample for sample. Only the dry path is held: the room and the echo of a
+    hit are smooth already. A sound of the next bar that starts within ``AHEAD`` samples of its line is not in the
+    bus yet when the bar before is rendered; the gain then falls over what is left before the peak, at the line,
+    where such a sound begins from silence."""
+
+    AHEAD = 64                              # samples (1.3 ms)
+    RELEASE_MS = 40.0                       # the body of a plucked or struck note is back within a few tens of ms
+    __slots__ = ("db", "ceiling", "rate", "lu", "hist", "idle")
+
+    def __init__(self, ceiling_db: float, release_ms: float = RELEASE_MS):
+        self.db = float(ceiling_db)
+        self.ceiling = float(10.0 ** (ceiling_db / 20.0))
+        self.rate = 1.0 / (release_ms * 0.001 * SR)      # e-folds per sample
+        self.lu = -np.inf                                # log of the reduction after the last sample played
+        self.hist = np.ones(self.AHEAD - 1)              # gains before smoothing, of the last samples played
+        self.idle = True
+
+    def gains(self, ahead: np.ndarray, n: int) -> np.ndarray | None:
+        """Gains for the next ``n`` samples of the bus, from what it holds from here on (``ahead``: (2, n + AHEAD - 1)).
+        None: unity throughout."""
+        w = self.AHEAD
+        pk = np.abs(ahead).max(axis=0).astype(np.float64)
+        if self.idle and float(pk.max()) <= self.ceiling:
+            return None
+        need = 1.0 - np.minimum(1.0, self.ceiling / np.maximum(pk, 1e-12))
+        # instant reduction, exponential release: u[t] = max(need[t], u[t-1] exp(-rate)), in logs
+        ramp = self.rate * np.arange(1.0, pk.size + 1.0)
+        with np.errstate(divide="ignore"):
+            lg = np.log(need) + ramp
+        lu = np.maximum.accumulate(np.concatenate([[self.lu], lg]))[1:] - ramp
+        self.lu = float(lu[n - 1])                       # what lies past the bar may still change
+        g = np.concatenate([self.hist, 1.0 - np.exp(lu)])
+        self.hist = g[n:n + w - 1].copy()
+        # the lowest gain of the AHEAD samples up to each one, averaged over the AHEAD samples from each one: the
+        # gain reaches every peak's own value by the peak and moves in straight lines
+        cs = np.concatenate([[0.0], np.cumsum(_sliding_min(g, w))])
+        out = (cs[w:w + n] - cs[:n]) / w
+        self.idle = bool(self.lu < -11.5 and float(self.hist.min()) > 0.99999)
+        return out.astype(np.float32)
+
+
 class _BusState:
     __slots__ = ("dry", "sp", "ec", "fir_sp", "fir_ec", "key_sp", "key_ec", "live_sp", "live_ec",
-                 "voices", "cfg", "comp", "comp_cfg", "lp_state", "hp_state", "hp_last", "comp_live", "last", "edge")
+                 "voices", "cfg", "comp", "comp_cfg", "lp_state", "hp_state", "hp_last", "comp_live", "last", "edge",
+                 "guard")
 
     def __init__(self, pos: int):
         self.dry = Ring(pos)
@@ -294,6 +354,7 @@ class _BusState:
         self.hp_last = 10.0     # cutoff the high-pass ended the last bar on
         self.last: np.ndarray | None = None      # the bus signal's last sample of the bar before (None: silence)
         self.edge: _Edge | None = None           # set while a bar whose gain jumps at its line is rendered
+        self.guard: _PeakGuard | None = None     # the peak limiter of a bus whose Bus.peak is set
 
 
 def _duck_shape() -> np.ndarray:
@@ -576,8 +637,16 @@ class Renderer:
             if b.ec is not None:
                 b.ec.skip(n)
             b.last = None
+            b.guard = None                      # a bar of silence: whatever it held has been let go of
             return None
         g, cut_tails = self._gain(cfg, *cfg.gain, n, dip)
+        hold = None
+        if cfg.peak is None:
+            b.guard = None
+        else:
+            if b.guard is None or b.guard.db != cfg.peak:
+                b.guard = _PeakGuard(cfg.peak)
+            hold = b.guard.gains(b.dry.head(n + _PeakGuard.AHEAD - 1), n)
         w = None
         if e is not None and e.at == pos:
             # what the bus held from before: from the gain the bar before ended on to this bar's, over
@@ -588,13 +657,15 @@ class Renderer:
             w = ((1.0 if ga is None else ga[:k]) - (1.0 if g is None else g[:k])) * fall
         if has_dry:
             out = b.dry.take(n)
+            if hold is not None:
+                out *= hold
             if g is not None:
                 out *= g
         else:
             b.dry.skip(n)
             out = np.zeros((2, n), dtype=np.float32)
         if w is not None:
-            out[:, :k] += e.dry.take(k) * w
+            out[:, :k] += e.dry.take(k) * (w if hold is None else w * hold[:k])
         for which, ring, has, ir_spec in (("sp", b.sp, has_sp, cfg.space), ("ec", b.ec, has_ec, cfg.echo)):
             live = b.live_sp if which == "sp" else b.live_ec
             if ring is None:

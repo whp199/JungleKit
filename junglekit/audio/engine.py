@@ -108,9 +108,9 @@ WAV_FADE_IN = 0.002            # seconds: takes the click off an export that sta
 WAV_MAX_BLOCKS = (0xFFFFFFFF - 36) // (BLOCK * 4)
 WAV_MAX_SECONDS = WAV_MAX_BLOCKS * BLOCK / SR
 TELEMETRY_DELAY = 4            # blocks a Telemetry waits so the picture lands with the sound (AAudio; see _PipeSink)
-# Blocks a player's pipe holds. With the player's own 70 ms that is about a quarter of a second of sound in hand, which
-# carries the music over a moment when a busy machine keeps the audio process from running; a fader move is heard
-# that much later.
+# Blocks a player's pipe is asked to hold (the system may make it larger or smaller: see _PipeSink). With the player's
+# own 70 ms that is about a quarter of a second of sound in hand, which carries the music over a moment when a busy
+# machine keeps the audio process from running; a fader move is heard that much later.
 PIPE_BLOCKS = 8
 LAYER_KEYS = STEMS
 
@@ -677,11 +677,13 @@ def _close_player(proc, grace: float = 0.3) -> None:
 class _PipeSink:
     """Subprocess player reading raw s16le 48 kHz stereo PCM from stdin."""
 
-    delay = PIPE_BLOCKS + 2         # blocks a Telemetry waits: the pipe is kept nearly full, then the player's 70 ms
-
-    def __init__(self, proc):
+    def __init__(self, proc, blocks: int = 0):
         self.proc = proc
         self.fd = proc.stdin.fileno()
+        # blocks a Telemetry waits: the pipe is kept nearly full, then the player's 70 ms. The pipe holds ``blocks``
+        # (0: not known), as the system made it: it rounds a size up to a power of two pages, and gives a user who
+        # holds many pipes small ones that may not grow
+        self.delay = (blocks or PIPE_BLOCKS) + 2
 
     def write(self, data) -> int:
         try:
@@ -758,14 +760,20 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
             _why[name] = f"could not be started ({exc.strerror or exc})"
             continue
         fd = proc.stdin.fileno()
+        blocks = 0                          # blocks the pipe holds as the system made it (0: not known)
         try:
             import fcntl
-            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, BLOCK * 4 * PIPE_BLOCKS)
+            try:
+                fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, BLOCK * 4 * PIPE_BLOCKS)
+            finally:
+                blocks = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) // (BLOCK * 4)
         except (OSError, AttributeError, ImportError):
             pass
         os.set_blocking(fd, False)
         try:
-            os.write(fd, bytes(BLOCK * 4 * 2))
+            # the pipe starts full of silence: the set then goes to a new player at the pace the player takes it,
+            # rather than a pipe's worth at once out of the audio the render thread holds in hand
+            os.write(fd, bytes(BLOCK * 4 * (blocks or PIPE_BLOCKS)))
         except BlockingIOError:
             pass
         except OSError:
@@ -780,7 +788,7 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
         time.sleep(0.22)
         code = proc.poll()
         if code is None:
-            return _PipeSink(proc), name
+            return _PipeSink(proc, blocks), name
         _close_player(proc)
         _strikes[name] = _strikes.get(name, 0) + 1
         _why[name] = f"exited at once ({_ended(code)})"
@@ -1010,7 +1018,9 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 pending = memoryview(pcm)
                 if telem is not None:
                     held.append(telem)
-                    if len(held) > getattr(sink, "delay", TELEMETRY_DELAY):
+                    # a new player's pipe may hold less than the last one's: what is held beyond its wait goes at once
+                    delay = getattr(sink, "delay", TELEMETRY_DELAY)
+                    while len(held) > delay:
                         _tell(conn, ("telemetry", held.popleft()))
 
             n = sink.write(pending)

@@ -48,7 +48,7 @@ _DJ_FX = {
     "cut_on_one_8": ((5, "riser_4", "A"), (8, "rev_cym_1", "A"), (8, "dropout_1beat", "A"), (9, "crash", "B"),
                      (9, "impact", "B"), (9, "sub_drop", "B")),
     "double_drop_32": ((16, "bass_out_1bar", "AB"), (16, "dropout_1beat", "AB"), (17, "crash", "B"),
-                       (17, "impact", "B")),
+                       (17, "impact", "B"), (33, "crash", "B")),
     "breakdown_swap_16": ((13, "riser_4", "B"), (17, "crash", "B"), (17, "sub_drop", "B")),
 }
 # shots that build into a bar line, by the take they draw on: a deck plays one of a kind into a bar line
@@ -586,6 +586,42 @@ class Composer:
                     devs[name] = first + n - i
         return devs, land
 
+    def _builds(self, pl: Place, g0: int, g1: int) -> set:
+        """Bar lines that a deck builds into with a riser or a reverse cymbal from any of the bars ``g0`` .. ``g1`` - 1
+        it plays (none once its track is past its swap: it plays no shots any more)."""
+        out = set()
+        for g in range(max(g0, pl.g0), g1 if pl.g1 is None else min(g1, pl.g1)):
+            if pl.tout is not None and g >= pl.tout.g0 + pl.tout.swap:
+                break
+            sec, sb = pl.tr.sec_at(pl.local(g))
+            out |= {g + r for name, r in self._devices(pl, g, sec, sb, False)[0].items() if name in _BUILD_SHOTS}
+        return out
+
+    def _build_rank(self, pl: Place, line: int) -> tuple:
+        """Which deck's builds a bar line keeps: the deck whose hand-over builds into it (the recipe's build), then
+        the deck the listener follows from that line on, then the newer track."""
+        mine = False
+        for t, who in ((pl.tin, "B"), (pl.tout, "A")):
+            if t is not None:
+                mine = mine or any(who in whom and name in _BUILD_SHOTS
+                                   and t.g0 + first - 1 + int(SB.TRANSITIONS[name]["len_bars"]) == line
+                                   for first, name, whom in _DJ_FX.get(t.rec["id"], ()))
+        return mine, self._front(line) is pl, pl.tr.index
+
+    def _one_build(self, pl: Place, g: int, devs: dict) -> dict:
+        """Two decks that build into the same bar line, each with its own riser or reverse cymbal, sweep up in two
+        keys at once: a bar line keeps the builds of one deck. The other deck's build may start before this one or
+        after it, so all its bars up to the line count."""
+        mine = {g + r for name, r in devs.items() if name in _BUILD_SHOTS}
+        if not mine:
+            return devs
+        lose = set()
+        for other in self.places:
+            if other is not pl:
+                lose |= {x for x in mine & self._builds(other, g, max(mine))
+                         if self._build_rank(other, x) > self._build_rank(pl, x)}
+        return {name: r for name, r in devs.items() if name not in _BUILD_SHOTS or g + r not in lose} if lose else devs
+
     def _ctx(self, pl: Place, g: int, bpm: float, real: bool, front: bool) -> P.Ctx:
         tr = pl.tr
         local = pl.local(g)
@@ -598,6 +634,7 @@ class Composer:
                 c = int(H.BLEND_RULES[min(6, t.dist)]["pad_colour_max"])
                 cap = c if cap is None else min(cap, c)
         devs, land = self._devices(pl, g, sec, sb, quiet)
+        devs = self._one_build(pl, g, devs)
         fill = ""
         f = self._fills.get(g, "")
         if front and f:
@@ -754,6 +791,11 @@ class Composer:
                         bus.echo = irs["wash"]
                     if verb_on:
                         bus.space = irs["freeze"] if rec["id"] == "reverb_freeze_cut_8" else irs["long"]
+            rest = (rec.get("rest") or {}).get(f"{role}.drums")
+            if events is not None and rest and i + 1 == int(rest[0]):
+                # the track's drums rest on the first beats of this bar and come back in on the next hit after them:
+                # the other track's drop lands on the one alone, with its crash and impact over one break, not two
+                events[:] = [ev for ev in events if _GROUP.get(ev.stem) != "drums" or ev.beat >= float(rest[1]) - 1e-6]
             if events is not None:
                 e_send = _lin(es[min(i, len(es) - 1)]) if es else 0.0
                 r_send = _lin(rs[min(i, len(rs) - 1)]) if rs else 0.0
@@ -901,6 +943,16 @@ class Composer:
             m.is_breakdown = m.is_breakdown or mixing
         if m.is_breakdown and mixing and other_drums():
             m.is_breakdown = False
+        if mixing and held(fdeck) and sec.on["breaks"] > 0.0 and "bass" not in m.layers:
+            # A recipe that holds the drums and the bass of a section with a beat shut leaves only its music: the bar
+            # goes as hard as what plays, not as the drop or groove it strips. That is the track's own breakdown (or
+            # its calmest section), or, where the other track's drums come in under it, the section they come from.
+            calm = [s.e for s in tr.secs if s.on["breaks"] <= 0.0 and s.on["bass"] <= 0.0]
+            e = max(calm, default=min(s.e for s in tr.secs))
+            other = next((p for p in active if p.tr.index % 2 != fdeck), None)
+            if other is not None and other_drums():
+                e = max(e, other.tr.sec_at(other.local(g))[0].e)
+            m.intensity = float(min(sec.e, e))
         text = f"{tr.title}  ·  {tr.key_name}  ·  {bpm:.0f} BPM  ·  {m.section}"
         t = self._trans_at(g)
         if t is not None:

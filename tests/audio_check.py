@@ -1827,13 +1827,14 @@ def _job_hand_over_plays(sheets: dict) -> dict:
                     untitled.append(g)
             if rid == "double_drop_32" and t.bstart <= i < t.bars:
                 # one harmony at a time: from the drop on, the bass, kick, pads and lead are the new track's alone,
-                # while both breaks play at full level and the new bass hits on the drop's first bar
+                # while both breaks play (the old one a little under the new) and the new bass hits on the drop's
+                # first bar
                 seen["double"] += i == t.bstart
                 old = next(p for p in comp.places if p.tout is t)
                 a, b = recipe(old, g), recipe(pl, g)
                 if max(max(a[s]) for s in ("bass", "kick", "pad", "lead")) > 0.0 \
                         or min(b[s][0] for s in ("bass", "kick", "pad", "lead")) < 0.9 \
-                        or min(a["breaks"][0], b["breaks"][0]) < 0.9 \
+                        or a["breaks"][0] < 0.8 or b["breaks"][0] < 0.9 \
                         or (i == t.bstart and not plays(plan, deck, lambda ev: ev.stem == "bass")):
                     doubled.append(g)
     return {"seen": seen, "both_crash": both_crash, "missing": missing, "untitled": untitled, "doubled": doubled}
@@ -1894,8 +1895,93 @@ def test_hand_over_shots() -> None:
     assert abs(gap) <= 1.0, f"tone riser {gap:+.1f} dB against the riser"
     _ok(f"hand-overs: {seen['cut']} cut lands its crash and impact on the bar after it, {seen['echo']} echo into a "
         f"first bar titled from its first bar, {seen['double']} double drop with one bass and one harmony over two "
-        f"full breaks, no bar where both decks crash; impacts never twice in a row on a take ({pairs} pairs, every "
+        f"breaks, no bar where both decks crash; impacts never twice in a row on a take ({pairs} pairs, every "
         f"drop cue in); the tone riser {gap:+.1f} dB against the riser")
+
+
+def _job_double_drop_balance(sheets: dict) -> dict:
+    """A rave set left alone through a double drop: the old track's part of the overlap (its break's level and
+    high-pass as the recipe sets its bus), its drum hits on the drop's first bar, and whether the new track crashes on
+    the bar after the overlap, where the old track is cut (this set's new track has no crash of its own there)."""
+    comp = Composer(seed=79, genre="drill", variant=2, start=None, bank=_StubBank(sheets))
+    irs = {"wash": None, "freeze": None, "long": None}
+    got = {"overlap": [], "first": None, "end": []}
+
+    def crash(ev):
+        kw = ev.src.kwargs()
+        return ev.stem == "grit" and ((ev.src.fn == "cymbals:hit" and kw.get("piece") == "crash")
+                                      or (ev.src.fn == "machines:hit" and kw.get("voice") == "cr"))
+
+    while comp.bar < 200:
+        plan = comp.plan()
+        g = plan.bar
+        for pl in list(comp.places):
+            t = pl.tin
+            if t is None or t.rec["id"] != "double_drop_32" or not t.g0 + t.bstart <= g <= t.g0 + t.bars:
+                continue
+            i, old = g - t.g0, next(p for p in comp.places if p.tout is t)
+            if i < t.bars:
+                buses = {stem: composer_mod.Bus(gain=(1.0, 1.0)) for stem in STEMS}
+                comp._overlay(old, g, buses, None, irs)
+                got["overlap"].append((buses["breaks"].gain[0], (buses["breaks"].hp or (0.0, 0.0))[0]))
+            if i == t.bstart:
+                got["first"] = sorted(ev.beat for ev in plan.events
+                                      if ev.deck == old.tr.index % 2 and ev.stem in ("breaks", "grit"))
+            if i == t.bars:
+                got["end"].append(any(ev.deck == pl.tr.index % 2 and crash(ev) for ev in plan.events))
+    return got
+
+
+def _job_build_lines(sheets: dict) -> dict:
+    """A cruise set left alone through a cut on the one into a track whose own build runs into the bar line the cut's
+    build runs into: the decks that build into each bar line with a riser or a reverse cymbal, and the builds the
+    hand-overs ask for (bar line, deck)."""
+    comp = Composer(seed=233, genre="atmospheric", variant=1, start=None, bank=_StubBank(sheets))
+    lines, due = {}, set()
+    while comp.bar < 200:
+        plan = comp.plan()
+        g, bar_s = plan.bar, 240.0 / plan.bpm
+        for ev in plan.events:
+            kw = ev.src.kwargs() if ev.src.fn == "sfx:shot" else {}
+            if kw.get("kind") in ("riser", "tone_riser", "revcym"):
+                lines.setdefault(g + round(kw["dur"] / bar_s), set()).add(ev.deck)
+        for pl in comp.places:
+            for t, who in ((pl.tin, "B"), (pl.tout, "A")):
+                for first, name, whom in composer_mod._DJ_FX.get(t.rec["id"], ()) if t is not None else ():
+                    if who in whom and name in composer_mod._BUILD_SHOTS:
+                        n = int(composer_mod.SB.TRANSITIONS[name]["len_bars"])
+                        due.add((t.g0 + first - 1 + n, pl.tr.index % 2))
+    return {"lines": {k: sorted(v) for k, v in lines.items()}, "due": sorted(x for x in due if x[0] < 200)}
+
+
+def test_double_drop_and_builds() -> None:
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    jobs = [("double drop balance", _job_double_drop_balance, (sheets,)), ("build lines", _job_build_lines, (sheets,))]
+    dd, builds = _farm(jobs, 2, 240.0)
+    # Over the overlap the old track's break rides 1.5 dB under the new one, high-passed at 300 Hz: its snap and
+    # ghosts over the new drop, not a second body under it, which stacked two snares into the limiter on every
+    # backbeat and read to the master's ride as a drop 1 dB louder than the new track's own, so that this drop then
+    # played under the set's level
+    over = dd["overlap"]
+    assert len(over) == 16, f"double drop overlap bars met: {len(over)}"
+    bad = [(round(gn, 3), hp) for gn, hp in over if abs(_db(gn) + 1.5) > 0.05 or hp < 300.0]
+    assert not bad, f"old track's break over the double drop (gain, high-pass Hz): {bad[:4]}"
+    # the old track's drums rest on the first beat of the drop, so the new drop lands on the one alone; they are
+    # back for the rest of the bar
+    first = dd["first"]
+    assert first and first[0] >= 1.0 and len(first) >= 4, f"old track's drum hits on the drop's first bar: {first}"
+    # the cut of the old track's break at the end of the overlap is covered by the new track's crash
+    assert dd["end"] and all(dd["end"]), f"new track's crash on the bar after a double drop: {dd['end']}"
+    # one deck's builds per bar line: two risers in two keys never sweep into the same downbeat, and every build a
+    # hand-over asks for still plays
+    lines, due = builds["lines"], builds["due"]
+    both = [k for k, decks in lines.items() if len(decks) > 1]
+    assert not both, f"bar lines with builds from both decks: {both[:6]}"
+    missing = [x for x in due if x[1] not in lines.get(x[0], ())]
+    assert due and not missing, f"hand-over builds missing (bar line, deck): {missing[:6]} of {len(due)}"
+    _ok(f"double drop: the old break {_db(over[0][0]):+.1f} dB and high-passed at {over[0][1]:.0f} Hz over the "
+        f"16 bars, resting on the drop's first beat; the new track crashes where the old one is cut; builds from one "
+        f"deck per bar line ({len(lines)} lines, {len(due)} hand-over builds all played)")
 
 
 def _job_break_centre(cases: tuple) -> dict:
@@ -2209,6 +2295,50 @@ def test_halftime_air() -> None:
     _ok(f"halftime air: {got['air']:.1f} dB given to a break on the thrifty rate at 160 BPM (none at the S950's own), "
         f"its hits {lift[0]:+.1f} / {lift[1]:+.1f} dB at 10 / 12.5 kHz, between the hits {quiet[1]:+.1f} / "
         f"{quiet[2]:+.1f} dB, the 5-10 kHz gap {got['off_gap']:+.1f} -> {got['on_gap']:+.1f} dB")
+
+
+def _job_boxy_room() -> dict:
+    """rim_city in a big room built as it is and with the producer's last touch alone: the room each build chose and
+    their third-octave levels at 125-250 Hz and 1 kHz (dB)."""
+    kw = dict(name="rim_city", bpm=170.0, seed=2, take=0, color="mpc60", crush=0.3, room=0.9)
+    cut = getattr(breakbeat, "_boxy", None)
+    on, info = breakbeat._render(**kw)
+    off, info_off = on, info
+    if cut is not None:
+        try:
+            breakbeat._boxy = lambda name, room: []
+            off, info_off = breakbeat._render(**kw)
+        finally:
+            breakbeat._boxy = cut
+    m = 1 << 16
+    f = np.fft.rfftfreq(m, 1.0 / SR)
+
+    def bands(sound):
+        x = np.asarray(sound["audio"], dtype=np.float64).mean(axis=0)
+        p = np.zeros(m // 2 + 1)
+        for i in range(0, len(x) - m + 1, m // 2):
+            p += np.abs(np.fft.rfft(x[i:i + m] * np.hanning(m))) ** 2
+        return [10.0 * math.log10(p[(f >= fc * 2.0 ** (-1 / 6)) & (f < fc * 2.0 ** (1 / 6))].sum())
+                for fc in (125.0, 160.0, 200.0, 250.0, 1000.0)]
+    return {"on": bands(on), "off": bands(off), "draw": (info.get("room_draw"), info_off.get("room_draw"))}
+
+
+def test_boxy_room() -> None:
+    # a soul-jazz break whose cross-stick, shaker and soft kick leave its body to a big room turned boxy at 160-200 Hz
+    # (the room's boom over everything that plays there): the producer takes 2 dB out there on his last touch, after
+    # the room has been chosen, on that break in a room of 0.8 or more and on nothing else
+    cut = getattr(breakbeat, "_boxy", None)
+    assert cut is not None, "no break gets a cut for a boxy big room"
+    others = [(name, room) for name in breakbeat.CATALOG for room in (0.5, 0.79, 0.8, 1.0)
+              if cut(name, room) and (name, room >= 0.8) != ("rim_city", True)]
+    assert not others and cut("rim_city", 0.8) and not cut("rim_city", 0.79), f"the boxy cut reaches {others}"
+    got = _farm([("boxy room", _job_boxy_room, ())], 1, 120.0)[0]
+    d = [(a - got["on"][4]) - (b - got["off"][4]) for a, b in zip(got["on"][:4], got["off"][:4])]
+    assert got["draw"][0] == got["draw"][1], f"the cut changes the room chosen: {got['draw']}"
+    assert -2.2 <= d[1] <= -1.4 and -2.2 <= d[2] <= -1.4 and min(d[0], d[3]) >= -1.9 and max(d) <= -0.5, \
+        "rim_city in a big room, 125 / 160 / 200 / 250 Hz re 1 kHz: " + " / ".join(f"{x:+.2f}" for x in d) + " dB"
+    _ok("boxy room: rim_city in a room of 0.9 gets " + " / ".join(f"{x:+.1f}" for x in d) + " dB at 125 / 160 / 200 / "
+        f"250 Hz (re 1 kHz) and keeps its room ({got['draw'][0]}); no other break and no smaller room gets the cut")
 
 
 # ----------------------------------------------------------------------------- offline engine
@@ -3076,8 +3206,11 @@ def _job_bass_lines_and_kick() -> dict:
                     own = prev.bass_patch.get(parts.bass_pattern(prev, sec, 0)["id"], "sub")
                     if kw["patch"] == "reese" and own != "reese":
                         sub = parts.G["bass"] * parts._trim("bass", sec.e)
+                        lp_sub = min(parts._ramp(sec.auto["bass_lp"], 0, min(sec.bars, 1 << 12))) \
+                            if "bass_lp" in sec.auto else parts.SB.curve(parts.EM["bass"]["lp_hz"], sec.e)
                         light.append((prev.title, sec.name, kw["macro"].get("body", 1.0),
-                                      20.0 * math.log10(ev.gain / sub), bus["bass"].lp))
+                                      20.0 * math.log10(ev.gain / sub), bus["bass"].lp,
+                                      min(int(n[2]) for n in kw["notes"]), lp_sub))
                     if twin is None and key == "drill" and kw["patch"] == "reese":
                         other = dataclasses.replace(prev, index=prev.index + 1)     # shares the tile memo
                         ctx2 = parts.Ctx(other, other.index % 2, sec.start, sec, 0, other.bpm, mood.key, None)
@@ -3098,8 +3231,23 @@ def test_bass_lines_and_kick() -> None:
     assert not shut, f"{len(shut)} of {len(light)} light reese sections under a bass low-pass of {shut[0][4]} Hz"
     full = [x for x in light if x[2] >= 1.0]
     assert not full, f"{len(full)} of {len(light)} light reese sections with the reese's full body: {full[:2]}"
-    trimmed = [x for x in light if abs(x[3]) > 0.01]
-    assert not trimmed, f"light reese sections {[round(x[3], 2) for x in trimmed[:4]]} dB re the sub's level"
+    # ... except on a deep root (G#1 and under), where the reese has no octave to carry the sub's weight: there its
+    # sine keeps the reese's trim and the body takes the trim back, so that the saws stand as they do above it
+    from junglekit.audio import parts
+    deep = [x for x in light if x[5] <= parts._DEEP_ROOT + 1]
+    high = [x for x in light if x[5] > parts._DEEP_ROOT + 1]
+    assert len(deep) >= 3 and len(high) >= 3, f"light reese sections on deep roots / above: {len(deep)} / {len(high)}"
+    trimmed = [x for x in high if abs(x[3]) > 0.01 or x[2] != parts._LIGHT_REESE_BODY]
+    assert not trimmed, f"light reese sections (dB re the sub's level, body): " \
+        f"{[(round(x[3], 2), x[2]) for x in trimmed[:4]]}"
+    lifted = [x for x in deep if abs(x[3] - parts._BASS_DB["reese"]) > 0.01
+              or abs(x[2] * 10.0 ** (x[3] / 20.0) - parts._LIGHT_REESE_BODY) > 0.005]
+    assert not lifted, f"light reese sections on deep roots (lowest note, dB re the sub's level, body): " \
+        f"{[(x[5], round(x[3], 2), x[2]) for x in lifted[:4]]}"
+    # its bus opens three times as far as the sub's, not four as for the reese's own lines, and not under 300 Hz
+    wide = [x for x in light if x[4] is None or abs(min(x[4]) - max(3.0 * x[6], 300.0)) > 0.5]
+    assert not wide, f"light reese sections whose low-pass is not three times the sub's (Hz, the sub's): " \
+        f"{[(x[4], round(x[6])) for x in wide[:3]]}"
     # two tracks of a set that play the same notes on the same patch are two sounds, not one sound played again
     same = [k for k, s in got["seeds"].items() if len(set(s.values())) < len(s)]
     assert not same, f"tracks of one set share a bass-line seed in {same[:3]}"
@@ -3116,10 +3264,60 @@ def test_bass_lines_and_kick() -> None:
     assert all(max(g) <= 1.0 for _s, _e, g in got["kick"]), "a kick bus over unity"
     lp = sorted(min(x[4]) if x[4] is not None else 6000.0 for x in light)
     gf = [20.0 * math.log10(max(g)) for _s, _e, g in fast]
-    _ok(f"bass lines: {len(light)} light reese sections at body {min(x[2] for x in light):.2f} and the sub's level "
+    _ok(f"bass lines: {len(high)} light reese sections at body {parts._LIGHT_REESE_BODY} and the sub's level, "
+        f"{len(deep)} on a deep root at the reese's trim with the same saws, "
         f"under a low-pass of {lp[0]:.0f}-{lp[-1]:.0f} Hz (median {lp[len(lp) // 2]:.0f}); every track of a set its "
         f"own line seed, a twin tile another sound; {len(fast)} glide_fast kick sections at energy 0.5-0.7 "
         f"{min(gf):+.1f}..{max(gf):+.1f} dB on the bus, every other sheet at unity")
+
+
+def test_lines_and_progressions_across_tracks() -> None:
+    from junglekit.audio import harmony as H
+    from junglekit.audio import tracks
+    from junglekit.audio.core import rng_for
+    # tracks designed one after another, as the composer does: the next track takes up the main bass line of the
+    # one before only where no other line fits, never all three of its lines, and never its progression
+    main, every, prog, pairs = [], [], [], 0
+    for key in STYLE_ORDER:
+        for v in range(3):
+            style, mood = get_style(key, v)
+            hist, prev = {}, None
+            for i in range(100):
+                tr = tracks.design(i, SEED + 7, style, mood, prev, hist)
+                if prev is not None:
+                    pairs += 1
+                    lines = [(p or {}).get("id") for p in (tr.bass_light, tr.bass_main, tr.bass_alt)]
+                    before = [(p or {}).get("id") for p in (prev.bass_light, prev.bass_main, prev.bass_alt)]
+                    free = set(H.bass_candidates(3, tr.hmood) or H.bass_candidates(3, None)) - set(before)
+                    if lines[1] is not None and lines[1] == before[1] and free:
+                        main.append((key, v, i, lines[1]))
+                    if lines == before:
+                        every.append((key, v, i, lines))
+                    if tr.prog["id"] == prev.prog["id"]:
+                        prog.append((key, v, i, tr.prog["id"]))
+                prev = tr
+    assert not main, f"{len(main)} of {pairs} tracks take up the main bass line of the track before: {main[:4]}"
+    assert not every, f"tracks that play all three bass lines of the track before: {every[:4]}"
+    assert not prog, f"tracks on the progression of the track before: {prog[:4]}"
+    # where a mood's mode has used up its progressions (Heroic's lydian has one, its mixolydian two), the ones used
+    # longest ago come back, never the one just played
+    lyd = [p for _w, p in H.progression_candidates("heroic-game", "lydian", "ps1_y2k")]
+    mix = [p for _w, p in H.progression_candidates("heroic-game", "mixolydian", "ps1_y2k")]
+    assert 1 <= len(lyd) and 1 <= len(mix) and len(lyd) + len(mix) <= 4, f"heroic lydian / mixolydian: {lyd} / {mix}"
+    last, draws = [], 0
+    for used in ([*mix, *lyd], [*lyd, *mix]):
+        for key in ("atmospheric", "liquid"):
+            style, _mood = get_style(key, 1)
+            for s in range(300):
+                draws += 1
+                _t, _m, p, _d = tracks._pick_key(rng_for("progressions", s), style, "heroic-game", "ps1_y2k", None,
+                                                  {"progs": list(used)})
+                if p["id"] == used[-1]:
+                    last.append((used, key, s))
+    assert not last, f"{len(last)} of {draws} draws return the progression just played: {last[:3]}"
+    _ok(f"across tracks: in {pairs} hand-overs no track takes up the main bass line of the one before where another "
+        f"fits, none all three lines, none its progression; {draws} draws after a used-up mode never return the "
+        f"progression just played")
 
 
 def _job_pads_beside_breaks() -> dict:
@@ -3717,20 +3915,25 @@ def _steepest(x: np.ndarray) -> float:
 
 def test_glue_downbeat() -> None:
     from junglekit.audio.fx import Compressor
-    # a groove at 170 BPM as the master's glue hears it: a kick on every beat, a snare on 2 and 4, eighth hats and a
-    # held chord, and one bar in which the kick rests.  The glue lets go in that bar, and with a quick attack the
-    # downbeat that comes back took its whole reduction at once: the mix dipped behind it (by 3.4-4.7 dB on the
-    # sparse kick of a set, against about 1 dB behind the others), a pump on every bar after a rest
+    # a groove at 170 BPM as the master's glue hears it: a light break (a kick on every beat, a snare on 2 and 4,
+    # eighth hats) over a held chord, and one bar in which the kick rests.  The glue lets go in that bar, and the
+    # downbeat that comes back brings a crash and the break's big hit with it, as in a set.  With a quick attack the
+    # glue took its whole reduction on that hit at once: the mix dipped behind it (by 3.4-4.7 dB, against about 1 dB
+    # behind the kicks of the run), a pump on every bar after a rest.  So the downbeat may take about 1 dB more than
+    # the run, not a dip of its own
     rng = np.random.default_rng(5)
     beat, n = 60.0 / 170.0, int(32 * 60.0 / 170.0 * SR) + SR
     t = np.arange(n) / SR
     mix = 0.02 * (np.sin(2 * np.pi * 220 * t) + 0.7 * np.sin(2 * np.pi * 330 * t) + 0.5 * np.sin(2 * np.pi * 440 * t))
     tk = np.arange(int(0.4 * SR)) / SR
-    kick = np.sin(2 * np.pi * np.cumsum(55.0 + 120.0 * np.exp(-tk / 0.02)) / SR) * np.exp(-tk / 0.12)
-    snare = 0.25 * rng.standard_normal(int(0.3 * SR)) * np.exp(-np.arange(int(0.3 * SR)) / SR / 0.09)
+    kick = 0.4 * np.sin(2 * np.pi * np.cumsum(55.0 + 120.0 * np.exp(-tk / 0.02)) / SR) * np.exp(-tk / 0.12)
+    snare = 0.12 * rng.standard_normal(int(0.3 * SR)) * np.exp(-np.arange(int(0.3 * SR)) / SR / 0.09)
     hat = 0.08 * rng.standard_normal(int(0.06 * SR)) * np.exp(-np.arange(int(0.06 * SR)) / SR / 0.02)
+    crash = 0.1 * rng.standard_normal(int(1.5 * SR)) * np.exp(-np.arange(int(1.5 * SR)) / SR / 0.4)
+    hit = 0.8 * rng.standard_normal(int(0.25 * SR)) * np.exp(-np.arange(int(0.25 * SR)) / SR / 0.01)
     for b in range(32):
-        for x, at in ((kick, b if not 16 <= b < 20 else None), (snare, b if b % 2 else None), (hat, b), (hat, b + 0.5)):
+        for x, at in ((kick, b if not 16 <= b < 20 else None), (snare, b if b % 2 else None), (hat, b), (hat, b + 0.5),
+                      (crash, 20 if b == 20 else None), (hit, 20 if b == 20 else None)):
             if at is not None:
                 i = int(at * beat * SR)
                 mix[i:i + len(x)] += x[:n - i]
@@ -3745,13 +3948,16 @@ def test_glue_downbeat() -> None:
         h = int(b * beat * SR) // hop
         return float(gr[h:h + int(0.3 * SR) // hop].max() - gr[h - 1])
 
-    run = [dip(b) for b in range(8, 16)]
+    run = float(np.median([dip(b) for b in range(8, 16)]))
     back = dip(20)
-    assert back <= 2.4, \
-        f"the downbeat after a bar without the kick pulls the glue down {back:.2f} dB (the run's kicks " \
-        f"{np.median(run):.2f}, attack {Desk.GLUE['attack_ms']:.0f} ms)"
-    _ok(f"glue downbeat: after a bar without the kick the downbeat takes {back:.2f} dB of glue, the kicks of the run "
-        f"{np.median(run):.2f} dB (attack {Desk.GLUE['attack_ms']:.0f} ms)")
+    assert back - run <= 1.1, \
+        f"the downbeat after a bar without the kick dips the glue {back - run:.2f} dB more than the kicks of the run " \
+        f"({back:.2f} against {run:.2f} dB, attack {Desk.GLUE['attack_ms']:.0f} ms)"
+    assert back <= 1.5, \
+        f"the downbeat after a bar without the kick pulls the glue down {back:.2f} dB (the run's kicks {run:.2f}, " \
+        f"attack {Desk.GLUE['attack_ms']:.0f} ms)"
+    _ok(f"glue downbeat: after a bar without the kick the downbeat with its crash and hit takes {back:.2f} dB of glue, "
+        f"{back - run:.2f} dB more than the kicks of the run (attack {Desk.GLUE['attack_ms']:.0f} ms)")
 
 
 def test_bus_edges() -> None:
@@ -3787,6 +3993,65 @@ def test_bus_edges() -> None:
     assert np.abs(ramp[2] - 0.9 * whole[2]).max() < 1e-6, "a ramp is edged"
     _ok(f"bus edges: an opening comes in from {step:.4f} over {edge} samples, a hit on its line is unchanged, "
         f"a held voice and a cut get the same edge, a continuing ramp none")
+
+
+def test_lead_peaks() -> None:
+    from junglekit.audio import parts
+    from junglekit.audio.render import Bus
+    # the patches are levelled by their loudness, so a stab or a bell over a comp hit 3-4 dB harder at its onsets
+    # than a held line: -9 dBFS beside drums at -7.5, onsets that landed on the master's limiter and took the whole
+    # mix down with them.  The lead bus holds its peaks under parts._LEAD_PEAK_DB, with no delay, in straight moves,
+    # and leaves the body of the notes and every lead under it as they are
+    ceiling = getattr(parts, "_LEAD_PEAK_DB", None)
+    assert ceiling is not None and -14.0 <= ceiling <= -12.0, f"the lead bus holds its peaks under {ceiling} dBFS"
+    rng = np.random.default_rng(SEED)
+    t = np.arange(int(0.6 * SR)) / SR
+    note = (np.sin(2 * np.pi * 440 * t) + 0.5 * np.sin(2 * np.pi * 660 * t + 0.3)) * np.minimum(1.0, t / 0.002) \
+        * np.exp(-t / 0.3)
+    note /= np.abs(note).max()
+    tk = np.arange(int(0.3 * SR)) / SR
+    hit = np.sin(2 * np.pi * np.cumsum(60.0 + 140.0 * np.exp(-tk / 0.015)) / SR) * np.exp(-tk / 0.09) \
+        + 0.5 * rng.standard_normal(tk.size) * np.exp(-tk / 0.03)
+    hit /= np.abs(hit).max()
+
+    def bars(lead_db, peak, drums_db=None, n=8):
+        x = (note * 10.0 ** (lead_db / 20.0)).astype(np.float32)
+        evs = [Ev("lead", b, np.stack([x, 0.9 * x])) for b in (0.0, 1.5, 2.0, 3.5)]      # the first on the line
+        if drums_db is not None:
+            h = (hit * 10.0 ** (drums_db / 20.0)).astype(np.float32)
+            evs += [Ev("breaks", b, np.stack([h, h])) for b in (0.0, 1.5, 2.0, 3.5)]
+        r = Renderer(_Arrays())
+        return np.concatenate([r.render(BarPlan(i, 170.0, list(evs), buses={(0, "lead"): Bus(peak=peak)})).stems
+                               for i in range(n)], axis=2)
+
+    lead = STEMS.index("lead")
+    free, held = bars(-9.0, None)[lead], bars(-9.0, ceiling)[lead]
+    top = 20.0 * math.log10(float(np.abs(held).max()))
+    assert top <= ceiling + 0.01, f"a lead peaking at {20 * math.log10(np.abs(free).max()):+.1f} dBFS comes out at " \
+        f"{top:+.2f} dBFS, over {ceiling:+.1f}"
+    on = np.abs(free[0]) > 1e-3
+    gain = np.abs(held[0][on]) / np.abs(free[0][on])
+    assert np.abs(np.diff(gain)).max() < 0.02, f"the lead's gain moves {np.abs(np.diff(gain)).max():.3f} in a sample"
+    body = slice(int(0.15 * SR), int(0.35 * SR))           # 150-350 ms into the first note
+    kept = 10.0 * math.log10(float(np.mean(held[:, body] ** 2) / np.mean(free[:, body] ** 2)))
+    soft = bars(-16.0, None)[lead]
+    assert np.array_equal(bars(-16.0, ceiling)[lead], soft), "a lead under the ceiling is changed"
+    # beside drums that sit just under the master's limiter, the hot lead's onsets drove it; held, they do not
+    def limiter(stems):
+        desk = Desk(master=1.0)
+        grs = []
+        for i in range(0, stems.shape[2] - BLOCK + 1, BLOCK):
+            desk.process(stems[:, :, i:i + BLOCK])
+            grs.append(desk.lim.last_gr_db)
+        return max(grs)
+    alone, hot, kept_down = limiter(bars(-99.0, None, -5.0)), limiter(bars(-8.0, None, -5.0)), \
+        limiter(bars(-8.0, ceiling, -5.0))
+    assert alone < 0.1 and hot > 0.8 and kept_down < 0.3, \
+        f"the master's limiter: drums alone {alone:.2f} dB, with the hot lead {hot:.2f}, with it held {kept_down:.2f}"
+    assert abs(kept) <= 0.5, f"the body of the notes moves {kept:+.2f} dB"
+    _ok(f"lead peaks: a lead at {20 * math.log10(np.abs(free).max()):+.1f} dBFS is held at {top:+.2f} (gain steps "
+        f"{np.abs(np.diff(gain)).max():.4f}, body {kept:+.2f} dB), one under {ceiling:+.0f} passes as it is; beside "
+        f"drums the master's limiter takes {hot:.2f} dB with the hot lead, {kept_down:.2f} with it held")
 
 
 def _job_fader_flag() -> list:
@@ -4593,6 +4858,119 @@ def test_pauses_start_short() -> None:
         f"the pause is {found[4]:g} s again")
 
 
+def test_player_pipe() -> None:
+    """A new player's pipe starts full of silence, so that the set goes to the player at the pace it takes audio
+    rather than a pipe's worth at once out of what the engine holds in hand; and the telemetry waits for what the
+    pipe holds as the system made it, also when the pipe could not grow to the size asked for (a user over the
+    per-user pipe limit gets pipes of two pages)."""
+    try:
+        import fcntl
+        import termios
+        _ = (fcntl.F_SETPIPE_SZ, fcntl.F_GETPIPE_SZ, termios.FIONREAD)
+    except (ImportError, AttributeError):
+        print("  [skip] player pipe: this platform does not size pipes", flush=True)
+        return
+    real = fcntl.fcntl
+
+    def small(fd, cmd, arg=0):
+        # a user over the per-user pipe limit: a new pipe has two pages and may not grow
+        if cmd == fcntl.F_SETPIPE_SZ:
+            real(fd, cmd, 8192)
+            if arg > 8192:
+                raise PermissionError(1, "Operation not permitted")
+            return 8192
+        return real(fd, cmd, arg)
+
+    bindir, _ = _players("bin_pipe", paplay=(QUITTER, {}))      # takes no audio while it lives
+    path = os.environ.get("PATH")
+    found: dict[str, tuple[int, int, int]] = {}
+    os.environ["PATH"] = str(bindir)
+    try:
+        for case, call in (("asked", real), ("small", small)):
+            fcntl.fcntl = call
+            try:
+                sink, name = engine_mod._open_backend("paplay")
+            finally:
+                fcntl.fcntl = real
+            assert sink is not None and name == "paplay", f"the stand-in player did not start: {engine_mod._why}"
+            try:
+                size = real(sink.fd, fcntl.F_GETPIPE_SZ)
+                held = int.from_bytes(fcntl.ioctl(sink.fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+                found[case] = (size, held, sink.delay)
+            finally:
+                sink.close()
+    finally:
+        fcntl.fcntl = real
+        if path is None:
+            del os.environ["PATH"]
+        else:
+            os.environ["PATH"] = path
+    wrong = [f"a pipe of {size} bytes starts with {held} bytes of silence ({case})"
+             for case, (size, held, _) in found.items() if held != size]
+    wrong += [f"telemetry waits {delay} blocks behind a pipe of {size // (BLOCK * 4)} blocks ({case})"
+              for case, (size, _, delay) in found.items() if delay != size // (BLOCK * 4) + 2]
+    assert not wrong, "; ".join(wrong)
+    (size, _, delay), (low, _, low_delay) = found["asked"], found["small"]
+    _ok(f"player pipe: a new player's pipe of {size // (BLOCK * 4)} blocks starts full of silence and the telemetry "
+        f"waits {delay} blocks; a pipe that could not grow ({low // (BLOCK * 4)} blocks) is filled as well and "
+        f"waits {low_delay}")
+
+
+def test_picture_after_new_player() -> None:
+    """When a player is replaced by one whose pipe holds less, the telemetry held back beyond the new player's wait
+    goes out at once: the picture stays with the sound rather than as late as behind the old pipe."""
+    if not HAVE_FORK:
+        print("  [skip] picture after a new player: this platform cannot fork an audio process", flush=True)
+        return
+    frames = 60
+
+    class Counting(_QuietEngine):
+        """Numbers its blocks' telemetry 1, 2, ... up to ``frames``; silence without telemetry after that."""
+
+        def live_block(self):
+            self._started = True
+            self.k = getattr(self, "k", 0) + 1
+            return bytes(BLOCK * 4), (self.k if self.k <= frames else None)
+
+    class Sink:
+        """A player whose pipe and buffer hold ``delay`` blocks; it is gone after taking ``blocks`` of them."""
+
+        def __init__(self, delay: int, blocks: int):
+            self.delay, self.left, self.proc = delay, blocks, None
+
+        def write(self, data) -> int:
+            if self.left <= 0:
+                return -1
+            self.left -= 1
+            time.sleep(0.002)
+            return len(data)
+
+        def wait(self, conn, timeout: float = 0.08) -> None:
+            time.sleep(0.002)
+
+        def close(self) -> None:
+            pass
+
+    sinks = [Sink(10, 30), Sink(4, 1 << 30)]
+
+    def player(preferred=None, every=False):
+        # in the audio process: a player with a large pipe, then one with a small pipe
+        return (sinks.pop(0), "paplay") if sinks else (None, None)
+
+    def shown(said: list) -> int:
+        return max([msg[1] for _, msg in said if msg[0] == "telemetry"], default=0)
+
+    bindir, _ = _players("bin_picture", paplay=(EXITER, {"code": 0}))
+    said, log, _ = _audio_main_with(bindir, Counting, lambda said: shown(said) >= frames - 4, 5.0,
+                                    _open_backend=player)
+    assert "exited" in log, f"the first player was not replaced:\n{log}"
+    held = frames - shown(said)
+    assert held == 4, (f"after a player with a pipe of 10 blocks, one with 4 shows the picture {held} blocks behind "
+                       f"the last one played\n{log}")
+    _ok(f"picture after a new player: once a player with a smaller pipe takes over, the telemetry is held back "
+        f"{held} blocks, as that player's pipe needs, not 10")
+
+
 def main() -> int:
     print("Running audio_check.py ...", flush=True)
     began = time.perf_counter()
@@ -4621,10 +4999,12 @@ def main() -> int:
         timed(test_break_room)
         timed(test_top_end)
         timed(test_halftime_air)
+        timed(test_boxy_room)
         timed(test_dj_model)
         timed(test_variety)
         timed(test_shot_takes)
         timed(test_hand_over_shots)
+        timed(test_double_drop_and_builds)
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
         timed(test_part_writing)
@@ -4634,10 +5014,12 @@ def main() -> int:
         timed(test_low_octave_and_pad_roots)
         timed(test_pads_beside_breaks)
         timed(test_bass_lines_and_kick)
+        timed(test_lines_and_progressions_across_tracks)
         timed(test_ride_and_maracas)
         timed(test_levels)
         timed(test_glue_downbeat)
         timed(test_bus_edges)
+        timed(test_lead_peaks)
         timed(test_drum_pulses)
         timed(test_pulse_in_step)
         timed(test_engine_faults)
@@ -4650,6 +5032,8 @@ def main() -> int:
         timed(test_server_back_in_a_round)
         timed(test_flapping_player)
         timed(test_pauses_start_short)
+        timed(test_player_pipe)
+        timed(test_picture_after_new_player)
     finally:
         _TMP.cleanup()
         cache = "a fresh sound cache" if _FRESH_BANK else "the sound cache of JUNGLEKIT_BANK_DIR"

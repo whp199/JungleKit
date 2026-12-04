@@ -408,8 +408,14 @@ def _pick_key(rng, style: Style, hmood: str, flavour: str, prev: "Track | None",
     used = list(hist.get("progs", []))[-int(H.PROG_SAMPLING["no_repeat_last_tracks"]):]
 
     def progs(mode):
-        c = [(w, pid) for w, pid in H.progression_candidates(hmood, mode, flavour) if pid not in used]
-        return c or H.progression_candidates(hmood, mode, flavour)
+        # where the mood and mode have no progression the last tracks left unused, the ones they used longest ago
+        # come back first, and never the one just played: the next track would sound like a second half of it
+        c = H.progression_candidates(hmood, mode, flavour)
+        for k in range(len(used), 0, -1):
+            fresh = [(w, pid) for w, pid in c if pid not in used[-k:]]
+            if fresh:
+                return fresh
+        return c if not used else []
 
     def lean(mode):
         return style.minor if mode in _MINOR_MODES else (1.0 - style.minor)
@@ -439,7 +445,7 @@ def _pick_key(rng, style: Style, hmood: str, flavour: str, prev: "Track | None",
     # a written descending bass line is only offered in the keys where it does not fold
     fits = {pid for _w2, pid in H.progression_candidates(hmood, mode, flavour, int(tonic))}
     cands = [c for c in progs(mode) if c[1] in fits] or progs(mode) or \
-        [(1.0, p["id"]) for p in H.PROGRESSIONS if p["mode"] == mode]
+        [(1.0, p["id"]) for p in H.PROGRESSIONS if p["mode"] == mode and p["id"] not in used[-1:]]
     pid = wchoice(rng, [c[1] for c in cands], [c[0] for c in cands])
     prog = next(p for p in H.PROGRESSIONS if p["id"] == pid)
     return int(tonic), mode, prog, int(dist)
@@ -497,6 +503,35 @@ def _bass_patch(rng, pat: dict, style: Style, flavour: str, level: int) -> str:
     if wanted[0] == "reese":
         w[0] = 3.0
     return pick_patch(rng, "bass", wanted, w, "sub")
+
+
+def _bass_anew(t: "Track", prev: "Track", rng, hmood: str, flavour: str, style: Style, rave: bool) -> None:
+    """Draw again the lines of ``t`` that the track before it played (light, main or alternative), each from the
+    others that fit; one stays only where nothing else does. Left to the draw, one track in twelve takes up the
+    main riff of the one it follows, sometimes all three lines, and in the overlap of a hand-over that is heard
+    as the old track going on. ``rng`` is the line's own dice: the track's later draws (breaks, kick, percussion)
+    do not move with it."""
+    heard = {p["id"] for p in (prev.bass_light, prev.bass_main, prev.bass_alt) if p is not None}
+    old = (t.bass_light, t.bass_main, t.bass_alt)
+    if not heard & {p["id"] for p in old if p is not None}:
+        return
+    light, main, alt = old
+    # as in design: the main line falls back on the light one and the alternative on the main one
+    if light is not None and light["id"] in heard:
+        light = _bass_pick(rng, 2, hmood, flavour, style, heard) or \
+            _bass_pick(rng, 1, hmood, flavour, style, heard) or light
+    if main is not None and main["id"] in heard:
+        main = _bass_pick(rng, 3, hmood, flavour, style, heard) or (light if main is old[0] else main)
+    if alt is not None and (alt["id"] in heard or (main is not None and alt["id"] == main["id"])):
+        avoid = heard | ({main["id"]} if main is not None else set())
+        alt = _bass_pick(rng, 4 if rave else 3, hmood, flavour, style, avoid) or (main if alt is old[1] else alt)
+    patch = {}
+    for pat, was, lv in ((light, old[0], 2), (main, old[1], 3), (alt, old[2], 4)):
+        if pat is not None and pat["id"] not in patch:
+            patch[pat["id"]] = t.bass_patch[pat["id"]] if pat is was else _bass_patch(rng, pat, style, flavour, lv)
+    t.bass_light, t.bass_main, t.bass_alt = light, main, alt
+    t.bass_patch.clear()
+    t.bass_patch.update(patch)
 
 
 def _catalog() -> dict:
@@ -772,6 +807,8 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     for pat, lv in ((t.bass_light, 2), (t.bass_main, 3), (t.bass_alt, 4)):
         if pat is not None and pat["id"] not in t.bass_patch:
             t.bass_patch[pat["id"]] = _bass_patch(rng, pat, style, flavour, lv)
+    if prev is not None:
+        _bass_anew(t, prev, rng_for("bass_anew", seed, index), hmood, flavour, style, mk == "rave")
     if t.bass_main is not None and t.bass_alt is not None and "reese" not in t.bass_patch.values():
         # one bass sound per track unless the alternative is the mid-range layer
         t.bass_patch[t.bass_alt["id"]] = t.bass_patch[t.bass_main["id"]]
