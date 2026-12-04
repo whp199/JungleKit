@@ -6,7 +6,9 @@
 Every shot is synthesised from scratch (NumPy only), is deterministic in its arguments, has its
 sample peak at -6 dBFS, is mono below 150 Hz (the side signal is high-passed in zero phase between
 150 and 300 Hz) and never raises: unknown kinds fall back to "riser", non-finite or out-of-range
-numbers are clamped, unknown macro keys are ignored.
+numbers are clamped, unknown macro keys are ignored. Risers, reverse cymbals and impacts are the
+exception to the peak: a set plays them in takes (seeds), and the takes of each of these kinds are
+matched in loudness instead (``LEVEL_LUFS``), which leaves their peaks within about 3 dB of -6 dBFS.
 
 ``tune`` is the key of the track in CENTS above C (the convention of every builder in the kit):
 0 = C, 200 = D, 900 = A; only the pitch class counts, so 1200 is C again. Each shot puts its pitched
@@ -1524,6 +1526,29 @@ _BUILDERS = {
 
 TIMED = ("riser", "tone_riser", "sweep", "revcym", "whoosh")      # climax on round(dur * SR)
 
+# Loudness of the shots that a set plays in takes, as a loudness meter hears their loudest 400 ms
+# (K-weighted, ITU-R BS.1770), in LUFS of the shot as it comes out. Scaled to the same peak, two takes of a
+# riser differ by up to 4 dB there and two impacts by 2 (their noise peaks and their tremolo strokes fall
+# differently), so a drop would land on a weaker riser than the one before for no reason. The levels are
+# what the takes gave on average at -6 dBFS peak, so the kinds keep their place in the mix. Tone risers
+# (within 0.3 dB of one another anyway), sub drops (whose takes differ by design) and the sounds of nature
+# keep the peak.
+LEVEL_LUFS = {"riser": -13.0, "revcym": -17.7, "impact": -19.8}
+_K_WEIGHTING = (("hs", 1681.97, 3.99984, 0.7071752), ("hp", 38.135, 0.5003))
+
+
+def _loudest_400ms(y: np.ndarray) -> float:
+    """K-weighted loudness of the loudest 400 ms of a (2, n) shot, LUFS (-inf for silence)."""
+    n = y.shape[1]
+    m = n + int(0.25 * SR)                       # room for the filters' ring, so that nothing wraps around
+    h = filt.response(np.fft.rfftfreq(m, 1.0 / SR), _K_WEIGHTING)
+    k = np.fft.irfft(np.fft.rfft(np.asarray(y, dtype=np.float64), m, axis=1) * h, m, axis=1)
+    c = np.concatenate([[0.0], np.cumsum(np.sum(k * k, axis=0))])
+    w = int(0.4 * SR)
+    p = float(np.max(c[w:] - c[:-w])) / w if m > w else float(c[-1]) / w
+    return -0.691 + 10.0 * math.log10(p) if p > 1e-20 else -math.inf
+
+
 _NOTES = {   # kind: (what `tune` does; the pitch names are for tune = 0, the key of C), one-line description)
     "riser": ("the faint tone lands on the tonic, folded into A3..G#4 (C4)",
               "noise build-up whose top end gains 33 dB, ends on the bar line; tone 0 = dull, no pitched tone"),
@@ -1553,7 +1578,7 @@ _NOTES = {   # kind: (what `tune` does; the pitch names are for tune = 0, the ke
 
 def shot(kind: str = "riser", dur: float = 2.0, seed: int = 0, macro: dict | None = None,
          tune: float = 0.0) -> np.ndarray:
-    """One effect shot, float32 (2, n), sample peak -6 dBFS.
+    """One effect shot, float32 (2, n), sample peak -6 dBFS (the kinds in ``LEVEL_LUFS``: that loudness).
 
     ``kind`` is one of ``SHOTS`` (anything else gives a riser). For the kinds in ``TIMED`` the
     climax is exactly on sample ``round(dur * SR)`` and 25 ms of fade follow; the others start at
@@ -1570,7 +1595,12 @@ def shot(kind: str = "riser", dur: float = 2.0, seed: int = 0, macro: dict | Non
     except (TypeError, ValueError, OverflowError):
         sd = 0
     st = _num(tune, 0.0, -120000.0, 120000.0) / 100.0       # the builders take the key in semitones above C
-    return _BUILDERS[kind](d, sd, _macros(macro, _DEFAULTS[kind]), st)
+    y = _BUILDERS[kind](d, sd, _macros(macro, _DEFAULTS[kind]), st)
+    if kind in LEVEL_LUFS:
+        lv = _loudest_400ms(y)
+        if math.isfinite(lv):
+            y = (y * db2lin(LEVEL_LUFS[kind] - lv)).astype(np.float32)
+    return y
 
 
 INFO: dict[str, dict] = {

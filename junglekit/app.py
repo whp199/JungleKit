@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import random
 import signal
 import sys
 import time
+import traceback
 from types import SimpleNamespace
 
 from . import ui
@@ -83,6 +85,18 @@ def held_tempo(bpm) -> float | None:
     bpm = clean_value("bpm", bpm)
     lo, hi = style_registry().TEMPO_HOLD
     return min(hi, max(lo, bpm)) if bpm else None
+
+
+def _audio_log(msg: str) -> None:
+    """A line in audio.log, the file the audio process writes its faults to, about one it cannot write
+    itself: the audio engine that would write it did not load."""
+    try:
+        d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "junglekit")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "audio.log"), "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%H:%M:%S')}] {msg.rstrip()}\n")
+    except OSError:
+        pass
 
 
 class App:
@@ -202,8 +216,11 @@ class App:
     def _init_audio_client(self):
         try:
             from .audio.engine import AudioClient
-        except Exception as e:
-            self._audio_fault = f"the audio engine failed to load ({e})"
+        except Exception:
+            # A broken install or a missing library: the reason goes to audio.log with the other faults of
+            # the audio, and the word fits the boot screen's row (47 characters).
+            _audio_log("the audio engine failed to load:\n" + traceback.format_exc())
+            self._audio_fault = "the audio engine failed to load (see audio.log)"
             return
         self.audio = AudioClient(
             genre=self.genre,
@@ -559,7 +576,8 @@ class App:
 
         Without sound the pulse sketches a set of its own. While the engine runs it only bridges
         a gap: it keeps the tempo and leaves what is playing to the engine's last word."""
-        engine_on = self.audio is not None and not self.audio_error
+        # an audio process that is there still holds the set while it waits for a player: its last word stands
+        engine_on = self.audio is not None and (not self.audio_error or getattr(self.audio, "proc", None) is not None)
         last = self._live if engine_on else None
         syn = Telemetry.synthetic(self.sim_time, genre=self.genre,
                                   bpm=self.tempo_hold if last is None else self.bpm,
@@ -847,7 +865,8 @@ class App:
         genre, mood, hold = self._set_start
         cmd = f"junglekit --seed {self.set_number} -g {genre} --genre-variant {style_registry().MOODS[mood].key}"
         if hold:
-            return cmd + f" --bpm {hold:g}"
+            # the shortest digits that give the held tempo back exactly: the set comes back at the very same tempo
+            return cmd + f" --bpm {repr(float(hold)).removesuffix('.0')}"
         # A set that followed its tracks' tempo: config.toml's tempo would be held otherwise
         return cmd + (" --bpm 0" if held_tempo(self.cfg.get("bpm")) else "")
 

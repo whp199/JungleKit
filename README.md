@@ -41,9 +41,10 @@ Requirements:
 * A terminal with 24-bit colour and a monospace font that has the block and box-drawing glyphs.
 * Optional: Pillow, only for `--snapshot`.
 
-The first seconds of a new track are composed while the previous one plays. Every start opens with
-eight beatless bars, so the music begins within about a second while the first break is still being
-built. A sound that is not ready when its bar comes up is left out of that bar rather than waited
+The first seconds of a new track are composed while the previous one plays. Every start opens
+without drums (eight bars of lead-in, or the first track's own beatless intro), so the music begins
+within about a second while the first break is still being built. A sound that is not ready when its
+bar comes up is left out of that bar rather than waited
 for, and `~/.cache/junglekit/audio.log` says which. Built sounds are kept in
 `~/.cache/junglekit/bank` (up to 1 GB, least recently
 used files are removed first), so later starts are quicker. After an update, the sounds whose code
@@ -75,7 +76,7 @@ style can take up to about a minute to arrive; pressing again does not delay it.
 | Liquid | `liquid` | 172 BPM | jazzy keys, warm sub, rolling breaks |
 | Jungle | `jungle` | 164 BPM | chopped breaks, deep sub pressure, misty pads |
 | Drumfunk | `breakcore` | 170 BPM | intricate live-sounding edits over sparse harmony |
-| Halftime | `phonk` | 160 BPM | slow-motion breaks, dub space, tape haze |
+| Halftime | `phonk` | 160 BPM | slow-motion breaks, dub space, deep gliding kick |
 | Techstep | `drill` | 172 BPM | cold two-step, reese bass, city-light pads |
 
 A mood decides how hard the set pushes. Change it with `b` / `B`.
@@ -175,9 +176,10 @@ hand on the master fader brings the fullest sections of every track to about -13
 drops of a set land at the same loudness; lighter grooves, builds, bridges and breakdowns sit a
 little to a few dB under them, and a lighter section whose drums come out quieter than it was
 arranged gets up to 2 dB of make-up. Both listen to the mix as it would sound with every fader at
-unity, so a fader you move changes what it moves and nothing else. True peaks stay below -1 dBTP.
-The stereo image narrows below about 75 Hz (the sub sources themselves are mono) and a little above
-3 kHz, so the snap of the drums stays in the middle.
+unity, so they never work against a fader you move (a fader pushed above unity does drive the
+master's compressor and limiter harder, as on a hardware desk). True peaks stay below -1 dBTP. The
+stereo image narrows below about 75 Hz (the sub sources themselves are mono) and a little between 3
+and 9 kHz, so the snap of the drums stays in the middle while the air above keeps its width.
 
 Audio runs in its own process at 48 kHz, so the picture can never make the sound stutter. Sounds
 are built by background workers a few bars before they are needed.
@@ -193,9 +195,9 @@ junglekit --export-audio drop.wav --minutes 2 -g jungle --variant rave --start d
 set: the same seed gives the same tracks in the same order, in the app and in an export (an export
 uses seed 42 unless told otherwise). The app picks a new set number on every start and shows it on
 the boot screen and in the help (`?`). When you quit, it prints the command that plays the set again
-from its first track, for example `junglekit --seed 48213 -g atmospheric --genre-variant focus`: a
-set number gives the same set in the style, mood and tempo it began with. `--start drop` begins at
-a track's first drop instead of its intro.
+from its first track, for example `junglekit --seed 48213 -g atmospheric --genre-variant focus`;
+with the same `config.toml`, that command plays the same set in the style, mood and tempo it began
+with. `--start drop` begins at a track's first drop instead of its intro.
 
 ## Command line
 
@@ -205,7 +207,7 @@ a track's first drop instead of its intro.
 | `-g`, `--genre STYLE` | style of the set |
 | `--genre-variant MOOD` | `focus`, `cruise` or `rave` (or `0`, `1`, `2`) |
 | `--bpm BPM` | hold this tempo (120 to 200) instead of following the set |
-| `--seed N` | replay set N (the number the app shows) |
+| `--seed N` | set number N (the app shows it; quitting prints the command that replays the set) |
 | `--mode ascii\|blocks` | render mode |
 | `--fps N` | frames per second, 4 to 60 (default 30) |
 | `-c`, `--companion ID` | `gemma`, `neon`, `claude` or one of your own |
@@ -232,11 +234,13 @@ add your own, copy one to `~/.config/junglekit/companions/` and change it; `C` c
 
 If there is no sound, the reason is on the boot screen and in the mixer, and
 `~/.cache/junglekit/audio.log` names every player that was tried and how it ended, with what to
-install when there is none. When the sound server goes away (a PipeWire or PulseAudio restart, a slow
-resume from suspend), the set waits where it was and comes back by itself as soon as a player plays
-again; the players are tried for a minute. If the audio process ends (it gave up, or the system ran
-out of memory), the app starts it again after 2, 5 and 15 seconds and then every minute; the set
-then begins again from its opening, and the HUD says AUDIO RESTARTED once the sound is back.
+install when there is none (or, when the audio engine itself failed to load, why). When the sound
+server goes away (a PipeWire or PulseAudio restart, a slow resume from suspend), the set waits where
+it was and comes back by itself: at once when the server makes its socket anew, otherwise at the next
+round of tries, at most ten seconds later; the players are tried for a minute. If the audio process
+ends (it gave up, or the system ran out of memory), the app starts it again after 2, 5 and 15 seconds
+and then every minute; the set then begins again from its opening, and the HUD says AUDIO RESTARTED
+once the sound is back.
 
 ## Tests
 

@@ -565,6 +565,9 @@ REGISTER = {             # MIDI limits per layer: (lowest, highest, target centr
     "pad":      (43, 86, 64),
     "keys":     (50, 81, 63),
 }
+# G1 49.0 Hz: under it the octave of a sub root (E2..F#2), which the bass line pops up to and the sub sounds along
+# with it, is where the lowest notes of the pads and keys are, so their voicings are checked against it as well
+SUB_OCTAVE_CHECK = 31
 INSTRUMENTS = {          # melodic layers: sweet range and centre used to place cells
     "bell":    {"lo": 67, "hi": 100, "centre": 82},
     "vibes":   {"lo": 55, "hi": 89,  "centre": 73},
@@ -1173,7 +1176,8 @@ def voicing_candidates(key_pc, root, quality, kind, bass=None, top_max=None):
     """All legal realisations (sorted MIDI lists) of a chord for kind in {"pad", "keys"}.
     bass = bass root in semitones above the tonic when it differs from the chord root (pedal / slash chords).
     The sub note takes part in the low-interval check, so within a tenth above the sub only its octave (and, from
-    Bb1 up, its fifth) can sound; if that leaves nothing, the check falls back to the voicing alone.
+    Bb1 up, its fifth) can sound; under SUB_OCTAVE_CHECK the sub's octave does as well. If that leaves nothing,
+    the check falls back to the voicing alone.
     top_max = highest allowed top note (MIDI), used to keep the chord below a lead; ignored if nothing fits."""
     lo, hi, _ = REGISTER[kind]
     pc = (key_pc + root) % 12
@@ -1184,7 +1188,7 @@ def voicing_candidates(key_pc, root, quality, kind, bass=None, top_max=None):
             notes = sorted(base + o for o in offs)
             if notes[0] >= lo and notes[-1] <= hi and lil_ok(notes):
                 loose.append(notes)
-                if lil_ok([sub] + notes):
+                if lil_ok([sub] + notes) and (sub >= SUB_OCTAVE_CHECK or lil_ok([sub + 12] + notes)):
                     out.append(notes)
     out = out or loose
     if top_max is not None:
@@ -1397,20 +1401,6 @@ def root_lock(pattern):
     """Same rhythm, every note on the root ("8" octave pops are kept, slides removed): the most common real-world bass."""
     return {"id": pattern["id"] + "r", "name": pattern["name"] + "_rootlock", "tags": pattern["tags"],
             "notes": [(s, ln, ref if ref in ("R", "8") else "R", 0, v) for s, ln, ref, sl, v in pattern["notes"]]}
-
-def bass_for_progression(pattern, key_pc, prog):
-    """Tile a 2-bar bass pattern over a whole progression dict -> [(abs_step16, len_steps, midi, slide_steps, vel)].
-    The pattern restarts on every chord; odd bar counts use bar 1 of the pattern; notes are cut at the chord end."""
-    out, bar = [], 0
-    for i, (r, q, bars) in enumerate(prog["prog"]):
-        notes = bass_to_midi(pattern, key_pc, r, q, prog["bass"][i] if "bass" in prog else None, prog["mode"])
-        for b in range(0, bars, 2):
-            span = 16 * min(2, bars - b)
-            for s, ln, p, sl, v in notes:
-                if s < span:
-                    out.append((16 * (bar + b) + s, min(ln, span - s), p, sl, v))
-        bar += bars
-    return out
 
 def arp_to_midi(pattern, key_pc, chord):
     """Realise an ARP_PATTERN over chord = (root, quality) -> [(step16, dur_steps, midi, vel)]."""

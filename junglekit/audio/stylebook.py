@@ -1254,7 +1254,7 @@ DJ_TRANSITIONS = [
            "the one."},
  {"id": "double_drop_32", "bars": 32, "a_len": 32, "b_start": 17, "b_cue": ["drop"], "swap_bar": 17, "a_cue": "drop_start_plus_16",
    "b_preroll_bars": 16, "moods": {"focus": 0.0, "cruise": 0.0, "rave": 0.15}, "both_drums_bars": 24, "both_low_bars": 16,
-   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 16},
+   "requires": {"bpm_delta_max": 1.0, "key_rel": ["same", "relative"], "phrase": 16},
    "step": ["A.low", "B.low", "A.hp_hz", "B.hp_hz", "A.low_lp_hz", "B.low_hp_hz", "A.atmos", "B.atmos"],
    "A": {
      "drums":       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -1286,7 +1286,9 @@ DJ_TRANSITIONS = [
    "end": {"A": "cut everything on the bar line after bar 32", "B": "drums 0 dB, hp 30 Hz, low full-range"},
    "fx": {"bar16": "bass_out_1bar + dropout_1beat on both; one snare_build only (A's)", "bar17": "crash + impact"},
    "notes": "Bar 17 is the first bar of a drop in BOTH tracks; both drops run together for 16 bars. The low end is split, never doubled: A keeps "
-           "everything below 110 Hz, B supplies bass above 110 Hz; A's break is the main break, B's drums are high-passed at 150 Hz and 3 dB down."},
+           "everything below 110 Hz, B supplies bass above 110 Hz; A's break is the main break, B's drums are high-passed at 150 Hz and 3 dB down. "
+           "Both basses and both pads sound together for those 16 bars, so the keys must share their notes (same or relative): a fifth "
+           "apart, one key's notes rub a semitone against the other's all through the drop."},
  {"id": "ambient_wash_16", "bars": 16, "a_len": 16, "b_start": 1, "b_cue": ["start"], "swap_bar": 9,
    "b_preroll_bars": 0, "moods": {"focus": 0.3, "cruise": 0.05, "rave": 0.0}, "both_drums_bars": 0, "both_low_bars": 0,
    "requires": {"bpm_delta_max": 99.0, "key_rel": ["same", "+7", "-7", "relative"], "phrase": 8, "b_first_type": ["ambient", "teaser"]},
@@ -1494,7 +1496,7 @@ ENERGY_MODEL = {
            "rave": {"e_min": 0.2, "e_max": 1.0, "e_mean": (0.66, 0.82), "frac_ge_0p7": (0.48, 0.82), "share_ambient": (0.02, 0.14),
                     "share_drums_nobass": (0.1, 0.32), "share_full": (0.58, 0.84), "step_up_max": 0.65, "ramp_bars": 2, "impacts": True,
                     "templates": {"F": 0.0, "C": 0.35, "R": 0.65}, "tempo_bpm": (168, 174)}},
- "stem_trim_db": {"breaks": [(0.12, -4.0), (0.3, -0.5), (0.45, 0.0), (1.0, 0.0)], "kick": [(0.45, -3.0), (0.7, -1.0), (0.85, 0.0), (1.0, 0.0)],
+ "stem_trim_db": {"breaks": [(0.12, -4.0), (0.3, -0.5), (0.45, 0.0), (1.0, 0.0)], "kick": [(0.3, -2.0), (0.5, -1.0), (0.7, 0.0), (1.0, 0.0)],
                   "bass": [(0.3, -2.0), (0.5, -1.0), (0.7, 0.0), (1.0, 0.0)], "pad": [(0.0, 0.0), (0.35, -2.5), (0.5, -4.5), (0.8, -5.0), (1.0, -5.5)],
                   "keys": [(0.12, -2.0), (0.3, 0.0), (0.6, 0.0), (0.85, -2.0), (1.0, -3.0)],
                   "perc": [(0.18, -3.0), (0.4, -1.0), (0.7, 0.0), (1.0, 0.0)],

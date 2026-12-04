@@ -35,7 +35,7 @@ G = {
     "break": 0.41, "top": 0.14, "kick": 0.50, "snare": 0.24, "hat": 0.12, "ride": 0.29, "crash": 0.21,
     "rim": 0.17, "hands": 0.13, "bass": 0.78, "pad": 0.50, "air": 0.20, "comp": 0.48, "arp": 0.28,
     "hook": 0.58, "topline": 0.36, "bed": 0.24, "riser": 0.42, "revcym": 0.30, "impact": 0.62,
-    "subdrop": 0.15, "shot": 0.30, "drone": 0.42, "floor": 0.56, "surface": 0.85,
+    "subdrop": 0.15, "shot": 0.30, "drone": 0.42, "floor": 0.56, "surface": 0.30,
 }
 
 
@@ -282,7 +282,9 @@ _HALF = frozenset(c["id"] for c in SB.CHOP_PATTERNS if all(_half_bar(c, b) for b
 _SKELETON = frozenset(c["id"] for c in SB.CHOP_PATTERNS if _on_skeleton(c))
 _TWO_STEP_VARIANTS = frozenset(c["id"] for c in SB.CHOP_PATTERNS if _two_step_variant(c))
 _BEAT4 = frozenset(c["id"] for c in SB.CHOP_PATTERNS if "intro-light" not in c["tags"] and _plays_to_beat4(c))
-_TWO_STEP_KINDS = ("drums", "groove", "drop", "peak", "switch", "outro")    # sections that play the full break
+# sections that play the full break on the two-step; a switch section is left to its own chops, which is what
+# makes it a switch
+_TWO_STEP_KINDS = ("drums", "groove", "drop", "peak", "outro")
 
 
 def _halftime(tr: Track, sec: Sec) -> bool:
@@ -498,13 +500,14 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
                 if falling:
                     c = [(w, x) for w, x in c if x["id"] in _FALLING] or [(1.0, SB.CHOPS[i]) for i in _FALLING[:2]]
             if half_fill:
-                c = [(w, x) for w, x in c if x["id"] in _BEAT4]
-                if c:
-                    f = wchoice(rng, [x for _, x in c], [w for w, _ in c])
+                beat4 = [(w, x) for w, x in c if x["id"] in _BEAT4]
+                if beat4:
+                    f = wchoice(rng, [x for _, x in beat4], [w for w, _ in beat4])
                     bars[3] = (_half_fill(bars[3][0], bars[3][1], f), 0, 1.0, None)
                     if did_b and int(SB.PHRASE_RULES["max_consecutive_edit_bars"][mood]) < 2:
                         bars[2] = (h, 0, 0.0, None)
-                return bars
+                    return bars
+                # no fill of the kind fits: a whole-bar (or two-bar) fill is better than none where one is due
             pair = None
             if slot in ("end8", "end16") and not falling and float(rng.random()) < (0.1, 0.22, 0.3)[mi]:
                 pc = _candidates(sec, mood, tr, ["end_pair8" if slot == "end8" else "end_pair16"],
@@ -741,6 +744,7 @@ def _snare_layer(tr: Track, vel: float) -> Spec:
 _GARNISH = {g["id"]: g for g in SB.GARNISH}
 _RIDE_WASH = "5.4.5.4.5.4.5.4."      # soft ride eighths, no bell: more wash than stick
 _RIDE_CUT = 0.25                     # s a ride stroke sounds under the bass: its stick and ping, then away
+_RIDE_SPAN = 0.6                     # ... and at most this share of the time to the next stroke of its figure
 
 
 def _perc_spec(tr: Track, inst: str, digit: int, k: int = 0, hi: bool = True, take: int = 0) -> Spec | None:
@@ -804,15 +808,23 @@ def _pattern(ctx: Ctx, inst: str, pat: str, bar: int, gain: float, pan: float, *
              space: float = 0.0, echo: float = 0.0, hi: bool = True, keep=None, tag: str = "",
              ring: float = 0.0) -> int:
     """Lay one bar of a digit pattern ('.' = rest) on the tops bus; returns the number of hits.  ``ring``: seconds
-    each hit sounds before it is let go (see ``_release``)."""
+    each hit sounds before it is let go (see ``_release``), and never more than _RIDE_SPAN of the time to the next
+    hit of the pattern: a hit struck again before ``ring`` is up would sound right up to the next one, and a figure
+    of eighths would fill the top end between the hits as if nothing let it go."""
     n = len(pat)
     off = (bar * 16) % n if n > 16 else 0
     rng = ctx.rng("perc", tag or inst, ctx.local, hi)
     count = 0
+    plays = [pat[(off + s) % n] != "." and (keep is None or keep(s % 16)) for s in range(32)]
     for s in range(16):
         ch = pat[(off + s) % n]
         if ch == "." or (keep is not None and not keep(s)):
             continue
+        if ring > 0.0:
+            gap = next((k for k in range(1, 17) if plays[s + k]), 16)
+            hit_ring = min(ring, _RIDE_SPAN * gap * ctx.step_s)
+        else:
+            hit_ring = 0.0
         d = int(ch)
         sp = _perc_spec(ctx.tr, inst, d, s, hi, ctx.local)
         if sp is None:
@@ -824,7 +836,7 @@ def _pattern(ctx: Ctx, inst: str, pat: str, bar: int, gain: float, pan: float, *
             g *= db(float(rng.normal(0.0, 1.2)))
         if s == 0:
             nud = max(0.0, nud)
-        ctx.add("grit", s / 4.0, sp, g, pan=pan, nudge=nud, space=space, echo=echo, **_release(ring))
+        ctx.add("grit", s / 4.0, sp, g, pan=pan, nudge=nud, space=space, echo=echo, **_release(hit_ring))
         if ctx.marks is not None and inst in ("shaker", "tamb", "hat909", "hat808", "ride", "ride909", "open_hat909"):
             ctx.marks.hats.append((s / 4.0, 0.25 + 0.05 * d))
         count += 1
@@ -895,8 +907,9 @@ def write_tops(ctx: Ctx) -> None:
                 ctx.add("grit", 3.5, sp, G["hat"] * lvl * 1.3, pan=0.4 * side, space=sp_send * 2.0, **_release(ring))
         # ride: a soft wash under every full-level break (it is what keeps the top end from closing between the
         # hits), and the drop's own figure where the energy is there.  Under the bass the strokes are let go after
-        # _RIDE_CUT, as a sampler's release cuts a ride: a ride rings for seconds and every stroke of a figure
-        # would pile onto the ring of the ones before, a wash that fills the top end between the hits of the break
+        # _RIDE_CUT, sooner where the figure strikes again before that (see _pattern), as a sampler's release cuts
+        # a ride: a ride rings for seconds and every stroke of a figure would pile onto the ring of the ones before,
+        # a wash that fills the top end between the hits of the break
         if drums and sec.on["breaks"] >= 1.0 and e >= 0.3:
             ride = tr.perc.get("ride", "ride")
             if sec.kind in ("drop", "peak", "switch", "groove") and e >= EM["ride_on_energy"][ctx.mood]:
@@ -967,12 +980,18 @@ def write_tops(ctx: Ctx) -> None:
 
 # ----------------------------------------------------------------------------- bass
 
+def _light_section(sec: Sec) -> bool:
+    """A section that plays the light line in any mood: half a bass, an intro, outro, breakdown or build, or a
+    half-time bridge. (Elsewhere the line follows the section's energy.)"""
+    return sec.on["bass"] < 1.0 or sec.role in ("intro", "outro", "breakdown", "build", "build_b") \
+        or sec.kind == "halftime"
+
+
 def bass_pattern(tr: Track, sec: Sec, sb: int) -> dict | None:
     if sec.on["bass"] <= 0.0:
         return None
     light, main, alt = tr.bass_light, tr.bass_main, tr.bass_alt
-    if sec.on["bass"] < 1.0 or sec.level <= 2 or sec.role in ("intro", "outro", "breakdown", "build", "build_b") \
-            or sec.kind == "halftime":
+    if sec.level <= 2 or _light_section(sec):
         return light or main
     if sec.kind == "switch":
         return alt or main
@@ -1019,7 +1038,15 @@ def _bass_tile(ctx: Ctx, harm, start_sb: int):
             s0 = st - first
             ln = min(ln, nb * 16 - s0)
             out.append((s0, ln, int(midi), int(slide), float(vel)))
-        return out, nb, tr.bass_patch.get(pat["id"], "sub"), pat
+        patch = tr.bass_patch.get(pat["id"], "sub")
+        if tr.style.reese >= 0.7 and patch != "reese" and "reese" in tr.bass_patch.values() and \
+                tr.bass_light is not None and pat["id"] == tr.bass_light["id"] and pat["tags"][0] != "jazzy" and \
+                not _light_section(sec):
+            # a reese style is its reese: where a calm mood plays the light line in a groove or a drop, it plays it
+            # on the track's reese too, and only its intros, builds and breakdowns keep the sub (a walking line
+            # keeps its round bass, as everywhere)
+            patch = "reese"
+        return out, nb, patch, pat
 
     return _memo(tr, ("bass", sec.index, start_sb, ctx.cap), make)
 
@@ -1116,8 +1143,13 @@ def write_bass(ctx: Ctx) -> None:
             row.append(1)
         seq.append(row)
     macro = {"glide": glide}
-    if patch in ("sub", "deep") and min(n[2] for n in notes) <= _DEEP_ROOT:
+    lowest = min(n[2] for n in notes)
+    if patch in ("sub", "deep") and lowest <= _DEEP_ROOT:
         macro["tone"] = 0.75                     # the lowest roots need their harmonics to be heard
+    if patch in ("sub", "sub808", "deep", "fm") and lowest <= _DEEP_ROOT + 1:
+        # ... and under A1 the octave above them, which the patch brings in note by note while the fundamental
+        # gives way to it: E1 to F#1 then carry on small speakers like the roots above them
+        macro["octave"] = 1.0
     sp = spec("bass:line", patch=patch, notes=seq, dur=round(nb * ctx.bar_s, 5), seed=tr.seed % 97, macro=macro)
     lvl = G["bass"] * db(_BASS_DB.get(patch, 0.0)) * (1.0 if on >= 1.0 else 0.7) * _trim("bass", sec.e)
     if sec.role == "breakdown":
@@ -1175,9 +1207,11 @@ def write_pads(ctx: Ctx) -> None:
     notes = _thin(harm.pad[i], _PAD_VOICES[sec.level])
     low = None
     if sec.on["bass"] <= 0.0:
-        # no bass line under this section: the pad plays its own root, an octave above the sub's slot
+        # no bass line under this section: the pad plays its own root, an octave above the sub's slot, and not under
+        # the pads' register (G2): an E2..F#2 root would double the harmonics of the drone under it, which carry
+        # the drone's root, and under drums alone be the lowest note of the music
         low = H.sub_slot(_bass_root(harm, i)) + 12
-        if low < _pad_floor(tr.pad):
+        if low < max(H.REGISTER["pad"][0], _pad_floor(tr.pad)):
             low += 12
         upper = [n for n in notes if n > low]
         while len(upper) > 3 and not H.lil_ok([low] + upper):
@@ -1594,7 +1628,9 @@ _NATURE = {
 }
 
 
-# beds whose top end is steady, and the gain that puts their 5-10 kHz band at the same level
+# beds whose top end is steady, and the gain that puts their 5-10 kHz band at the same level.  G["surface"] keeps
+# that level well under the hits of the break: the top end rests on it between the hits, and the gaps between them
+# stay open, as they are on a record
 _SURFACE = {"rain": 0.25, "surf": 0.33, "vinyl": 0.35, "hiss": 0.13}
 
 # The one-shots that mark the big moments (impacts, risers, sub drops) come in takes, so that the set does not
@@ -1676,6 +1712,13 @@ def write_fx(ctx: Ctx) -> None:
     d = ctx.devs
     tune = float((tr.tonic % 12) * 100)
 
+    def sub_drop_places() -> tuple:
+        """Bars on which the track's own sections drop the sub: the first bar of a section with bass after one
+        that ends with a sub drop, unless the bass line opens that bar with a long low note."""
+        return tuple(s.start for p, s in zip(tr.secs, tr.secs[1:])
+                     if "sub_drop" in p.out and s.on["bass"] > 0.0
+                     and not _long_low_note(Ctx(tr, ctx.deck, s.start, s, 0, ctx.bpm, ctx.mood, ctx.bank)))
+
     def take(kind: str, land: int) -> int:
         """The take of a shot that lands on bar ``land`` of the track: in this track's set, the one after the
         take of the place before it where such a shot can land (the plan is drawn bar by bar from the track
@@ -1684,7 +1727,16 @@ def write_fx(ctx: Ctx) -> None:
         if kind == "impact":
             at = {s.start for p, s in zip(tr.secs, tr.secs[1:]) if "impact" in p.out} | drops | {c + 16 for c in drops}
         elif kind == "sub_drop":
-            at = {s.start for p, s in zip(tr.secs, tr.secs[1:]) if "sub_drop" in p.out} | {c for c, _k in tr.cue_in}
+            # A track comes in on one of its cues only, and a section's sub drop sounds only where it is not left
+            # out, so counting every cue and every section end would put two sub drops heard one after the other
+            # on the same take whenever three such places lie unused between them. The sub drops of the sections
+            # are counted where they sound; one that lands anywhere else (the hand-over's, on the cue the track
+            # comes in on, or one asked for) takes the one two after the place before it, which is neither the
+            # take before it nor the one after it.
+            at = _memo(tr, ("sub_drops",), sub_drop_places)
+            if land not in at:
+                return _SHOT_TAKES * (tr.index % _SHOT_SETS) + \
+                    (tr.seed + tr.index // _SHOT_SETS + sum(1 for b in at if b < land) + 1) % _SHOT_TAKES
         else:
             at = {s.end for s in tr.secs if {"riser_4", "riser_8"} & set(s.out)} | {c for c, _k in tr.cue_out} | drops
         n = sum(1 for b in at if b < land)

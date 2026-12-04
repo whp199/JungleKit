@@ -1330,6 +1330,62 @@ def test_style_drums() -> None:
         + " of the bass bars")
 
 
+def _job_techstep_moods(sheets: dict) -> dict:
+    """Techstep in Focus from its first bar: the bass lines of the track in front, by the kind of section they play
+    in; and in Rave from a drop: the chops its switch sections play."""
+    from junglekit.audio import parts as parts_mod
+    comp = Composer(seed=SEED, genre="drill", variant=0, start=None, bank=_StubBank(sheets))
+    lines = {"groove": [], "light": []}
+    for _ in range(640):
+        front = comp._front(comp.bar)
+        sec = front.tr.sec_at(front.local(comp.bar))[0]
+        deck = front.tr.index % 2
+        plan = comp.plan()
+        got = [ev.src.kwargs() for ev in plan.events if ev.deck == deck and ev.stem == "bass" and ev.src.fn == "bass:line"]
+        got = [kw.get("patch") for kw in got if (kw.get("macro") or {}).get("decay") != 1.0]
+        if not got:
+            continue
+        if sec.role in ("intro", "build", "build_b", "breakdown"):
+            lines["light"].append("reese" in got)
+        elif sec.kind in ("groove", "drop") and sec.on["bass"] >= 1.0:
+            lines["groove"].append("reese" in got)
+    real, switch = parts_mod.chop_bar, []
+
+    def record(ctx):
+        out = real(ctx)
+        if out is not None and ctx.sec.kind == "switch":
+            switch.append(out[0]["id"])
+        return out
+
+    parts_mod.chop_bar = record
+    try:
+        comp = Composer(seed=SEED + 1, genre="drill", variant=2, start="drop", bank=_StubBank(sheets))
+        for _ in range(1200):
+            comp.plan()
+    finally:
+        parts_mod.chop_bar = real
+    return {"lines": lines, "switch": switch, "skeleton": sorted(parts_mod._SKELETON)}
+
+
+def test_techstep_moods() -> None:
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    got = _farm([("techstep moods", _job_techstep_moods, (sheets,))], 1, 240.0)[0]
+    groove, light = got["lines"]["groove"], got["lines"]["light"]
+    # Techstep is its reese in every mood: Focus plays its light line on it in the grooves and drops, and keeps the
+    # sub for its intros, builds and breakdowns
+    assert len(groove) >= 40 and len(light) >= 8, f"{len(groove)} groove and {len(light)} intro or build bass bars"
+    assert sum(groove) >= 0.8 * len(groove), f"focus: a reese in {sum(groove)} of {len(groove)} groove bass bars"
+    assert not any(light), f"focus: a reese in {sum(light)} of {len(light)} intro, build or breakdown bass bars"
+    # its switch sections switch: they play chops of their own rather than the two-step of the grooves
+    switch = got["switch"]
+    on_skeleton = sum(c in got["skeleton"] for c in switch)
+    assert len(switch) >= 32 and on_skeleton <= 0.3 * len(switch) and len(set(switch)) >= 4, \
+        f"rave: {on_skeleton} of {len(switch)} switch bars on the two-step, {len(set(switch))} chops"
+    _ok(f"techstep moods: focus plays its reese in {sum(groove)} of {len(groove)} groove bass bars and a sub in all "
+        f"{len(light)} of its intros, builds and breakdowns; rave switch bars play {len(set(switch))} chops, "
+        f"{on_skeleton} of {len(switch)} on the two-step")
+
+
 # ----------------------------------------------------------------------------- the DJ
 
 def _job_mix_requests(sheets: dict) -> dict:
@@ -1638,14 +1694,14 @@ def test_variety() -> None:
     jobs = [("variety plans", _job_variety_plans, (sheets,)), ("variety breaks", _job_variety_breaks, ())]
     plans, breaks = _farm(jobs, 2, 240.0)
     # each recipe gets about the share of the hand-overs its weight in the mood gives it, the double drop too,
-    # although only tracks in one key, or a fifth apart, at one tempo can have it
+    # although only tracks in one key (both basses and both pads play through it) at one tempo can have it
     weights = {r["id"]: float(r["moods"].get("rave", 0.0)) for r in composer_mod.SB.DJ_TRANSITIONS}
     total = sum(weights.values())
     picks = plans["picks"]
     off = {k: picks.count(k) / len(picks) - w / total for k, w in weights.items()}
     worst = max(off, key=lambda k: abs(off[k]))
     assert abs(off[worst]) < 0.08, f"rave: {worst} picked {off[worst]:+.0%} off its share in {len(picks)} hand-overs"
-    assert breaks["fifth"] == [True, True, False], f"double drop at distances 0, 1, 2: {breaks['fifth']}"
+    assert breaks["fifth"] == [True, False, False], f"double drop at distances 0, 1, 2: {breaks['fifth']}"
     # one impact or sub drop after another is never the same take, and a set has several of each
     least = {}
     for got in plans["takes"]:
@@ -1662,9 +1718,65 @@ def test_variety() -> None:
              if run[k][1] in {top for _m, top in run[max(0, k - 2):k]} | {m for m, _top in run[max(0, k - 2):k + 1]}]
     assert not again, f"top break of a track again among the last two tracks' breaks (set, track): {again[:6]}"
     _ok(f"variety: rave recipes within {abs(off[worst]):.0%} of their shares in {len(picks)} hand-overs, double drop "
-        f"at a fifth; impacts and sub drops never the same take twice in a row (at least {least['impact']} and "
+        f"in one key only; impacts and sub drops never the same take twice in a row (at least {least['impact']} and "
         f"{least['subdrop']} takes a set); all main breaks in {full} of {len(breaks['runs'])} two-hour sets; no top "
         f"break back within two tracks")
+
+
+def _job_subdrop_takes(sheets: dict) -> dict:
+    """Tracks of every style designed one after another, in Cruise and Rave: for each cue a track can come in on,
+    the takes of the sub drops it plays from there on (one landing on that cue, then those of its sections), in
+    the order they come."""
+    from junglekit.audio import parts as parts_mod
+    from junglekit.audio import tracks as tracks_mod
+    bank, runs = _StubBank(sheets), []
+    for i, key in enumerate(STYLE_ORDER):
+        for variant in (1, 2):
+            style, mood = get_style(key, variant)
+            hist, tr = {}, None
+            for index in range(30):
+                tr = tracks_mod.design(index, SEED + i, style, mood, tr, hist)
+                ends = [s.start for p, s in zip(tr.secs, tr.secs[1:]) if "sub_drop" in p.out]
+                for cue, _kind in tr.cue_in:
+                    got = []
+                    for bar in sorted({cue} | {b for b in ends if b > cue}):
+                        sec, sb = tr.sec_at(bar)
+                        ctx = parts_mod.Ctx(tr, tr.index % 2, bar, sec, sb, tr.bpm, tr.mood.key, bank, wait=False,
+                                            entry=bar == cue, land=frozenset({"sub_drop"}))
+                        parts_mod.write_fx(ctx)
+                        got += [(bar, tuple(sorted(ev.src.kwargs()["macro"].items()))) for ev in ctx.ev
+                                if ev.src.fn == "sfx:shot" and ev.src.kwargs().get("kind") == "subdrop"]
+                    runs.append(got)
+    return {"runs": runs}
+
+
+def _loudest(x: np.ndarray, meter) -> float:
+    """K-weighted loudness of the loudest 400 ms of a sound (windows 100 ms apart), LUFS."""
+    w, hop = int(0.4 * SR), int(0.1 * SR)
+    return meter.lufs(max(meter.power(np.asarray(x[:, a:a + w], dtype=np.float64))
+                          for a in range(0, max(1, x.shape[1] - w), hop)))
+
+
+def test_shot_takes() -> None:
+    from junglekit.audio import sfx
+    from junglekit.audio.render import _Loudness
+    sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
+    runs = _farm([("sub-drop takes", _job_subdrop_takes, (sheets,))], 1, 240.0)[0]["runs"]
+    # whichever cue a track comes in on, it never drops the sub twice in a row on the same take (it counts the
+    # places where its drops sound, not every cue it could have come in on)
+    pairs = sum(max(0, len(got) - 1) for got in runs)
+    again = [(a[0], b[0]) for got in runs for a, b in zip(got, got[1:]) if a[1] == b[1]]
+    assert pairs >= 30 and not again, f"sub drops on the same take twice in a row (bars): {again[:6]} of {pairs}"
+    # the takes of a riser, a reverse cymbal and an impact land at the same loudness: one set's four takes as
+    # write_fx asks for them, within a dB of one another
+    meter, bar = _Loudness(), 240.0 / 172.0
+    spans = {}
+    for kind, dur in (("riser", round(4 * bar, 3)), ("revcym", round(bar - bar / 16, 3)), ("impact", 2.0)):
+        levels = [_loudest(sfx.shot(kind=kind, dur=dur, seed=take, tune=900.0), meter) for take in range(4)]
+        spans[kind] = max(levels) - min(levels)
+        assert spans[kind] <= 1.0, f"{kind}: takes {', '.join(f'{v:.1f}' for v in levels)} LUFS"
+    _ok(f"shot takes: no sub drop on the same take twice in a row inside a track ({pairs} pairs, every cue in); "
+        f"the takes of a set within " + ", ".join(f"{k} {v:.2f}" for k, v in spans.items()) + " dB of one another")
 
 
 def _job_break_centre(cases: tuple) -> dict:
@@ -1859,52 +1971,66 @@ def _job_room_top(kw: dict) -> list:
 
 def _job_ride_cut() -> dict:
     """The ride strokes of three planned sets (a stand-in break): how long each one sounds (0 = all of it), in the
-    bars of a track's fullest sections and in bars where its break plays without the bass."""
+    bars of a track's fullest sections and in bars where its break plays without the bass; and in the fullest
+    sections, for every stroke that the next one follows an eighth later, how long it sounds and the eighth (s)."""
     lab = ["K", "-", "H", "-", "S", "-", "H", "-"] * 8
     sheet = {"label": lab, "kick": [float(c == "K") for c in lab], "snare": [float(c == "S") for c in lab],
              "hat": [float(c == "H") for c in lab], "starts": [100 * i for i in range(65)], "bpm": 166.0}
-    full, alone = [], []
+    full, alone, eighths = [], [], []
     for genre, variant, seed in (("atmospheric", 1, 51), ("jungle", 2, 54), ("liquid", 1, 52)):
         comp = Composer(seed=seed, genre=genre, variant=variant, start=None, bank=_StubBank({"any": sheet}))
         for _ in range(360):
             plan = comp.plan()
             if plan.marks.mix_title:
                 continue
+            strokes = []
             for ev in plan.events:
                 kw = ev.src.kwargs()
                 if ev.stem == "grit" and ((ev.src.fn == "cymbals:hit" and kw.get("piece") == "ride")
                                           or (ev.src.fn == "machines:hit" and kw.get("voice") == "rd")):
+                    strokes.append((ev.deck, ev.beat, ev.dur))
                     if plan.marks.full:
                         full.append(ev.dur)
                     elif "breaks" in plan.marks.layers and "bass" not in plan.marks.layers:
                         alone.append(ev.dur)
-    return {"full": full, "alone": alone}
+            if plan.marks.full:
+                at = {(deck, beat) for deck, beat, _ in strokes}
+                eighths += [(dur, 30.0 / plan.bpm) for deck, beat, dur in strokes if (deck, beat + 0.5) in at]
+    return {"full": full, "alone": alone, "eighths": eighths}
 
 
 def test_top_end() -> None:
     # the top of the image and the top end between the hits.  The master desk's side EQ takes the highs in by
-    # 2.5-3.5 dB at 4-8 kHz and a little less above 10 kHz.  A break's room pair, whose left and right
-    # are independent noise and which makes nearly all of a break's side up there, comes with its side shelved
-    # above 3 kHz (every version the break chooses from).  Under the bass a ride stroke is let go after a quarter
-    # of a second: rung out, eighths of it piled up into a wash that filled the top end between the hits of the
-    # break; where the break plays without the bass it still rings on
+    # 1.2-2.5 dB at 3-8 kHz (by 3.4 dB at 4 kHz it took the image of some sets too far in there) and leaves
+    # 10-12.5 kHz 0.2-1.25 dB in (by 2.5 dB there the air of the sets whose cymbals sit near the middle closed in,
+    # and given all of it back the top of the widest sets spread too wide).
+    # A break's room pair, whose left and right are independent noise and which makes nearly all of a break's side
+    # up there, comes with its side shelved above 3 kHz (every version the break chooses from).  Under the bass a
+    # ride stroke is let go after a quarter of a second, and before the next stroke of its figure: rung out,
+    # eighths of it piled up into a wash that filled the top end between the hits of the break; where the break
+    # plays without the bass it still rings on
     from junglekit.audio import filt
-    f = np.array([1000.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0])
+    f = np.array([1000.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0])
     side = 20.0 * np.log10(np.abs(filt.response(f, list(Desk.SIDE_EQ))))
-    assert abs(side[0]) < 0.3 and max(side[1:5]) <= -2.0 and side[5] >= -3.5, \
-        "the desk's side at 1 / 4 / 5 / 6.3 / 8 / 10 kHz: " + " / ".join(f"{x:+.2f}" for x in side) + " dB"
+    assert abs(side[0]) < 0.3 and min(side[1:6]) >= -2.5 and max(side[1:6]) <= -1.2 \
+        and min(side[6:]) > -1.25 and max(side[6:]) < -0.2, \
+        "the desk's side at 1 / 3.15 / 4 / 5 / 6.3 / 8 / 10 / 12.5 kHz (dB): " + " / ".join(f"{x:+.2f}" for x in side)
     kw = dict(name="sister_shake", bpm=166.0, seed=0, take=0, color="s950", crush=0.5, room=0.7)
     tops, rides = _farm([("room top", _job_room_top, (kw,)), ("ride cut", _job_ride_cut, ())], 2, 240.0)
     assert len(tops) > 1 and max(tops) <= -2.5, \
         "the side of a break's room pair at 5-8 kHz against at 0.5-1.5 kHz: " + " / ".join(f"{x:+.2f}" for x in tops)
-    full, alone = rides["full"], rides["alone"]
+    full, alone, eighths = rides["full"], rides["alone"], rides["eighths"]
     assert len(full) >= 200 and all(0.0 < d <= 0.3 for d in full), \
         f"ride strokes in the fullest sections sound for {min(full, default=0):.2f}-{max(full, default=0):.2f} s"
     assert any(d == 0.0 for d in alone), "no ride stroke rings on where a break plays without the bass"
-    _ok("top end: the desk's side at 4-8 kHz " + " / ".join(f"{x:+.1f}" for x in side[1:5]) + f" dB, 10 kHz "
-        f"{side[5]:+.1f}; a break's room pair {max(tops):+.1f} dB at 5-8 kHz in all {len(tops)} versions; "
-        f"{len(full)} ride strokes of the fullest sections let go after {max(full):.2f} s, "
-        f"{sum(d == 0.0 for d in alone)} of {len(alone)} ring on under a break alone")
+    reach = max((d / e for d, e in eighths), default=0.0)
+    assert len(eighths) >= 200 and reach <= 0.61, \
+        f"ride strokes an eighth apart in the fullest sections ({len(eighths)}) sound for up to {reach:.2f} of it"
+    _ok("top end: the desk's side at 3.15-8 kHz " + " / ".join(f"{x:+.1f}" for x in side[1:6]) + " dB, 10 / 12.5 "
+        f"kHz {side[6]:+.1f} / {side[7]:+.1f}; a break's room pair {max(tops):+.1f} dB at 5-8 kHz in all {len(tops)} "
+        f"versions; {len(full)} ride strokes of the fullest sections let go after {max(full):.2f} s at most, the "
+        f"{len(eighths)} an eighth apart after {reach:.2f} of it; {sum(d == 0.0 for d in alone)} of {len(alone)} "
+        f"ring on under a break alone")
 
 
 # ----------------------------------------------------------------------------- offline engine
@@ -2547,7 +2673,7 @@ def _job_sub_register() -> dict:
     every pad and keys voicing of every progression and colour level in the keys E, F and F# (whose roots the slot
     holds at the bottom) against the sub it sounds over -> {slots, deep, line, voicings, broken}."""
     from junglekit.audio import harmony as H
-    broken, n = [], 0
+    broken, popped, n = [], [], 0
     for p in H.PROGRESSIONS:
         bass = list(p["bass"]) if "bass" in p else None
         for key in (4, 5, 6):
@@ -2566,9 +2692,15 @@ def _job_sub_register() -> dict:
                             n += 1
                             if not H.lil_ok([H.sub_slot(pc, low)] + sorted(v)):
                                 broken.append((p["id"], key, colour, kind, low, sorted(v)))
+                        # under G1 the root's octave (the line pops up to it, and the sub sounds it along with the
+                        # root) is where the lowest notes of the chord are
+                        top = H.sub_slot(pc) + 12
+                        if top < 43 and not H.lil_ok([top] + sorted(v)):
+                            popped.append((p["id"], key, colour, kind, sorted(v)))
     line = [m for _, _, m, _, _ in H.bass_to_midi(H.BASS_PATTERNS[0], 4, 0, "m7", None, "aeolian")]
     return {"slots": [H.sub_slot(pc) for pc in range(12)], "deep": [H.sub_slot(pc, 26) for pc in range(12)],
-            "line": line, "voicings": n, "broken": broken[:5], "nbroken": len(broken)}
+            "line": line, "voicings": n, "broken": broken[:5], "nbroken": len(broken), "popped": popped[:5],
+            "npopped": len(popped)}
 
 
 def _job_bass_second_bar() -> list:
@@ -2613,14 +2745,125 @@ def test_sub_and_bass_bars() -> None:
     assert min(sub["line"]) == 28 and max(sub["line"]) <= 45, f"a bass line over E in E minor: {sub['line']}"
     assert sub["voicings"] > 10000 and sub["nbroken"] == 0, \
         f"{sub['nbroken']} of {sub['voicings']} voicings break the low-interval rules over the sub: {sub['broken']}"
+    assert sub["npopped"] == 0, \
+        f"{sub['npopped']} voicings break the low-interval rules over the octave of an E, F or F# root: {sub['popped']}"
     # under one chord per bar the 2-bar pattern runs on: the second chord gets the pattern's second bar
     assert len(bars) >= 5, f"only {len(bars)} pairs of one-bar chords under a 2-bar pattern found"
     wrong = [b for b in bars if b[4] != b[5]]
     assert not wrong, f"{len(wrong)} of {len(bars)} second bars play another bar of the pattern: {wrong[:3]}"
     _ok(f"sub: roots on midi {min(sub['slots'])}-{max(sub['slots'])} (E, F, F# on {sub['slots'][4:7]}), deep "
         f"{min(sub['deep'])}-{max(sub['deep'])}, a line over E on midi {min(sub['line'])}-{max(sub['line'])}; "
-        f"{sub['voicings']} pad and keys voicings in E, F and F# clear the low-interval rules over it; {len(bars)} "
+        f"{sub['voicings']} pad and keys voicings in E, F and F# clear the low-interval rules over it and over the "
+        f"octave of an E, F or F# root; {len(bars)} "
         f"bass tiles on the second of two one-bar chords play the pattern's second bar")
+
+
+def _job_low_octave() -> dict:
+    """The sub, sub808, deep and fm patches note by note from E1 to D#2 (held 1 s, vel 0.8, with the macros a bass tile
+    that reaches down to the note has) through a small speaker's 2nd-order 150 Hz high-pass, and the level of each
+    note's fundamental; the lowest note of every sub, sub808, deep and fm tile in the sections with a bass line of
+    12 tracks of every style and mood (seed 102), with the tile's "octave" macro
+    -> {notes: {patch: {midi: (level, fundamental)}}, tiles}."""
+    from junglekit.audio import bass, parts, tracks
+    from junglekit.audio import harmony as H
+    notes = {}
+    for patch in ("sub", "sub808", "deep", "fm"):
+        rows = {}
+        for m in range(28, 40):
+            mac = {"octave": 1.0} if m <= 32 else {}
+            if patch in ("sub", "deep") and m <= 31:
+                mac["tone"] = 0.75
+            y = np.asarray(bass.line(patch, [[0.0, 1.0, m, 0.8]], 1.2, seed=1, macro=mac), dtype=np.float64)
+            seg = y[int(0.2 * SR):int(0.9 * SR)]
+            p = np.abs(np.fft.rfft(seg * np.hanning(len(seg)))) ** 2
+            f = np.fft.rfftfreq(len(seg), 1.0 / SR)
+            f0 = H.midi_hz(m)
+            rows[m] = (10.0 * math.log10((p * (f / 150.0) ** 4 / (1.0 + (f / 150.0) ** 4)).sum()),
+                       10.0 * math.log10(p[(f > 0.9 * f0) & (f < 1.1 * f0)].sum()))
+        notes[patch] = rows
+    tiles = []
+    for key in STYLE_ORDER:
+        for v in range(3):
+            style, mood = get_style(key, v)
+            hist, prev = {}, None
+            for i in range(12):
+                prev = tracks.design(i, 102, style, mood, prev, hist)
+                for sec in prev.secs:
+                    if sec.on["bass"] <= 0.0:
+                        continue
+                    got = []
+                    for sb in range(sec.bars):
+                        ctx = types.SimpleNamespace(tr=prev, sec=sec, sb=sb, cap=None, entry=False, marks=None,
+                                                    cut=False, step_s=0.09, bar_s=1.44,
+                                                    add=lambda stem, beat, sp, lvl, **k: got.append(sp))
+                        parts.write_bass(ctx)
+                    for sp in got:
+                        kw = sp.kwargs()
+                        if kw["patch"] in ("sub", "sub808", "deep", "fm"):
+                            tiles.append((min(n[2] for n in kw["notes"]), kw["macro"].get("octave", 0.0)))
+    return {"notes": notes, "tiles": tiles}
+
+
+def _job_pad_roots() -> list:
+    """The pad chords of the sections without a bass line in 12 tracks of every style and mood (seed 102), at every
+    chord -> [(the sub slot of the chord's bass root, the pad's lowest note)]."""
+    from junglekit.audio import parts, tracks
+    from junglekit.audio import harmony as H
+    out = []
+    for key in STYLE_ORDER:
+        for v in range(3):
+            style, mood = get_style(key, v)
+            hist, prev = {}, None
+            for i in range(12):
+                prev = tracks.design(i, 102, style, mood, prev, hist)
+                for sec in prev.secs:
+                    if sec.on["bass"] > 0.0 or sec.on["pad"] <= 0.0:
+                        continue
+                    harm = prev.harm(sec.role, None)
+                    for sb in range(sec.bars):
+                        ci, bic, _cb = harm.at(sb)
+                        if bic != 0:
+                            continue
+                        got = []
+                        ctx = types.SimpleNamespace(tr=prev, sec=sec, sb=sb, cap=None, entry=False, marks=None,
+                                                    bar_s=1.44, mood=mood.key,
+                                                    add=lambda stem, beat, sp, lvl, **k: got.append(sp))
+                        parts.write_pads(ctx)
+                        midis = [m for sp in got for m in sp.kwargs()["midis"]]
+                        if midis:
+                            out.append((H.sub_slot(parts._bass_root(harm, ci)), min(midis)))
+    return out
+
+
+def test_low_octave_and_pad_roots() -> None:
+    low, pads = _farm([("low octave", _job_low_octave, ()), ("pad roots", _job_pad_roots, ())], 2, 120.0)
+    p10 = lambda xs: 10.0 * math.log10(np.mean([10.0 ** (x / 10.0) for x in xs]))
+    for patch, rows in low["notes"].items():
+        rest = p10([rows[m][0] for m in range(31, 40)])
+        efg = p10([rows[m][0] for m in (28, 29, 30)])
+        # through a small speaker, which drops their fundamental, E1 to F#1 roots carry like the roots above them
+        # by their octave (alone they fall 4-5 dB short)
+        assert efg >= rest - 1.5 and min(rows[m][0] for m in (28, 29, 30)) >= rest - 2.5, \
+            f"{patch}: E1..F#1 {[round(rows[m][0] - rest, 1) for m in (28, 29, 30)]} dB re G1..D#2 through 150 Hz"
+        # ... and give up some of their fundamental: the energy under 47 Hz that a mix has little of
+        trim = [rows[m][1] - rows[33][1] for m in (28, 29, 30)]
+        assert all(-2.5 <= t <= -1.5 for t in trim), f"{patch}: the fundamental of E1..F#1 {trim} dB re A1"
+    under = [o for lo, o in low["tiles"] if lo <= 32]
+    assert len(under) >= 20 and min(under) == 1.0, \
+        f"{len(under) - under.count(1.0)} of {len(under)} tiles reaching under A1 without their octave"
+    # where there is no bass line, the pad's own root over E, F or F# is E3..F#3, in the pads' register: E2..F#2
+    # would double the harmonics that carry the deep drone and be the lowest note of the music under drums alone
+    efg = [lo for s, lo in pads if s < 31]
+    assert len(efg) >= 10 and min(efg) >= 43, \
+        f"the pad's lowest note over E, F, F# without a bass line: {sorted(efg)[:8]}"
+    rest = [lo for s, lo in pads if s >= 31]
+    rel = {p: p10([r[m][0] for m in (28, 29, 30)]) - p10([r[m][0] for m in range(31, 40)])
+           for p, r in low["notes"].items()}
+    fund = [r[m][1] - r[33][1] for r in low["notes"].values() for m in (28, 29, 30)]
+    _ok(f"low notes: E1..F#1 through a 150 Hz high-pass " + ", ".join(f"{p} {d:+.1f}" for p, d in rel.items()) +
+        f" dB re G1..D#2, their fundamental {min(fund):+.1f}..{max(fund):+.1f} dB re A1, "
+        f"{len(under)} tiles under A1 with their octave; without a bass line the pad's root over E, F, F# on midi "
+        f"{min(efg)}+ ({len(efg)} chords), over the others {min(rest)}+")
 
 
 def test_ride_and_maracas() -> None:
@@ -3084,6 +3327,10 @@ def test_levels() -> None:
     # little or all the way, or pushed up, moves what it moves and nothing else, and once every fader has been
     # back at unity for a while the desk masters the mix only once again
     programme, read = at(target - 2.0)
+    # the pads play the breaks a block late at half their level, so that a fader other than the drums' and the
+    # bass's has something to move
+    programme = programme.copy()
+    programme[:, STEMS.index("pad")] = 0.5 * np.roll(programme[:, STEMS.index("breaks")], 1, axis=0)
     half = len(programme) // 2
 
     def play(desk: Desk, moves: dict) -> tuple[np.ndarray, float, np.ndarray]:
@@ -3105,7 +3352,8 @@ def test_levels() -> None:
                                                                back: [("breaks", 0.8)]}, True),
                                ("the breaks at 0.2 and the bass shut", {int(3.0 * second): [("breaks", 0.2),
                                                                                             ("bass", 0.0)]}, True),
-                               ("the bass pushed to 0.9", {0: [("bass", 0.9)]}, False)):
+                               ("the bass pushed to 0.9", {0: [("bass", 0.9)]}, False),
+                               ("the pads at 0.3", {0: [("pad", 0.3)]}, True)):
         desk = Desk()
         seen, heard, end = play(desk, moves)
         off = np.abs(seen - plain).max()
@@ -3837,6 +4085,85 @@ def test_player_replaced() -> None:
         f"(then {body:.3f})")
 
 
+def test_server_back_in_a_round() -> None:
+    """A sound server that comes back while a round of tries is under way, after that round's players have failed,
+    makes its socket anew; the next round follows at once rather than after the long pause."""
+    if not HAVE_FORK:
+        print("  [skip] server back in a round: this platform cannot fork an audio process", flush=True)
+        return
+    away, back = Path(_TMP.name) / "race_away", Path(_TMP.name) / "race_back"
+    away.touch()
+    flaky = (FICKLE, {"away": str(away), "pcm": str(Path(_TMP.name) / "race.pcm"), "last": 1 << 40})
+    bindir, _ = _players("bin_race", paplay=flaky)
+    real_open = engine_mod._open_backend
+
+    def racing_open(preferred=None, every=False):
+        # in the audio process: the first round of tries fails, and the server is back before the round is over
+        sink, name = real_open(preferred, every)
+        if every and sink is None and not back.exists():
+            (Path(os.environ["XDG_RUNTIME_DIR"]) / "pipewire-0").touch()
+            away.unlink()
+            back.touch()
+        return sink, name
+
+    seen: dict[str, float] = {}
+
+    def server_back() -> None:
+        if "back" not in seen and back.exists():
+            seen["back"] = time.monotonic()
+
+    def ready(said: list) -> bool:
+        if any(msg[0] == "ready" for _, msg in said):
+            seen.setdefault("ready", time.monotonic())
+        return "ready" in seen
+
+    said, log, _ = _audio_main_with(bindir, _QuietEngine, ready, 15.0, server_back, _open_backend=racing_open,
+                                    RETRY_SECS=(0.05, 6.0), GIVE_UP_SECS=30.0)
+    assert "back" in seen and "ready" in seen, f"the server never came back or no sound followed: {said}\n{log}"
+    late = seen["ready"] - seen["back"]
+    assert late < 2.0, f"sound back {late:.2f} s after a server that came back during a round of tries:\n{log}"
+    # nothing had played before: the log does not say that it plays again
+    assert "paplay plays after" in log and "plays again" not in log, f"audio.log:\n{log}"
+    _ok(f"server back in a round: a sound server that comes back while a round of tries fails is heard "
+        f"{late:.2f} s later, not after the round's pause of 6 s")
+
+
+def test_flapping_player() -> None:
+    """A player that dies a moment after each start is tried again after longer and longer pauses; they start
+    short again once a player has kept playing (``RESET_SECS``), not after every short spell of sound."""
+    if not HAVE_FORK:
+        print("  [skip] flapping player: this platform cannot fork an audio process", flush=True)
+        return
+
+    class Humming(_QuietEngine):
+        """Blocks of a faint hum: the stand-in player counts only what is not silence."""
+
+        def live_block(self):
+            super().live_block()
+            return b"\x00\x01" * (BLOCK * 2), None
+
+    def pauses(log: str) -> list[float]:
+        return [float(line.rsplit("trying again in ", 1)[1].split()[0])
+                for line in log.splitlines() if "trying again in " in line]
+
+    retry = (0.05, 0.1, 0.2, 0.4, 0.8)
+    found = {}
+    for reset in (10.0, 0.1):
+        # each start takes a quarter of a second of sound and exits with status 3
+        dying = (FICKLE, {"away": "/nonexistent", "pcm": str(Path(_TMP.name) / f"flap{reset:g}.pcm"),
+                          "last": 192_000 // 4})
+        bindir, started = _players(f"bin_flap{reset:g}", paplay=dying)
+        _, log, _ = _audio_main_with(bindir, Humming, lambda said: len(started.read_text().splitlines()) >= 5,
+                                     20.0, RETRY_SECS=retry, PLAYER_TRIES=1, SETTLED_SECS=0.1, RESET_SECS=reset)
+        found[reset] = pauses(log)
+        assert len(found[reset]) >= 4 and "exited (code 3)" in log, f"the player did not come and go:\n{log}"
+    assert found[10.0][:4] == list(retry[:4]), f"pauses after a player that dies a moment after each start: {found}"
+    assert found[0.1][:4] == [retry[0]] * 4, f"pauses after a player that kept playing: {found}"
+    _ok(f"flapping player: a player that dies a moment after each start is tried again after "
+        f"{', '.join(f'{p:g}' for p in found[10.0][:4])} s; after one that kept playing the pause is "
+        f"{found[0.1][0]:g} s again")
+
+
 def main() -> int:
     print("Running audio_check.py ...", flush=True)
     began = time.perf_counter()
@@ -3860,17 +4187,20 @@ def main() -> int:
         timed(test_client_surface)
         timed(test_planning)
         timed(test_style_drums)
+        timed(test_techstep_moods)
         timed(test_break_centre)
         timed(test_break_room)
         timed(test_top_end)
         timed(test_dj_model)
         timed(test_variety)
+        timed(test_shot_takes)
         clip = timed(test_offline_engine)
         timed(test_speed, clip)
         timed(test_part_writing)
         timed(test_crackle_and_drone)
         timed(test_drone_bus_and_kick_tails)
         timed(test_sub_and_bass_bars)
+        timed(test_low_octave_and_pad_roots)
         timed(test_ride_and_maracas)
         timed(test_levels)
         timed(test_bus_edges)
@@ -3883,6 +4213,8 @@ def main() -> int:
         timed(test_audio_words)
         timed(test_audio_process_faults)
         timed(test_player_replaced)
+        timed(test_server_back_in_a_round)
+        timed(test_flapping_player)
     finally:
         _TMP.cleanup()
         cache = "a fresh sound cache" if _FRESH_BANK else "the sound cache of JUNGLEKIT_BANK_DIR"

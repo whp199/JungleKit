@@ -90,6 +90,7 @@ BACKENDS = [
 STALL_SECS = 3.0               # a player that takes no audio for this long is replaced
 STALL_NOTE_SECS = 1.0          # ... and the UI hears of it after this long
 SETTLED_SECS = 0.5             # audio a player has to take before a note about a failure goes away
+RESET_SECS = 10.0              # ... and before the pauses between rounds of tries start short again
 HEALTHY_SECS = 60.0            # a player that ran this long before it failed has not let us down
 PLAYER_TRIES = 3               # early exits or stalls after which a player is tried only when no other plays
 RETRY_SECS = (0.5, 1.0, 2.0, 5.0, 10.0)    # pauses between rounds of trying every player while none plays
@@ -402,8 +403,8 @@ class JungleEngine:
     def _rendered_without(self, bar: int, events: list, late: set) -> None:
         """Name in the log the sounds that bar ``bar`` was rendered without because they were not
         ready by its deadline, the way ``_planned_without`` names those of the plan: each once, in
-        the first bar it is missing. Those in ``late`` go on beyond the bar and come in late, once
-        they are there. A sound that failed to build is the bank's to report."""
+        the first bar it is missing. Those in ``late`` go on beyond the bar and come in late if they
+        arrive while enough of them is left to play. A sound that failed to build is the bank's to report."""
         bank = self.bank
         for key in [k for k in self._unready if k in bank.mem]:
             del self._unready[key]
@@ -421,7 +422,7 @@ class JungleEngine:
         if fresh:
             names = ", ".join(fn if k == 1 else f"{fn} x{k}" for fn, k in Counter(fresh).items())
             _log(f"bar {bar}: {len(fresh)} sound{'s' if len(fresh) > 1 else ''} not ready when rendered ({names})"
-                 + (f"; {coming} will come in late" if coming else ""))
+                 + (f"; {coming} may still come in late" if coming else ""))
 
     def _sound(self, pack: Pack) -> Pack:
         """See that a rendered bar holds numbers only. One sample that is not a number would stay in
@@ -910,6 +911,9 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
     try:
         engine.start_thread()               # start composing while the player opens
         _strikes.clear()
+        # The sound servers' sockets are read before the players are tried, never after a try that failed: a
+        # server that comes back while they are tried has made its socket anew since, and the next round is at once.
+        mark = _server_mark()
         sink, name = _open_backend(backend)
         now = time.monotonic()
         started = last_io = now
@@ -919,11 +923,14 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
         told: tuple = ("starting", None)    # the last word the UI has taken about the sound
         note: str | None = None             # a player's failure that is being dealt with
         down = 0.0                          # since when no player plays (0.0: one does)
-        rounds = 0                          # tries of the players that found none since one last took audio
-        retry_at, mark = 0.0, ()
+        tries = 0                           # tries of the players since then
+        # tries that found no player since one last played for RESET_SECS, or since a sound server came back: the
+        # pause before the next round grows with them
+        rounds = 0
+        retry_at = 0.0
         if sink is None:
-            down, rounds, note = now, 1, WAITING
-            retry_at, mark = now + RETRY_SECS[0], _server_mark()
+            down, tries, rounds, note = now, 1, 1, WAITING
+            retry_at = now + RETRY_SECS[0]
             _log(f"no audio player plays: {_failures() or _no_player()[1]}; trying again in {RETRY_SECS[0]:g} s")
         elif _failures():
             _log(f"{_failures()}: playing through {name}")
@@ -954,28 +961,34 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 # when a sound server has come back. Nothing takes blocks from the engine meanwhile, so
                 # its render thread idles at its lead and the set waits where it was.
                 now = time.monotonic()
-                if now < retry_at and _server_mark() == mark:
+                seen = _server_mark()
+                if now < retry_at and seen == mark:
                     try:
                         select.select([conn], [], [], min(0.1, retry_at - now))
                     except (OSError, ValueError):
                         time.sleep(0.05)
                     continue
+                if seen != mark:
+                    rounds = min(rounds, 1)         # a server on its way back may need a moment: short pauses again
+                mark = seen
                 sink, name = _open_backend(backend, every=True)
                 now = time.monotonic()
                 if sink is None:
+                    tries += 1
                     rounds += 1
                     if _refused():
                         note = WAITING
                     if now - down >= GIVE_UP_SECS:
-                        _log(f"no audio player has played for {now - down:.0f} s ({rounds} tries, the last: "
+                        _log(f"no audio player has played for {now - down:.0f} s ({tries} tries, the last: "
                              f"{_failures() or _no_player()[1]}): giving up")
                         _tell(conn, ("error", "no audio player keeps running (see audio.log)"), 1.0)
                         return
                     pause = RETRY_SECS[min(rounds, len(RETRY_SECS)) - 1]
-                    retry_at, mark = now + pause, _server_mark()
-                    _log(f"try {rounds}: {_failures() or _no_player()[1]}; trying again in {pause:g} s")
+                    retry_at = now + pause
+                    _log(f"try {tries}: {_failures() or _no_player()[1]}; trying again in {pause:g} s")
                     continue
-                _log(f"{name} plays again after {now - down:.1f} s without a player"
+                # before the first bar has reached a player, nothing has played yet to play again
+                _log(f"{name} plays{' again' if engine._started else ''} after {now - down:.1f} s without a player"
                      + (f" ({_failures()})" if _failures() else ""))
                 down = 0.0
                 started = last_io = now
@@ -1002,7 +1015,11 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 # a note stays until the player has taken some audio: one that goes on failing at
                 # once would otherwise never let the UI see it
                 if note is not None and fed >= SETTLED_SECS * SR * 4:
-                    note, rounds = None, 0
+                    note = None
+                # the pauses between rounds start short again only once a player has kept playing: one that
+                # dies a moment after each start would otherwise be tried again every second or so for good
+                if rounds and fed >= RESET_SECS * SR * 4:
+                    rounds = 0
                 continue
             if n == 0 and now - last_io < STALL_SECS:
                 if note is None and now - last_io >= STALL_NOTE_SECS:
@@ -1032,14 +1049,15 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
             else:
                 _strikes[name] = _strikes.get(name, 0) + 1
             time.sleep(0.15)
+            mark = _server_mark()
             sink, name = _open_backend(backend)
             now = time.monotonic()
             if sink is None:
-                down, rounds = now, rounds + 1
+                down, tries, rounds = now, 1, rounds + 1
                 if _refused():
                     note = WAITING
                 pause = RETRY_SECS[min(rounds, len(RETRY_SECS)) - 1]
-                retry_at, mark = now + pause, _server_mark()
+                retry_at = now + pause
                 _log(f"no audio player plays: {_failures() or _no_player()[1]}; trying again in {pause:g} s")
                 continue
             if _failures():

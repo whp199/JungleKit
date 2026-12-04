@@ -394,11 +394,12 @@ _EQ_KICK = [("hp", 32.0, 0.7), ("peak", 75.0, 2.5, 1.0), ("peak", 380.0, -4.5, 1
 _EQ_SNARE = [("hp", 95.0, 0.7), ("peak", 200.0, 2.0, 0.9), ("peak", 700.0, 2.5, 0.8), ("peak", 5200.0, 1.5, 0.8),
              ("lp", 13000.0, 0.7)]
 # What the master desk (render.Desk) does to everything on its way out: an EQ, and on the side alone a shelf
-# and two dips that take the top of the image in and a high-pass at 75 Hz, whose phase turns the side against the
-# mid in the low mids.
+# and two dips that take the top of the image in, a shelf that gives the air above 9 kHz most of its width back,
+# and a high-pass at 75 Hz, whose phase turns the side against the mid in the low mids.
 # A break's version of its room is chosen by how its kick, its snare and its loop sit after these (see _room_draw).
-_MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 1.5, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5)]
-_MASTER_SIDE = [("hs", 3000.0, -2.25), ("peak", 3500.0, -2.0, 2.0), ("peak", 7000.0, -0.5, 1.4), ("hp", 75.0, 0.7071)]
+_MASTER_EQ = [("hp4", 27.0), ("peak", 150.0, 0.75, 0.8), ("peak", 4500.0, 0.5, 0.8), ("hs", 11000.0, 3.5)]
+_MASTER_SIDE = [("hs", 3000.0, -2.25), ("peak", 3500.0, -0.5, 2.0), ("peak", 7000.0, -0.5, 1.4), ("hs", 9000.0, 2.5),
+                ("hp", 75.0, 0.7071)]
 # The side of the room pair above 3 kHz.  Its left and right are independent noise, about as wide at 5-8 kHz as at
 # 1 kHz, and the room makes nearly all of a break's side above 2 kHz (the overheads' pans add a few tenths of a dB):
 # left open, the hiss and sizzle between the hits spread out to the sides and the snap of the drums loses its middle.

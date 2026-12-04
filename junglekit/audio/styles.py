@@ -76,7 +76,7 @@ STYLES: dict[str, Style] = {s.key: s for s in (
           brightness=0.5, jazz=0.35, amen=0.9, two_step=0.1, reese=0.45, space=0.65, nature=0.45, minor=0.85),
     Style("breakcore", "Drumfunk", "intricate live-sounding edits over sparse harmony", 170.0, (166.0, 174.0),
           brightness=0.45, jazz=0.5, amen=0.75, two_step=0.05, reese=0.3, space=0.55, nature=0.3, minor=0.8),
-    Style("phonk", "Halftime", "slow-motion breaks, dub space, tape haze", 160.0, (156.0, 164.0),
+    Style("phonk", "Halftime", "slow-motion breaks, dub space, deep gliding kick", 160.0, (156.0, 164.0),
           brightness=0.35, jazz=0.4, amen=0.4, two_step=0.2, reese=0.35, space=0.9, nature=0.6, halftime=0.9, minor=0.85),
     Style("drill", "Techstep", "cold two-step, reese bass, city-light pads", 172.0, (168.0, 174.0),
           brightness=0.4, jazz=0.3, amen=0.35, two_step=0.8, reese=0.8, space=0.6, nature=0.25, minor=0.95),

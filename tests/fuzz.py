@@ -934,6 +934,103 @@ def test_style_and_set_at_start():
           f"{len(sets)} sets shown and replayable)")
 
 
+def test_audio_waits_with_its_set():
+    """While the audio process waits for a sound server or deals with a stalled player, the set waits where it
+    was, and the HUD keeps naming what it was playing; once the process is gone, the built-in pulse sketches a set
+    of its own again."""
+    from types import SimpleNamespace
+    from junglekit import app as app_mod
+    from junglekit.audio import engine
+    from junglekit.config import load_config
+
+    class Waiting(FakeAudio):
+        """An audio process that is there and sends nothing: it waits for a player."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.proc = object()
+
+        def poll_telemetry(self):
+            return None
+
+    opts = SimpleNamespace(no_audio=False, mute=False, no_boot=True, screensaver=False, scene="rave",
+                           genre="liquid", genre_variant=1, bpm=None, seed=3, mode="ascii", fps=30,
+                           companion="neon", show_companion=False)
+    with _no_sound_players():
+        real_client = engine.AudioClient
+        engine.AudioClient = Waiting
+        try:
+            application = app_mod.App(load_config(), {}, opts)
+        finally:
+            engine.AudioClient = real_client
+    audio = application.audio
+    live = dataclasses.replace(Telemetry.synthetic(20.0, genre="liquid", genre_variant=1),
+                               track_title="Held Over The Gap", key_name="F minor", section="drop 1")
+    application._live, application._live_at = live, 100.0
+    now = 102.0                             # well past the grace of the last live telemetry
+    for word in (engine.WAITING, "paplay is not taking audio", "paplay stopped taking audio - restarting"):
+        audio.error, audio.status = word, "error: " + word
+        application._update_telemetry(now)
+        shown = (application.telem.track_title, application.telem.key_name, application.telem.section)
+        assert shown == ("Held Over The Gap", "F minor", "drop 1"), f"while the UI says {word!r}, the HUD shows {shown}"
+        now += 1.0
+    audio.proc = None                       # the process died: there is no set left to hold
+    audio.error = "audio process killed (signal 9, see audio.log)"
+    audio.status = "error: " + audio.error
+    application._update_telemetry(now)
+    assert application.telem.track_title != "Held Over The Gap", "a dead audio process still names its last track"
+    print("  [ok] audio waits with its set (the last live track stays named while a process waits for a player)")
+
+
+def test_audio_engine_load_failure():
+    """An audio engine that cannot be loaded (a broken module after an update, a missing library) is named in a
+    word that fits the boot screen's row and points to audio.log, which holds the traceback."""
+    from types import SimpleNamespace
+    from junglekit import app as app_mod, ui
+    from junglekit.config import DEFAULTS
+
+    logp = Path(os.environ["XDG_CACHE_HOME"]) / "junglekit" / "audio.log"
+    before = logp.read_text() if logp.exists() else ""
+    name = "junglekit.audio.engine"
+    kept = sys.modules.get(name)
+    sys.modules[name] = None                # the import fails as that of a broken module would
+    try:
+        application = app_mod.App(dict(DEFAULTS), {}, SimpleNamespace(no_audio=False, no_boot=True, scene="rave",
+                                                                       seed=4))
+    finally:
+        if kept is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = kept
+    word = application.audio_error
+    assert application.audio is None and word, f"no word about the audio engine: {word!r}"
+    assert len(word) <= 47 and word.endswith("(see audio.log)"), f"{word!r} ({len(word)} characters)"
+    assert ("Audio output", word) in ui.boot_lines(application), ui.boot_lines(application)
+    log = logp.read_text()[len(before):] if logp.exists() else ""
+    stamp = log[:11]
+    assert len(stamp) == 11 and stamp[0] == "[" and stamp[3] == stamp[6] == ":" and stamp[9:] == "] ", log
+    assert "Traceback" in log and name in log, f"audio.log does not say why the engine failed to load:\n{log}"
+    print(f"  [ok] audio engine load failure ({word!r}, {len(word)} characters; the traceback is in audio.log)")
+
+
+def test_replay_tempo():
+    """The farewell's command holds the very tempo the set began with, however many digits it has."""
+    from types import SimpleNamespace
+    from junglekit import app as app_mod
+    from junglekit.__main__ import build_parser
+    from junglekit.config import DEFAULTS
+
+    def start(**cli):
+        return app_mod.App(dict(DEFAULTS), {}, SimpleNamespace(**{**cli, "no_audio": True, "no_boot": True}))
+
+    for bpm in (150.0, 172.5, 171.33333, 170.0 + 1.0 / 3.0):
+        first = start(bpm=bpm, seed=9, scene="rave")
+        cmd = first.replay_command()
+        again = start(**vars(build_parser().parse_args(cmd.split()[1:])))
+        assert again.tempo_hold == first.tempo_hold == bpm, f"{cmd!r} holds {again.tempo_hold!r}, not {bpm!r}"
+    print(f"  [ok] replay tempo (the command holds {cmd.rsplit(' ', 1)[1]} BPM again)")
+
+
 def test_cli_smoke():
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT)
@@ -1026,6 +1123,9 @@ def main() -> int:
         test_app_restarts_audio()
         test_tempo_at_start()
         test_style_and_set_at_start()
+        test_audio_waits_with_its_set()
+        test_audio_engine_load_failure()
+        test_replay_tempo()
         test_cli_smoke()
         print("ALL fuzz TESTS PASSED")
         return 0
