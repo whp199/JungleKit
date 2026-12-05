@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("-s", "--scene",
-                   help="start on this scene and in its style, unless the style is locked (key or number 1–7, "
+                   help="start on this scene and in its style, unless the style is locked (key or number 1–9, 0, "
                         "see --list)")
     p.add_argument("-g", "--genre", metavar="STYLE",
                    help="style of the set: atmospheric, liquid, jungle, breakcore, phonk or drill (see --list)")

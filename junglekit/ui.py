@@ -734,7 +734,7 @@ def draw_mixer(cv, app):
 # Help Overlay (`?`)
 # =============================================================================
 HELP_KEYS: list[tuple[str, str]] = [
-    ("← → pgup pgdn 1–7", "scene (its style comes along)"),
+    ("← → pgup pgdn 1–9 0", "scene (its style comes along)"),
     ("v V", "scene variant: next / previous"),
     ("g G", "style: next / previous"),
     ("b B", "mood: next / previous"),

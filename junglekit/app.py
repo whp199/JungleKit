@@ -442,8 +442,8 @@ class App:
             self.goto(self._target() + 1, now=now)
         elif k in ("left", "pgup"):
             self.goto(self._target() - 1, now=now)
-        elif len(k) == 1 and k in "1234567":
-            i = int(k)
+        elif len(k) == 1 and k in "1234567890":
+            i = 10 if k == "0" else int(k)
             if i <= n:
                 self.goto(i - 1, now=now)
         elif k in ("v", "V"):

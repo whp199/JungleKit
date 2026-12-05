@@ -1,859 +1,1432 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""DJ Gemma-chan Rave — flagship procedural breakbeat club visual scene.
+"""DJ Gemma-chan Rave 3D — procedural multi-cam club booth, decks & breakbeat rave.
 
-Renders DJ Gemma-chan (faithful to StasisKit's iconic beret, 4-color Google
-emblem, glossy cyan hair, and expressive face) spinning twin turntables behind
-a glowing DJ booth backed by a towering 16-band LED equalizer wall, flexing
-subwoofer speaker stacks, sweeping stereo-reactive club lasers, drop strobes,
-and a bouncing foreground rave crowd.
+True Z-buffered 3D underground rave club built on `_gfx3d.py` and `_characters.py`:
+  - Official reference-accurate 3D DJ Gemma-chan (flowing wavy sky-cyan hair with
+    NO twin-tails, deep navy beret + white-rimmed 4-color Google `G` badge, half-lidded
+    smug/happy sky-blue eyes, crisp white sailor blouse + big navy bow + navy pleated
+    suspender skirt with gold diamond buttons, bass-pulsing LED DJ headphones, and
+    procedural DJ performance choreography: vinyl scratching, crossfading, rhythmic
+    clapping, conducting, and her iconic smug pointing hype pose!).
+  - Raised 3D stage riser, beveled DJ booth console with live 3D front waveform panel,
+    twin analytic 3D spinning vinyl turntables (grooves, anisotropic specular sheen,
+    strobe pitch dots, rotating cue marks synced to `break_speed` & `break_reversed`,
+    colored labels, 3D chrome tonearms) & live L/R VU meter + animated crossfader mixer.
+  - Towering curved 16-band 3D segmented LED Equalizer monolith wall responding live to
+    `fft_bands` & `fft_peaks` with per-track evolving neon accent palettes.
+  - Flanking angled 3D bass subwoofer speaker stacks with neon edge trims, physically
+    flexing 3D woofer cones on `sub_env`/`kick_env`, and expanding 3D kick shockwaves.
+  - Overhead 3D steel lighting truss rig with emitter spotlights and 5 procedurally
+    choreographed volumetric 3D laser show modes (fan sweeps, crisscross cages, tunnel
+    cones, beat strobe chases, liquid-sky sheets) casting live glowing spots onto the
+    reflective 3D neon dancefloor grid, plus drop/mix stage spark & confetti cannons!
+  - Depth-sorted 3D bouncing rave crowd with sleek backlit silhouettes, smooth raised
+    cheering arms, procedural wave choreography & waving neon glowsticks.
+  - Seeded Procedural Multi-Cam & Lighting Director driven by `self.rng` + live music
+    telemetry (`track_index`, `section`, `bar_index`, `is_drop`, `is_breakdown`, `chaos`,
+    `energy`, `snare_hits`) — non-looped cinematography across all 5 camera families.
 """
 
 from __future__ import annotations
 
 import math
+from typing import Sequence
+
 import numpy as np
 
+from ..telemetry import Telemetry
+from ._characters import GEMMA, draw_gemma_3d
+from ._gfx3d import (
+    F32,
+    I32,
+    MAT_CHAR,
+    MAT_GLOW,
+    MAT_METAL,
+    MAT_ROAD,
+    MAT_SKY,
+    MAT_STAR,
+    U8,
+    Camera3D,
+    FrameBuffer3D,
+    add_bloom,
+    apply_vignette,
+    blit_semantic,
+    draw_capsule_3d,
+    draw_ellipsoid_3d,
+    draw_line_3d,
+    draw_volumetric_beam_3d,
+    hex_rgb,
+    normalize3,
+    rasterize_triangles,
+    tonemap_soft,
+    v3,
+)
 from .base import Scene
 
 
-# ---------------------------------------------------------------------------
-# Color & SDF helpers (pure vectorized float32 NumPy)
-# ---------------------------------------------------------------------------
-
-def _hex(s: str) -> np.ndarray:
-    s = s.lstrip("#")
-    return np.array(
-        [int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0],
-        dtype=np.float32,
-    )
-
-
-def _aa(dist: np.ndarray, px_scale: float) -> np.ndarray:
-    """Smooth anti-aliased alpha mask for signed distance <= 0."""
-    return np.clip(0.5 - dist / max(px_scale, 1e-4), 0.0, 1.0).astype(np.float32)
-
-
-def _blend(dst: np.ndarray, col: np.ndarray, alpha: np.ndarray) -> None:
-    """In-place alpha-blend RGB color (shape (3,) or (H,W,3)) onto dst."""
-    a = alpha[..., None]
-    dst *= (1.0 - a)
-    dst += col * a
-
-
-def _sd_capsule(
-    x: np.ndarray,
-    y: np.ndarray,
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    r: float,
-) -> np.ndarray:
-    dx = bx - ax
-    dy = by - ay
-    denom = dx * dx + dy * dy + 1e-8
-    t = np.clip(((x - ax) * dx + (y - ay) * dy) / denom, 0.0, 1.0)
-    px = x - (ax + dx * t)
-    py = y - (ay + dy * t)
-    return np.hypot(px, py) - r
-
-
-def _sd_box(
-    x: np.ndarray,
-    y: np.ndarray,
-    cx: float,
-    cy: float,
-    hx: float,
-    hy: float,
-    rad: float = 0.0,
-) -> np.ndarray:
-    qx = np.abs(x - cx) - (hx - rad)
-    qy = np.abs(y - cy) - (hy - rad)
-    out = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
-    inn = np.minimum(np.maximum(qx, qy), 0.0)
-    return out + inn - rad
-
-
-def _sd_ellipse(
-    x: np.ndarray,
-    y: np.ndarray,
-    cx: float,
-    cy: float,
-    rx: float,
-    ry: float,
-) -> np.ndarray:
-    dx = (x - cx) / max(rx, 1e-4)
-    dy = (y - cy) / max(ry, 1e-4)
-    k = np.hypot(dx, dy)
-    return (k - 1.0) * min(rx, ry)
-
-
-# Faithful StasisKit Gemma-chan palette (from gemma.toml)
-_C_OUTLINE = _hex("#4a2a33")
-_C_BERET = _hex("#3a3e4d")
-_C_BERET_HI = _hex("#575d73")
-_C_BERET_DK = _hex("#252834")
-_C_WHITE = _hex("#ffffff")
-_C_COLLAR = _hex("#e0e5f2")
-_C_PIN_R = _hex("#ea4335")
-_C_PIN_Y = _hex("#fbbc05")
-_C_PIN_G = _hex("#34a853")
-_C_PIN_B = _hex("#4285f4")
-_C_HAIR = _hex("#8ad4ff")
-_C_HAIR_HI = _hex("#c6eeff")
-_C_HAIR_SH = _hex("#58a8e4")
-_C_ACCENT = _hex("#7cd4ff")
-_C_ACCENT2 = _hex("#ff9ec4")
-_C_SKIN = _hex("#fff5f0")
-_C_SKIN_SH = _hex("#f1d7ce")
-_C_BLUSH = _hex("#ffb4bc")
-_C_EYE_DK = _hex("#3b2028")
-_C_MOUTH_LINE = _hex("#8e4a58")
-_C_MOUTH_HI = _hex("#e07284")
-_C_MOUTH_DK = _hex("#8f3246")
-
-# Variant club themes
-_VARIANTS = {
+# -----------------------------------------------------------------------------
+# Club color palettes + per-track procedural lighting accent shifts
+# -----------------------------------------------------------------------------
+_PALETTES = {
     "warehouse": {
-        "sky_top": _hex("#050611"),
-        "sky_bot": _hex("#160b28"),
-        "haze": _hex("#2a1148"),
-        "laser_l": _hex("#00f0ff"),
-        "laser_r": _hex("#ff2a9d"),
-        "laser_c": _hex("#5cff78"),
-        "eq_lo": _hex("#00c8ff"),
-        "eq_mid": _hex("#9b4dff"),
-        "eq_hi": _hex("#ff3ea5"),
-        "eq_peak": _hex("#ffffff"),
-        "booth_trim": _hex("#38f2ff"),
-        "booth_trim2": _hex("#ff4db8"),
-        "strobe": _hex("#d8f6ff"),
-        "rim": _hex("#5ce8ff"),
-        "crowd_rim": _hex("#ff45b0"),
+        "sky_top": hex_rgb("#03040c"),
+        "sky_bot": hex_rgb("#0d081c"),
+        "haze": hex_rgb("#1f0f3d"),
+        "floor_base": hex_rgb("#070611"),
+        "grid": hex_rgb("#1c6494"),
+        "laser_l": hex_rgb("#00e4ff"),
+        "laser_r": hex_rgb("#ff2a98"),
+        "laser_c": hex_rgb("#3cf280"),
+        "eq_lo": hex_rgb("#00b8f0"),
+        "eq_mid": hex_rgb("#7c3ef2"),
+        "eq_hi": hex_rgb("#f02c96"),
+        "eq_peak": hex_rgb("#e8f6ff"),
+        "booth_trim": hex_rgb("#2ce8ff"),
+        "booth_trim2": hex_rgb("#ff3eb0"),
+        "strobe": hex_rgb("#cceeff"),
+        "rim": hex_rgb("#4cd8f8"),
+        "crowd_rim": hex_rgb("#f03ea8"),
+        "amb_sky": np.array([0.16, 0.18, 0.30], F32),
+        "amb_gnd": np.array([0.06, 0.05, 0.11], F32),
     },
     "cyberpunk": {
-        "sky_top": _hex("#060314"),
-        "sky_bot": _hex("#1f0836"),
-        "haze": _hex("#400e5c"),
-        "laser_l": _hex("#38f2ff"),
-        "laser_r": _hex("#ff5cd6"),
-        "laser_c": _hex("#ffbe2e"),
-        "eq_lo": _hex("#1ee6ff"),
-        "eq_mid": _hex("#ff44cc"),
-        "eq_hi": _hex("#ffcf40"),
-        "eq_peak": _hex("#fff8d6"),
-        "booth_trim": _hex("#ff5cd6"),
-        "booth_trim2": _hex("#38f2ff"),
-        "strobe": _hex("#ffe8ff"),
-        "rim": _hex("#ff72e1"),
-        "crowd_rim": _hex("#38f2ff"),
+        "sky_top": hex_rgb("#040210"),
+        "sky_bot": hex_rgb("#18062a"),
+        "haze": hex_rgb("#340a50"),
+        "floor_base": hex_rgb("#080513"),
+        "grid": hex_rgb("#8e249c"),
+        "laser_l": hex_rgb("#2cecff"),
+        "laser_r": hex_rgb("#ff40d0"),
+        "laser_c": hex_rgb("#ffb426"),
+        "eq_lo": hex_rgb("#18d8f5"),
+        "eq_mid": hex_rgb("#ee32be"),
+        "eq_hi": hex_rgb("#ffbe30"),
+        "eq_peak": hex_rgb("#fff4cc"),
+        "booth_trim": hex_rgb("#ff46cc"),
+        "booth_trim2": hex_rgb("#2cecff"),
+        "strobe": hex_rgb("#f6dcff"),
+        "rim": hex_rgb("#f864d8"),
+        "crowd_rim": hex_rgb("#2cecff"),
+        "amb_sky": np.array([0.19, 0.13, 0.32], F32),
+        "amb_gnd": np.array([0.08, 0.04, 0.13], F32),
     },
     "sunset_fest": {
-        "sky_top": _hex("#170a2e"),
-        "sky_bot": _hex("#5e1c3b"),
-        "haze": _hex("#a83c32"),
-        "laser_l": _hex("#ff9e3b"),
-        "laser_r": _hex("#2ef2e2"),
-        "laser_c": _hex("#ff4f8b"),
-        "eq_lo": _hex("#2ce6d8"),
-        "eq_mid": _hex("#ff5588"),
-        "eq_hi": _hex("#ffca4a"),
-        "eq_peak": _hex("#fff9e6"),
-        "booth_trim": _hex("#ffaa44"),
-        "booth_trim2": _hex("#3ef0e4"),
-        "strobe": _hex("#fff0d4"),
-        "rim": _hex("#ffb866"),
-        "crowd_rim": _hex("#ff6a8a"),
+        "sky_top": hex_rgb("#09061a"),
+        "sky_bot": hex_rgb("#3e122c"),
+        "haze": hex_rgb("#882e2a"),
+        "floor_base": hex_rgb("#0e0814"),
+        "grid": hex_rgb("#a84834"),
+        "laser_l": hex_rgb("#ff922e"),
+        "laser_r": hex_rgb("#24e4d6"),
+        "laser_c": hex_rgb("#ff407c"),
+        "eq_lo": hex_rgb("#20d6ca"),
+        "eq_mid": hex_rgb("#ee4278"),
+        "eq_hi": hex_rgb("#ffbc38"),
+        "eq_peak": hex_rgb("#fff2d6"),
+        "booth_trim": hex_rgb("#ff9c38"),
+        "booth_trim2": hex_rgb("#2ee6da"),
+        "strobe": hex_rgb("#ffe6c4"),
+        "rim": hex_rgb("#ffa852"),
+        "crowd_rim": hex_rgb("#f25a7c"),
+        "amb_sky": np.array([0.24, 0.14, 0.24], F32),
+        "amb_gnd": np.array([0.11, 0.05, 0.08], F32),
     },
 }
 
+# Curated procedural lighting accent shifts cycled/blended across tracks & phrases
+# Each tuple: (laser_l, laser_r, laser_c, eq_lo, eq_mid, eq_hi, booth_trim, booth_trim2, haze, crowd_rim)
+_SHOW_ACCENTS = (
+    # 0: Electric Cyan & Hot Magenta (classic warehouse)
+    (
+        hex_rgb("#00e4ff"), hex_rgb("#ff2a98"), hex_rgb("#3cf280"),
+        hex_rgb("#00b8f0"), hex_rgb("#7c3ef2"), hex_rgb("#f02c96"),
+        hex_rgb("#2ce8ff"), hex_rgb("#ff3eb0"), hex_rgb("#1f0f3d"), hex_rgb("#f03ea8"),
+    ),
+    # 1: Acid Emerald & Deep Cobalt Ultraviolet (jungle dubplate)
+    (
+        hex_rgb("#2cf89c"), hex_rgb("#5e64ff"), hex_rgb("#00e8ff"),
+        hex_rgb("#18d888"), hex_rgb("#2294ff"), hex_rgb("#9a4eff"),
+        hex_rgb("#2cf89c"), hex_rgb("#6874ff"), hex_rgb("#0c243a"), hex_rgb("#28e8a8"),
+    ),
+    # 2: Amber Gold & Electric Orchid (festival peak)
+    (
+        hex_rgb("#ffaa2e"), hex_rgb("#e838ff"), hex_rgb("#2ef0e8"),
+        hex_rgb("#26dcd4"), hex_rgb("#d23eff"), hex_rgb("#ffb430"),
+        hex_rgb("#ffaa32"), hex_rgb("#e842ff"), hex_rgb("#381236"), hex_rgb("#ff7854"),
+    ),
+    # 3: Crimson Ruby & Ice Aqua (techstep 3 AM)
+    (
+        hex_rgb("#ff3062"), hex_rgb("#28ecff"), hex_rgb("#ffe048"),
+        hex_rgb("#20d0f5"), hex_rgb("#ff2e74"), hex_rgb("#ff8a30"),
+        hex_rgb("#28ecff"), hex_rgb("#ff3868"), hex_rgb("#360b24"), hex_rgb("#ff3a70"),
+    ),
+    # 4: Synth Violet & Mint Laser (atmospheric liquid)
+    (
+        hex_rgb("#a858ff"), hex_rgb("#38ffd0"), hex_rgb("#ff54b8"),
+        hex_rgb("#32e8c4"), hex_rgb("#7852ff"), hex_rgb("#ff52c0"),
+        hex_rgb("#b064ff"), hex_rgb("#38ffd0"), hex_rgb("#220e44"), hex_rgb("#64f4dc"),
+    ),
+)
+_ACCENT_KEYS = (
+    "laser_l", "laser_r", "laser_c",
+    "eq_lo", "eq_mid", "eq_hi",
+    "booth_trim", "booth_trim2", "haze", "crowd_rim",
+)
 
+_LASER_MODES = ("fan_sweep", "crisscross_cage", "tunnel_cones", "strobe_chase", "liquid_sky")
+_CROWD_MODES = ("beat_sync", "stadium_wave", "ripple_out", "drop_frenzy")
+
+_C_WHITE = np.array([1.0, 1.0, 1.0], F32)
+_C_CHROME = np.array([0.74, 0.78, 0.86], F32)
+_C_TRUSS = np.array([0.22, 0.25, 0.34], F32)
+_C_TRUSS_HI = np.array([0.34, 0.38, 0.50], F32)
+_C_VU_G = np.array([0.12, 0.90, 0.40], F32)
+_C_VU_Y = np.array([0.96, 0.80, 0.12], F32)
+_C_VU_R = np.array([0.96, 0.18, 0.28], F32)
+
+# Unit cube topology (strictly CCW outward-facing triangles)
+_BOX_CORNERS = np.array(
+    [
+        [-1.0, -1.0, -1.0],  # 0 back-bot-left
+        [+1.0, -1.0, -1.0],  # 1 back-bot-right
+        [+1.0, +1.0, -1.0],  # 2 back-top-right
+        [-1.0, +1.0, -1.0],  # 3 back-top-left
+        [-1.0, -1.0, +1.0],  # 4 front-bot-left
+        [+1.0, -1.0, +1.0],  # 5 front-bot-right
+        [+1.0, +1.0, +1.0],  # 6 front-top-right
+        [-1.0, +1.0, +1.0],  # 7 front-top-left
+    ],
+    dtype=F32,
+)
+_BOX_TRIS = np.array(
+    [
+        [4, 5, 6], [4, 6, 7],  # +Z front
+        [1, 0, 3], [1, 3, 2],  # -Z back
+        [7, 6, 2], [7, 2, 3],  # +Y top
+        [0, 1, 5], [0, 5, 4],  # -Y bottom
+        [5, 1, 2], [5, 2, 6],  # +X right
+        [0, 4, 7], [0, 7, 3],  # -X left
+    ],
+    dtype=I32,
+)
+
+# Camera labels for subtle overlay
+_CAM_LABELS = (
+    "CAM 1 · FRONT HERO",
+    "CAM 2 · BOOTH POV",
+    "CAM 3 · STAGE CRANE",
+    "CAM 4 · DECK CLOSE-UP",
+    "CAM 5 · RAFTERS AERIAL",
+)
+
+# Architectural coordinates (meters, right-handed Y-up)
+_STAGE_Y = 0.45
+_BOOTH_TOP_Y = 1.24
+_DECK_Y = 1.275
+_DECK_Z = 0.56
+_DECK_X = 0.88
+# Gemma stands in a recessed DJ platform pit so her waist/elbows align naturally with the decks
+_GEMMA_Y = 0.22
+_GEMMA_Z = -0.34
+_GEMMA_SCALE = 1.26
+
+_SPK_SPECS = (
+    (-3.08, _STAGE_Y, 0.28, +0.28, -1.0),
+    (+3.08, _STAGE_Y, 0.28, -0.28, +1.0),
+)
+_EQ_N = 16
+_EQ_SEGMENTS = 10
+
+
+# -----------------------------------------------------------------------------
+# Compact Mesh Builder & Precomputed Static Club Geometry
+# -----------------------------------------------------------------------------
+class _MeshBuilder:
+    """Lightweight helper to pack static 3D boxes/prisms into contiguous arrays."""
+
+    def __init__(self) -> None:
+        self._verts: list[np.ndarray] = []
+        self._tris: list[np.ndarray] = []
+        self._cols: list[np.ndarray] = []
+        self._mats: list[np.ndarray] = []
+        self._vcount = 0
+
+    def add_box(
+        self,
+        cx: float,
+        cy: float,
+        cz: float,
+        hx: float,
+        hy: float,
+        hz: float,
+        color,
+        yaw: float = 0.0,
+        mat: int = MAT_METAL,
+        top_scale_x: float = 1.0,
+        top_scale_z: float = 1.0,
+        face_tint: Sequence[float] | None = None,
+    ) -> None:
+        v = _BOX_CORNERS.copy()
+        v[:, 0] *= F32(hx)
+        v[:, 1] *= F32(hy)
+        v[:, 2] *= F32(hz)
+        if top_scale_x != 1.0 or top_scale_z != 1.0:
+            top = v[:, 1] > F32(0.0)
+            v[top, 0] *= F32(top_scale_x)
+            v[top, 2] *= F32(top_scale_z)
+        if abs(yaw) > 1e-6:
+            cyw, syw = F32(math.cos(yaw)), F32(math.sin(yaw))
+            vx = v[:, 0] * cyw + v[:, 2] * syw
+            vz = -v[:, 0] * syw + v[:, 2] * cyw
+            v[:, 0] = vx
+            v[:, 2] = vz
+        v[:, 0] += F32(cx)
+        v[:, 1] += F32(cy)
+        v[:, 2] += F32(cz)
+
+        base = self._vcount
+        self._verts.append(v)
+        self._tris.append(_BOX_TRIS + I32(base))
+        c = v3(color)
+        cols = np.broadcast_to(c.reshape(1, 3), (12, 3)).copy()
+        if face_tint is not None:
+            for fi in range(6):
+                cols[2 * fi : 2 * fi + 2] *= F32(face_tint[fi])
+        self._cols.append(cols)
+        self._mats.append(np.full(12, int(mat), U8))
+        self._vcount += 8
+
+    def build(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            np.concatenate(self._verts, axis=0).astype(F32),
+            np.concatenate(self._tris, axis=0).astype(I32),
+            np.concatenate(self._cols, axis=0).astype(F32),
+            np.concatenate(self._mats, axis=0).astype(U8),
+        )
+
+
+def _rot_y_vec(x: float, y: float, z: float, yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([x * c + z * s, y, -x * s + z * c], F32)
+
+
+def _rot_y_mat(yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], F32)
+
+
+def _build_club_geometry():
+    """Precompute static 3D club architecture, pre-baked EQ brick bank & truss rig."""
+    mb = _MeshBuilder()
+    stage_col = np.array([0.075, 0.08, 0.13], F32)
+    step_col = np.array([0.06, 0.065, 0.11], F32)
+    booth_col = np.array([0.085, 0.095, 0.155], F32)
+    plinth_col = np.array([0.12, 0.135, 0.20], F32)
+    spk_col = np.array([0.08, 0.09, 0.145], F32)
+    mon_col = np.array([0.10, 0.11, 0.17], F32)
+    eq_frame = np.array([0.045, 0.05, 0.085], F32)
+    pillar_col = np.array([0.065, 0.07, 0.12], F32)
+
+    # 1. Raised Stage Riser & Front Step
+    mb.add_box(0.0, _STAGE_Y * 0.5, -0.88, 4.65, _STAGE_Y * 0.5, 2.52, stage_col,
+               face_tint=(0.95, 0.75, 1.25, 0.5, 0.9, 0.9))
+    mb.add_box(0.0, 0.11, 1.79, 4.25, 0.11, 0.16, step_col,
+               face_tint=(1.0, 0.7, 1.2, 0.5, 0.9, 0.9))
+
+    # 2. Beveled DJ Booth Console (cantilevered slightly wider at deck top)
+    booth_h = _BOOTH_TOP_Y - _STAGE_Y
+    mb.add_box(0.0, _STAGE_Y + booth_h * 0.5, 0.56, 1.44, booth_h * 0.5, 0.44, booth_col,
+               top_scale_x=1.10, top_scale_z=1.12,
+               face_tint=(0.88, 0.85, 1.28, 0.4, 1.05, 1.05))
+    # Recessed dark front LED waveform screen backing
+    mb.add_box(0.0, 0.85, 1.035, 1.38, 0.27, 0.03, np.array([0.02, 0.025, 0.05], F32))
+    # Twin Turntable Plinths + Center Mixer Chassis
+    for sx in (-_DECK_X, +_DECK_X):
+        mb.add_box(sx, _BOOTH_TOP_Y + 0.017, _DECK_Z, 0.46, 0.017, 0.41, plinth_col,
+                   face_tint=(1.0, 0.9, 1.25, 0.5, 1.0, 1.0))
+    mb.add_box(0.0, _BOOTH_TOP_Y + 0.019, _DECK_Z, 0.34, 0.019, 0.39, np.array([0.10, 0.115, 0.175], F32),
+               face_tint=(1.0, 0.9, 1.25, 0.5, 1.0, 1.0))
+
+    # Flanking DJ booth monitor speakers angled inward toward Gemma
+    for side in (-1.0, 1.0):
+        mb.add_box(side * 1.98, _STAGE_Y + 0.42, 0.02, 0.055, 0.42, 0.055, pillar_col)
+        mb.add_box(side * 1.98, _STAGE_Y + 0.94, 0.02, 0.19, 0.22, 0.19, mon_col, yaw=-side * 0.56,
+                   face_tint=(1.1, 0.8, 1.2, 0.6, 0.95, 0.95))
+
+    # 3. Flanking Angled 3D Bass Subwoofer Speaker Stacks
+    for sx, sy, sz, syaw, _ in _SPK_SPECS:
+        mb.add_box(sx, sy + 0.68, sz, 0.64, 0.68, 0.52, spk_col, yaw=syaw,
+                   face_tint=(0.95, 0.72, 1.25, 0.5, 0.95, 0.95))
+        mb.add_box(sx, sy + 1.96, sz, 0.58, 0.56, 0.46, spk_col, yaw=syaw,
+                   face_tint=(1.00, 0.75, 1.30, 0.5, 0.95, 0.95))
+        mb.add_box(sx, sy + 2.66, sz, 0.52, 0.14, 0.38, plinth_col, yaw=syaw)
+
+    # 4. Curved 16-Band EQ Wall Backing Monoliths + Pre-baked 16x10 LED Brick Bank
+    eq_verts_list: list[np.ndarray] = []
+    eq_tris_list: list[np.ndarray] = []
+    eq_band_of_tri: list[int] = []
+    eq_seg_of_tri: list[int] = []
+    eq_frac_of_tri: list[float] = []
+    eq_center_dim_of_tri: list[float] = []
+    eq_vc = 0
+
+    y_base = _STAGE_Y + 0.14
+    seg_step = 0.365
+    seg_hy = 0.130
+
+    for i in range(_EQ_N):
+        u = (i - (_EQ_N - 1) * 0.5) / ((_EQ_N - 1) * 0.5)
+        ex = u * 4.25
+        ez = -3.02 + 0.78 * (u * u)
+        eyaw = -u * 0.24
+        mb.add_box(ex, _STAGE_Y + 1.96, ez - 0.08, 0.21, 1.96, 0.14, eq_frame, yaw=eyaw,
+                   face_tint=(0.85, 0.70, 1.10, 0.4, 0.90, 0.90))
+
+        cyw, syw = F32(math.cos(eyaw)), F32(math.sin(eyaw))
+        in_gemma_x = abs(u) < 0.26
+
+        for k in range(_EQ_SEGMENTS):
+            yc = y_base + k * seg_step + seg_hy
+            v = _BOX_CORNERS.copy()
+            v[:, 0] *= F32(0.172)
+            v[:, 1] *= F32(seg_hy)
+            v[:, 2] *= F32(0.115)
+            vx = v[:, 0] * cyw + v[:, 2] * syw
+            vz = -v[:, 0] * syw + v[:, 2] * cyw
+            v[:, 0] = vx + F32(ex)
+            v[:, 1] += F32(yc)
+            v[:, 2] = vz + F32(ez + 0.03)
+
+            eq_verts_list.append(v)
+            eq_tris_list.append(_BOX_TRIS + I32(eq_vc))
+            frac = (k + 0.5) / _EQ_SEGMENTS
+            # Recessed silhouette contrast zone behind Gemma so her cyan hair & white sailor blouse pop!
+            dim = 0.20 if (in_gemma_x and 1.25 <= yc <= 2.90) else (0.52 if (abs(u) < 0.34 and 1.35 <= yc <= 2.75) else 1.0)
+            eq_band_of_tri.extend([i] * 12)
+            eq_seg_of_tri.extend([k] * 12)
+            eq_frac_of_tri.extend([frac] * 12)
+            eq_center_dim_of_tri.extend([dim] * 12)
+            eq_vc += 8
+
+    eq_bank = (
+        np.concatenate(eq_verts_list, axis=0).astype(F32),
+        np.concatenate(eq_tris_list, axis=0).astype(I32),
+        np.array(eq_band_of_tri, dtype=I32),
+        np.array(eq_seg_of_tri, dtype=I32),
+        np.array(eq_frac_of_tri, dtype=F32),
+        np.array(eq_center_dim_of_tri, dtype=F32),
+    )
+
+    # 5. Club Structural Side Pillars
+    for side in (-1.0, 1.0):
+        for pz in (-2.55, 2.65, 7.60):
+            px_c = side * (4.75 if pz < 0 else 5.45)
+            mb.add_box(px_c, 2.45, pz, 0.18, 2.45, 0.18, pillar_col,
+                       face_tint=(0.95, 0.85, 1.1, 0.5, 1.0, 1.0))
+
+    static_mesh = mb.build()
+
+    # 6. Overhead 3D Steel Lighting Truss Rig
+    truss_a: list[list[float]] = []
+    truss_b: list[list[float]] = []
+
+    def add_truss_span(p0, p1, half_h=0.16, half_d=0.14, bays=7):
+        a = np.asarray(p0, F32)
+        b = np.asarray(p1, F32)
+        d = b - a
+        perp = np.array([0.0, 0.0, half_d], F32) if abs(float(d[0])) >= abs(float(d[2])) else np.array([half_d, 0.0, 0.0], F32)
+        up = np.array([0.0, half_h, 0.0], F32)
+        for s_u in (-1.0, 1.0):
+            for s_p in (-1.0, 1.0):
+                off = up * F32(s_u) + perp * F32(s_p)
+                truss_a.append((a + off).tolist())
+                truss_b.append((b + off).tolist())
+        for k in range(bays):
+            q0 = a + d * F32(k / bays)
+            q1 = a + d * F32((k + 1) / bays)
+            if k % 2 == 0:
+                truss_a.append((q0 - up + perp).tolist())
+                truss_b.append((q1 + up + perp).tolist())
+            else:
+                truss_a.append((q0 + up + perp).tolist())
+                truss_b.append((q1 - up + perp).tolist())
+
+    add_truss_span((-4.8, 4.58, -1.65), (+4.8, 4.58, -1.65), bays=8)
+    add_truss_span((-5.5, 4.95, 2.65), (+5.5, 4.95, 2.65), bays=8)
+    add_truss_span((-5.5, 4.95, 7.60), (+5.5, 4.95, 7.60), bays=6)
+    add_truss_span((-4.85, 4.78, -2.55), (-5.45, 4.95, 7.60), bays=6)
+    add_truss_span((+4.85, 4.78, -2.55), (+5.45, 4.95, 7.60), bays=6)
+
+    truss_segs = (
+        np.array(truss_a, dtype=F32),
+        np.array(truss_b, dtype=F32),
+    )
+
+    # 7. Precomputed 20-gon unit ring for 3D kick shockwaves
+    ang = np.linspace(0.0, math.tau, 21, dtype=F32)
+    ring_xy = np.stack((np.cos(ang), np.sin(ang)), axis=-1)
+
+    return static_mesh, eq_bank, truss_segs, ring_xy
+
+
+_STATIC_MESH, _EQ_BANK, _TRUSS_SEGS, _RING_XY = _build_club_geometry()
+
+
+# -----------------------------------------------------------------------------
+# RaveScene (Procedural Multi-Cam 3D Club Show)
+# -----------------------------------------------------------------------------
 class RaveScene(Scene):
     key = "rave"
     title = "DJ Gemma-chan Rave"
-    subtitle = "Twin decks, club lasers & breakbeat rave"
+    subtitle = "3D club booth, multi-cam decks & breakbeat rave"
     default_genre = "jungle"
     kind = "pixels"
     ramp = "classic"
-    bgfill = 0.16
-    gamma = 0.88
-    floor = 0.045
+    bgfill = 0.28
+    gamma = 0.90
+    floor = 0.055
     edges = False
-    variants = ("warehouse", "cyberpunk", "sunset_fest")
-    variant_labels = ("Warehouse", "Cyberpunk", "Sunset Fest")
+    variants = ("warehouse", "cyberpunk", "sunset_fest", "booth_pov", "stage_orbit")
+    variant_labels = (
+        "Warehouse · Multi-Cam",
+        "Cyberpunk · Multi-Cam",
+        "Sunset Fest · Multi-Cam",
+        "Booth POV · Decks",
+        "Stage Orbit · 3D Crane",
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._grid_shape: tuple[int, int] = (0, 0)
-        self._xn: np.ndarray | None = None
-        self._yn: np.ndarray | None = None
-        self._aspect: float = 1.6
+        self._fb: FrameBuffer3D | None = None
+        self._held = None
+        self._cam = Camera3D(pos=(0.0, 2.28, 4.55), target=(0.0, 1.58, -0.25), fov_deg=52.0)
 
-        # Smooth animation state
+        # Animation & audio-reactive state
         self._vinyl_angle: float = 0.0
         self._laser_snap: float = 0.0
-        self._laser_seed_angle: float = 0.25
+        self._laser_seed: float = 0.35
         self._last_snare_hits: int = -1
         self._last_kick_hits: int = -1
-        self._shock_phase: float = 1.0
+        self._shock_phase: float = 1.4
         self._wink_timer: float = 0.0
         self._blink_timer: float = 2.6
         self._strobe_env: float = 0.0
         self._hand_fader: float = 0.0
         self._hype_arm: float = 0.0
-        self._energy_bar: float = 0.0  # energy averaged over about a bar: drop-like passages, not single kicks
+        self._energy_bar: float = 0.45
         self._energy_high: bool = False
         self._drop_flash: float = 0.0
+        self._was_drop: bool = False
+        self._was_breakdown: bool = False
+        self._was_mix_in: bool = False
+        self._cam_shake: float = 0.0
 
-        # Pre-generate deterministic crowd silhouettes (26 crowd heads/arms)
-        rng = np.random.default_rng(707)
-        n_crowd = 26
-        self._crowd_x = np.linspace(-1.75, 1.75, n_crowd).astype(np.float32) + rng.uniform(
-            -0.05, 0.05, n_crowd
-        ).astype(np.float32)
-        self._crowd_depth = rng.uniform(0.0, 1.0, n_crowd).astype(np.float32)
-        self._crowd_phase = rng.uniform(0.0, math.tau, n_crowd).astype(np.float32)
-        self._crowd_arm_l = rng.uniform(0.3, 1.0, n_crowd).astype(np.float32)
-        self._crowd_arm_r = rng.uniform(0.3, 1.0, n_crowd).astype(np.float32)
-        self._crowd_glow = rng.choice([0, 1, 2, 3], size=n_crowd, p=[0.45, 0.2, 0.2, 0.15])
+        # ---- Seeded Procedural Show, Camera, Lighting & DJ Director State ----
+        # Uses `self.rng` so every run & every musical phrase evolves organically without fixed loops!
+        self._last_bar: int = -1
+        self._last_track: int = -1
+        self._last_section: str = ""
+        self._shot_bar_start: int = 0
+        self._shot_bar_len: int = 5
+        self._shot_t: float = 0.0
+        self._shot_dur: float = 7.5
 
-    def _ensure_grid(self, H: int, W: int) -> tuple[np.ndarray, np.ndarray, float]:
-        if self._grid_shape != (H, W):
-            self._grid_shape = (H, W)
-            aspect = float(W) / max(float(H), 1.0)
-            self._aspect = aspect
-            ys = np.linspace(-1.0, 1.0, H, dtype=np.float32)
-            xs = np.linspace(-aspect, aspect, W, dtype=np.float32)
-            self._yn, self._xn = np.meshgrid(ys, xs, indexing="ij")
-        return self._xn, self._yn, self._aspect
+        self._cam_idx: int = 0
+        self._shot_side: float = 1.0          # left/right shoulder or left/right deck
+        self._shot_fov: float = 52.0
+        self._shot_dutch: float = 0.0         # subtle Dutch roll on high-energy drops
+        self._shot_dolly_dir: float = 1.0
+        self._shot_dolly_spd: float = 0.35
+        self._shot_ang0: float = 0.38         # starting crane azimuth
+        self._shot_elev: float = 2.65         # crane/aerial altitude offset
+        self._shot_push: float = 0.32         # smooth push-in distance over the shot
+
+        # Non-repeating multi-harmonic orbit seed phases for `stage_orbit`
+        self._orbit_ph = self.rng.uniform(0.0, math.tau, 5).astype(F32)
+
+        # Procedural laser show, crowd wave, and accent palette morph state
+        self._laser_mode_idx: int = 0
+        self._crowd_mode_idx: int = 0
+        self._accent_cur_idx: int = 0
+        self._accent_tgt_idx: int = 0
+        self._accent_blend: float = 1.0
+        self._pal_cache: dict[str, np.ndarray] = {}
+
+        # Procedural DJ Gemma-chan performance choreography state
+        # Modes: "scratch", "point_hype", "clap_build", "conduct_drop"
+        self._dj_pose: str = "scratch"
+        self._dj_pose_bars_left: int = 3
+        self._gemma_look_target: float = 0.0
+        self._gemma_look_yaw: float = 0.0
+
+        # 3D Pyro Spark / Confetti Cannon Particle Pool (max 72 active particles, < 4 KB RAM!)
+        self._n_conf = 72
+        self._conf_pos = np.zeros((self._n_conf, 3), F32)
+        self._conf_vel = np.zeros((self._n_conf, 3), F32)
+        self._conf_life = np.zeros(self._n_conf, F32)
+        self._conf_max = np.ones(self._n_conf, F32)
+        self._conf_col = np.ones((self._n_conf, 3), F32)
+        self._conf_ph = self.rng.uniform(0.0, math.tau, self._n_conf).astype(F32)
+
+        # Deterministic 3D bouncing crowd (46 clubbers across z = 2.35..9.6)
+        rng_c = np.random.default_rng(707)
+        cx_list, cz_list, ch_list, cph_list, cal_list, car_list, cgl_list = [], [], [], [], [], [], []
+        row_specs = (
+            (2.45, 9, 4.10, True),
+            (3.45, 9, 4.45, True),
+            (4.95, 10, 4.95, False),
+            (6.55, 10, 5.30, False),
+            (8.35, 8, 5.50, False),
+        )
+        for rz, cnt, half_w, part_center in row_specs:
+            xs = np.linspace(-half_w, half_w, cnt)
+            for bx in xs:
+                x = float(bx + rng_c.uniform(-0.20, 0.20))
+                if part_center and abs(x) < 0.85:
+                    x = math.copysign(0.92 + abs(x) * 0.30, x if abs(x) > 1e-3 else 1.0)
+                z = float(rz + rng_c.uniform(-0.22, 0.22))
+                cx_list.append(x)
+                cz_list.append(z)
+                ch_list.append(float(rng_c.uniform(0.82, 1.04)))
+                cph_list.append(float(rng_c.uniform(0.0, math.tau)))
+                cal_list.append(float(rng_c.uniform(0.25, 1.0)))
+                car_list.append(float(rng_c.uniform(0.25, 1.0)))
+                cgl_list.append(int(rng_c.choice([0, 1, 2, 3], p=[0.42, 0.22, 0.21, 0.15])))
+        self._crowd_x = np.array(cx_list, F32)
+        self._crowd_z = np.array(cz_list, F32)
+        self._crowd_h = np.array(ch_list, F32)
+        self._crowd_ph = np.array(cph_list, F32)
+        self._crowd_al = np.array(cal_list, F32)
+        self._crowd_ar = np.array(car_list, F32)
+        self._crowd_gl = np.array(cgl_list, I32)
+
+        # Floating atmospheric haze dust motes (42 subtle 3D sparkles in club air)
+        self._mote_pos = np.column_stack(
+            (
+                rng_c.uniform(-4.8, 4.8, 42),
+                rng_c.uniform(0.7, 4.5, 42),
+                rng_c.uniform(-2.6, 8.2, 42),
+            )
+        ).astype(F32)
+        self._mote_ph = rng_c.uniform(0.0, math.tau, 42).astype(F32)
+        self._mote_col_i = rng_c.integers(0, 3, 42)
+
+        # Initialize opening shot & palette cleanly
+        self._init_variant_show()
+
+    # ------------------------------------------------------------------ lifecycle
+    def _init_variant_show(self) -> None:
+        vkey = self._variant_key()
+        self._shot_t = 0.0
+        self._accent_cur_idx = 0
+        self._accent_tgt_idx = 0
+        self._accent_blend = 1.0
+        self._laser_mode_idx = 0
+        self._crowd_mode_idx = 0
+        self._dj_pose = "scratch"
+        self._dj_pose_bars_left = 2
+        if vkey == "booth_pov":
+            self._pick_next_shot(forced_cam=1, is_drop=False, is_breakdown=False, chaos=0.2, section="")
+        elif vkey == "stage_orbit":
+            self._cam_idx = 2
+        else:
+            self._pick_next_shot(forced_cam=0, is_drop=False, is_breakdown=False, chaos=0.2, section="")
+
+    def resize(self, w: int, h: int) -> None:
+        self._held = None
+        if self._fb is not None:
+            self._fb.resize(max(2, h * 2), max(1, w))
+
+    def on_variant(self) -> None:
+        self._held = None
+        self._last_bar = -1
+        self._init_variant_show()
+
+    def on_exit(self) -> None:
+        if self._fb is not None:
+            self._fb.release()
+            self._fb = None
+        self._held = None
 
     def keep_clear(self) -> tuple[int, int, int, int] | None:
-        if self.w < 24 or self.h < 12:
+        if self.w < 28 or self.h < 14:
             return None
-        # Protect Gemma-chan's face, hair, and twin DJ decks in the center
-        cx0 = int(self.w * 0.28)
-        cy0 = int(self.h * 0.14)
-        cw = max(12, int(self.w * 0.44))
-        ch = max(6, int(self.h * 0.58))
+        cx0 = int(self.w * 0.30)
+        cy0 = int(self.h * 0.16)
+        cw = max(12, int(self.w * 0.40))
+        ch = max(6, int(self.h * 0.56))
         return (cx0, cy0, cw, ch)
 
-    def update(self, dt: float, telem=None) -> None:
+    def _variant_key(self) -> str:
+        return self.variants[self.variant % len(self.variants)]
+
+    def _base_palette(self) -> dict[str, np.ndarray]:
+        v = self._variant_key()
+        if v == "cyberpunk":
+            return _PALETTES["cyberpunk"]
+        if v == "sunset_fest":
+            return _PALETTES["sunset_fest"]
+        if v == "stage_orbit":
+            return _PALETTES["cyberpunk"]
+        return _PALETTES["warehouse"]
+
+    def _palette(self) -> dict[str, np.ndarray]:
+        """Return live blended club palette incorporating per-track/section procedural accent shifts."""
+        base = self._base_palette()
+        vkey = self._variant_key()
+        # Keep Sunset Fest anchored in warm amber/teal while subtly shifting secondary laser/EQ accents
+        mix_amt = 0.38 if vkey == "sunset_fest" else 0.72
+        a0 = _SHOW_ACCENTS[self._accent_cur_idx % len(_SHOW_ACCENTS)]
+        a1 = _SHOW_ACCENTS[self._accent_tgt_idx % len(_SHOW_ACCENTS)]
+        bt = F32(np.clip(self._accent_blend, 0.0, 1.0))
+
+        out = self._pal_cache
+        for k, val in base.items():
+            out[k] = val
+        for idx, key in enumerate(_ACCENT_KEYS):
+            shifted = a0[idx] * (F32(1.0) - bt) + a1[idx] * bt
+            out[key] = (base[key] * F32(1.0 - mix_amt) + shifted * F32(mix_amt)).astype(F32)
+        return out
+
+    # ------------------------------------------------------------------ procedural show director
+    def _pick_next_shot(
+        self,
+        *,
+        forced_cam: int | None,
+        is_drop: bool,
+        is_breakdown: bool,
+        chaos: float,
+        section: str,
+        break_reversed: bool = False,
+    ) -> None:
+        """Procedurally pick the next camera shot & cinematic motion params from `self.rng` + music."""
+        rng = self.rng
+        vkey = self._variant_key()
+        prev = self._cam_idx
+
+        if forced_cam is not None:
+            cam = int(forced_cam) % 5
+        elif vkey == "booth_pov":
+            # Procedurally alternate intimate Over-the-Shoulder Booth POV & Deck Close-Up
+            cam = 3 if (prev == 1 and (chaos > 0.42 or rng.random() < 0.55)) else (1 if prev != 1 else 3)
+        elif vkey == "stage_orbit":
+            cam = 2
+        else:
+            # Music-context-weighted procedural shot selection (never repeating the same shot twice!)
+            weights = np.array([1.2, 1.15, 1.15, 1.15, 1.0], dtype=np.float64)
+            sec_l = section.lower()
+            if is_breakdown or "breakdown" in sec_l or "outro" in sec_l:
+                # Atmospheric sweeping cranes, rafters aerial & misty Booth POV on breakdowns
+                weights = np.array([0.55, 1.45, 1.55, 0.45, 1.85], dtype=np.float64)
+            elif "build" in sec_l:
+                # Dramatic push-in onto Gemma & decks during tension builds!
+                weights = np.array([1.75, 0.60, 0.70, 2.10, 0.45], dtype=np.float64)
+            elif chaos > 0.54 or break_reversed:
+                # Showcase scratching / reversing vinyl close-up during busy break edits!
+                weights = np.array([0.85, 1.25, 0.90, 2.35, 0.75], dtype=np.float64)
+            elif is_drop:
+                # Dynamic energetic cuts across all 5 iconic angles on drops
+                weights = np.array([1.45, 1.25, 1.30, 1.10, 1.15], dtype=np.float64)
+            if 0 <= prev < 5:
+                weights[prev] *= 0.05  # strongly avoid repeating the identical angle back-to-back
+            probs = weights / weights.sum()
+            cam = int(rng.choice(5, p=probs))
+
+        self._cam_idx = cam
+        self._held = None
+        self._shot_t = 0.0
+
+        # Varied musical shot duration (shorter on chaotic drops, languid on breakdowns)
+        if is_breakdown:
+            self._shot_bar_len = int(rng.integers(6, 10))
+            self._shot_dur = float(rng.uniform(8.5, 13.5))
+        elif is_drop or chaos > 0.55:
+            self._shot_bar_len = int(rng.integers(4, 7))
+            self._shot_dur = float(rng.uniform(5.5, 9.5))
+        else:
+            self._shot_bar_len = int(rng.integers(5, 8))
+            self._shot_dur = float(rng.uniform(7.0, 11.0))
+
+        # Randomized per-shot cinematography parameters (focal length, shoulder/deck side, Dutch tilt, dolly)
+        self._shot_side = -1.0 if rng.random() < 0.5 else 1.0
+        self._shot_dolly_dir = -1.0 if rng.random() < 0.5 else 1.0
+        self._shot_dolly_spd = float(rng.uniform(0.24, 0.46)) * (0.72 if is_breakdown else 1.0)
+        self._shot_push = float(rng.uniform(0.20, 0.55)) * (1.25 if "build" in section.lower() else 1.0)
+        self._shot_ang0 = float(rng.uniform(-0.82, 0.82))
+        self._shot_elev = float(rng.uniform(2.55, 3.35))
+
+        if cam == 0:
+            self._shot_fov = float(rng.uniform(49.0, 55.0))
+        elif cam == 1:
+            self._shot_fov = float(rng.uniform(54.0, 60.0))
+        elif cam == 2:
+            self._shot_fov = float(rng.uniform(48.0, 54.0))
+        elif cam == 3:
+            # Close-up: often favor viewer-left (-1.0) so Gemma's white-rimmed G badge shines clearly!
+            if rng.random() < 0.62:
+                self._shot_side = -1.0
+            self._shot_fov = float(rng.uniform(43.0, 48.0))
+        else:
+            self._shot_fov = float(rng.uniform(54.0, 60.0))
+
+        # Subtle Dutch roll on energetic drops (calm & level during breakdowns)
+        if is_drop and rng.random() < 0.65:
+            self._shot_dutch = float(rng.uniform(0.025, 0.068)) * (1.0 if rng.random() < 0.5 else -1.0)
+        else:
+            self._shot_dutch = float(rng.uniform(-0.018, 0.018))
+
+    def _pick_dj_pose(self, is_drop: bool, is_breakdown: bool, section: str, chaos: float) -> None:
+        """Procedurally transition Gemma-chan's DJ performance choreography."""
+        rng = self.rng
+        sec_l = section.lower()
+        if "build" in sec_l:
+            self._dj_pose = "clap_build" if rng.random() < 0.62 else "point_hype"
+            self._dj_pose_bars_left = int(rng.integers(1, 3))
+        elif is_breakdown:
+            self._dj_pose = "clap_build" if rng.random() < 0.45 else "scratch"
+            self._dj_pose_bars_left = int(rng.integers(2, 5))
+        elif is_drop:
+            r = rng.random()
+            if r < 0.42:
+                self._dj_pose = "point_hype"   # Iconic ref #2 smug pointing hype!
+            elif r < 0.72:
+                self._dj_pose = "conduct_drop"
+            else:
+                self._dj_pose = "scratch"
+            self._dj_pose_bars_left = int(rng.integers(2, 5))
+        elif chaos > 0.52:
+            self._dj_pose = "scratch"
+            self._dj_pose_bars_left = int(rng.integers(2, 4))
+        else:
+            self._dj_pose = "point_hype" if rng.random() < 0.30 else "scratch"
+            self._dj_pose_bars_left = int(rng.integers(2, 5))
+
+        # Subtle expressive glance left/right toward active turntable or straight out at the crowd
+        if self._dj_pose == "scratch":
+            self._gemma_look_target = float(rng.uniform(-0.22, 0.22))
+        elif self._dj_pose == "point_hype":
+            self._gemma_look_target = float(rng.uniform(-0.14, 0.14))
+        else:
+            self._gemma_look_target = float(rng.uniform(-0.10, 0.10))
+
+    def _spawn_confetti_burst(self, count: int, pal: dict[str, np.ndarray], high_energy: bool = True) -> None:
+        """Launch 3D neon spark & metallic confetti burst from twin stage cannons!"""
+        dead = np.flatnonzero(self._conf_life <= F32(0.01))
+        if len(dead) == 0:
+            # Recycle oldest particles
+            order = np.argsort(self._conf_life)
+            slots = order[: min(count, self._n_conf)]
+        else:
+            slots = dead[: min(count, len(dead))]
+        n = len(slots)
+        if n == 0:
+            return
+
+        rng = self.rng
+        sides = np.where(np.arange(n) % 2 == 0, F32(-1.0), F32(1.0))
+        self._conf_pos[slots, 0] = sides * F32(2.15) + rng.uniform(-0.25, 0.25, n).astype(F32)
+        self._conf_pos[slots, 1] = F32(0.55) + rng.uniform(0.0, 0.25, n).astype(F32)
+        self._conf_pos[slots, 2] = F32(1.58) + rng.uniform(-0.18, 0.18, n).astype(F32)
+
+        spd = 1.15 if high_energy else 0.85
+        self._conf_vel[slots, 0] = (-sides * rng.uniform(0.4, 2.2, n) + rng.uniform(-0.8, 0.8, n)).astype(F32) * F32(spd)
+        self._conf_vel[slots, 1] = rng.uniform(3.2, 5.4, n).astype(F32) * F32(spd)
+        self._conf_vel[slots, 2] = rng.uniform(0.4, 2.8, n).astype(F32) * F32(spd)
+
+        life = rng.uniform(2.0, 3.8, n).astype(F32)
+        self._conf_life[slots] = life
+        self._conf_max[slots] = life
+
+        c_bank = np.stack((pal["laser_l"], pal["laser_r"], pal["laser_c"], GEMMA["gold"], _C_WHITE), axis=0)
+        self._conf_col[slots] = c_bank[rng.integers(0, len(c_bank), n)]
+
+    # ------------------------------------------------------------------ update
+    def update(self, dt: float, telem: Telemetry | None = None) -> None:
         dt = max(0.0, min(float(dt), 0.1))
         self.t += dt
+        self._shot_t += dt
+
+        # Advance 3D confetti/spark cannon physics
+        alive = self._conf_life > F32(0.0)
+        if np.any(alive):
+            ia = np.flatnonzero(alive)
+            self._conf_life[ia] = np.maximum(F32(0.0), self._conf_life[ia] - F32(dt))
+            # Gentle gravity + aerodynamic drag + papery flutter
+            self._conf_vel[ia, 1] -= F32(2.55 * dt)
+            drag = F32(math.exp(-dt * 1.15))
+            self._conf_vel[ia] *= drag
+            swirl = np.sin(F32(self.t * 4.5) + self._conf_ph[ia]) * F32(0.55 * dt)
+            self._conf_pos[ia, 0] += self._conf_vel[ia, 0] * F32(dt) + swirl
+            self._conf_pos[ia, 1] = np.maximum(F32(0.04), self._conf_pos[ia, 1] + self._conf_vel[ia, 1] * F32(dt))
+            self._conf_pos[ia, 2] += self._conf_vel[ia, 2] * F32(dt)
+
+        # Smooth accent palette morph
+        if self._accent_blend < 1.0:
+            self._accent_blend = min(1.0, self._accent_blend + dt * 0.42)
+            if self._accent_blend >= 1.0:
+                self._accent_cur_idx = self._accent_tgt_idx
+
         if telem is None:
             return
 
-        # Vinyl deck rotation synced to break_speed & break_reversed
-        direction = -1.0 if getattr(telem, "break_reversed", False) else 1.0
+        # Vinyl platter rotation synced to break_speed & break_reversed
+        rev = bool(getattr(telem, "break_reversed", False))
         spd = float(getattr(telem, "break_speed", 1.0))
-        self._vinyl_angle = (self._vinyl_angle + dt * 3.8 * max(0.25, abs(spd)) * direction) % math.tau
+        if not math.isfinite(spd):
+            spd = 1.0
+        direction = -1.0 if (rev or spd < 0.0) else 1.0
+        self._vinyl_angle = (self._vinyl_angle + dt * 4.2 * max(0.25, min(3.0, abs(spd))) * direction) % math.tau
 
         # Snare/FX laser snap + playful wink trigger
         snare_hits = int(getattr(telem, "snare_hits", 0))
-        snare_env = float(getattr(telem, "snare_env", 0.0))
-        fx_env = float(getattr(telem, "fx_env", 0.0))
+        fx_env = float(np.clip(getattr(telem, "fx_env", 0.0), 0.0, 1.0))
         if self._last_snare_hits >= 0 and snare_hits != self._last_snare_hits:
             self._laser_snap = 1.0
-            self._laser_seed_angle = ((snare_hits * 1.6180339) % 1.0) * 0.85 + 0.15
+            self._laser_seed = ((snare_hits * 1.6180339) % 1.0) * 0.85 + 0.15
             if snare_hits % 4 == 0:
-                self._wink_timer = 0.28
+                self._wink_timer = 0.30
         self._last_snare_hits = snare_hits
-        self._laser_snap = max(0.0, self._laser_snap - dt * 4.5)
+        self._laser_snap = max(0.0, self._laser_snap - dt * 4.2)
         if fx_env > 0.65 and self._wink_timer <= 0.0:
-            self._wink_timer = 0.24
+            self._wink_timer = 0.25
         self._wink_timer = max(0.0, self._wink_timer - dt)
 
         # Natural blink cycle
         self._blink_timer -= dt
-        if self._blink_timer <= -0.13:
-            self._blink_timer = 2.4 + (math.sin(self.t * 3.1) * 0.5 + 0.5) * 2.2
+        if self._blink_timer <= -0.14:
+            self._blink_timer = 2.2 + float(self.rng.uniform(0.6, 2.6))
 
-        # Kick subwoofer shockwave ring
+        # Kick subwoofer shockwave ring & subtle bass camera punch
         kick_hits = int(getattr(telem, "kick_hits", 0))
-        kick_env = float(getattr(telem, "kick_env", 0.0))
+        kick_env = float(np.clip(getattr(telem, "kick_env", 0.0), 0.0, 1.0))
         if self._last_kick_hits >= 0 and kick_hits != self._last_kick_hits:
             self._shock_phase = 0.0
+            self._cam_shake = min(1.0, self._cam_shake + 0.48)
         elif kick_env > 0.72 and self._shock_phase > 0.45:
             self._shock_phase = 0.0
+            self._cam_shake = min(1.0, self._cam_shake + 0.28)
         self._last_kick_hits = kick_hits
-        self._shock_phase = min(1.5, self._shock_phase + dt * 2.4)
+        self._shock_phase = min(1.5, self._shock_phase + dt * 2.3)
+        self._cam_shake *= math.exp(-dt * 12.0)
 
-        # Strobe & hype arm state on drops
+        # Drop / breakdown / track-mix event detection
         is_drop = bool(getattr(telem, "is_drop", False))
-        energy = float(getattr(telem, "energy", 0.4))
+        is_breakdown = bool(getattr(telem, "is_breakdown", False))
+        mix_in = bool(getattr(telem, "mix_in", False))
+        energy = float(np.clip(getattr(telem, "energy", 0.45), 0.0, 1.0))
+        chaos = float(np.clip(getattr(telem, "chaos", 0.25), 0.0, 1.0))
+        section = str(getattr(telem, "section", "") or "")
+        track_idx = int(getattr(telem, "track_index", 0))
+        bar_idx = int(getattr(telem, "bar_index", 0))
+
         self._energy_bar += (energy - self._energy_bar) * min(1.0, dt / 1.4)
-        # held from a passage at drop level until it has clearly fallen back, so the arms stay up through a drop
-        if self._energy_bar > 0.70:
+        if self._energy_bar > 0.68:
             self._energy_high = True
-        elif self._energy_bar < 0.55:
+        elif self._energy_bar < 0.52:
             self._energy_high = False
         target_hype = 1.0 if (is_drop or self._energy_high) else 0.0
-        self._hype_arm += (target_hype - self._hype_arm) * min(1.0, dt * 8.0)
+        self._hype_arm += (target_hype - self._hype_arm) * min(1.0, dt * 7.5)
+
+        drop_onset = is_drop and not self._was_drop and self.t > 1.2
+        break_onset = is_breakdown and not self._was_breakdown and self.t > 1.2
+        mix_onset = mix_in and not self._was_mix_in and self.t > 2.0
+        self._was_drop = is_drop
+        self._was_breakdown = is_breakdown
+        self._was_mix_in = mix_in
 
         if is_drop:
-            # High-energy club strobe pulse on 16th-note subdivisions
-            beat_p = float(getattr(telem, "beat_phase", 0.0))
+            beat_p = float(getattr(telem, "beat_phase", 0.0)) % 1.0
             strobe_gate = 1.0 if ((beat_p * 4.0) % 1.0) < 0.22 else 0.0
-            self._strobe_env = max(self._strobe_env * math.exp(-dt * 14.0), strobe_gate * 0.85)
+            self._strobe_env = max(self._strobe_env * math.exp(-dt * 14.0), strobe_gate * 0.62)
             self._drop_flash = min(1.0, self._drop_flash + dt * 5.0)
         else:
             self._strobe_env *= math.exp(-dt * 12.0)
             self._drop_flash = max(0.0, self._drop_flash - dt * 3.0)
 
-        # Crossfader smoothly shifts toward active deck/slice
+        # Crossfader & expressive Gemma look smoothing
         slice_idx = int(getattr(telem, "break_slice_idx", 0))
-        target_fader = math.sin(self.t * 1.8 + slice_idx * 0.7) * 0.75
+        target_fader = math.sin(self.t * 1.9 + slice_idx * 0.65) * 0.78
         self._hand_fader += (target_fader - self._hand_fader) * min(1.0, dt * 10.0)
+        self._gemma_look_yaw += (self._gemma_look_target - self._gemma_look_yaw) * min(1.0, dt * 3.5)
 
-    def _variant_palette(self) -> dict[str, np.ndarray]:
-        name = self.variants[self.variant % len(self.variants)]
-        return _VARIANTS.get(name, _VARIANTS["warehouse"])
+        # ---- Procedural Music-Driven Show Director Transitions ----
+        new_track = (self._last_track >= 0 and track_idx != self._last_track)
+        new_section = (self._last_section != "" and section != "" and section != self._last_section)
+        bar_valid = 0 <= bar_idx < 500_000
+        new_bar = bar_valid and (bar_idx != self._last_bar)
 
-    def draw_pixels(self, px: np.ndarray, telem=None) -> np.ndarray:
-        H, W = px.shape[0], px.shape[1]
-        if H <= 0 or W <= 0:
-            return px
-        xn, yn, aspect = self._ensure_grid(H, W)
-        px_scale = 2.2 / max(float(H), 1.0)
-        pal = self._variant_palette()
+        if self._last_track < 0:
+            self._last_track = track_idx
+        if self._last_section == "" and section:
+            self._last_section = section
+        if self._last_bar < 0 and bar_valid:
+            self._last_bar = bar_idx
+            self._shot_bar_start = bar_idx
 
-        # Safely extract telemetry fields
-        beat_phase = float(getattr(telem, "beat_phase", (self.t * 2.8) % 1.0)) if telem else (self.t * 2.8) % 1.0
-        kick_env = float(getattr(telem, "kick_env", 0.3)) if telem else 0.3
-        snare_env = float(getattr(telem, "snare_env", 0.2)) if telem else 0.2
-        hat_env = float(getattr(telem, "hat_env", 0.2)) if telem else 0.2
-        sub_env = float(getattr(telem, "sub_env", 0.35)) if telem else 0.35
-        pad_env = float(getattr(telem, "pad_env", 0.3)) if telem else 0.3
-        fx_env = float(getattr(telem, "fx_env", 0.1)) if telem else 0.1
-        energy = float(getattr(telem, "energy", 0.5)) if telem else 0.5
-        stereo_w = float(getattr(telem, "stereo_width", 0.45)) if telem else 0.45
-        l_rms = float(getattr(telem, "l_rms", 0.45)) if telem else 0.45
-        r_rms = float(getattr(telem, "r_rms", 0.45)) if telem else 0.45
-        is_drop = bool(getattr(telem, "is_drop", False)) if telem else False
-        is_breakdown = bool(getattr(telem, "is_breakdown", False)) if telem else False
+        # 1. Track change or major phrase change -> morph stage accent palette, laser mode, crowd wave + confetti!
+        if new_track:
+            self._last_track = track_idx
+            self._accent_cur_idx = self._accent_tgt_idx
+            cand = [i for i in range(len(_SHOW_ACCENTS)) if i != self._accent_cur_idx]
+            self._accent_tgt_idx = int(self.rng.choice(cand))
+            self._accent_blend = 0.0
+            self._laser_mode_idx = int(self.rng.integers(0, len(_LASER_MODES)))
+            self._crowd_mode_idx = int(self.rng.integers(0, len(_CROWD_MODES)))
+            self._spawn_confetti_burst(44, self._palette(), high_energy=True)
 
-        fft_bands = getattr(telem, "fft_bands", None) if telem else None
-        if fft_bands is None or len(fft_bands) < 16:
-            fft_bands = np.full(16, 0.35, dtype=np.float32)
-        else:
-            fft_bands = np.asarray(fft_bands[:16], dtype=np.float32)
+        if new_section:
+            self._last_section = section
+            # Shift laser choreography & crowd wave organically on musical section boundaries
+            l_cand = [i for i in range(len(_LASER_MODES)) if i != self._laser_mode_idx]
+            self._laser_mode_idx = int(self.rng.choice(l_cand))
+            if is_drop:
+                self._crowd_mode_idx = int(self.rng.choice([0, 2, 3]))
+            elif is_breakdown:
+                self._crowd_mode_idx = 1  # atmospheric stadium wave on breakdowns
+            else:
+                self._crowd_mode_idx = int(self.rng.integers(0, len(_CROWD_MODES)))
+            # Subtle accent palette shift on every other section change for continuous visual evolution!
+            if self.rng.random() < 0.65:
+                self._accent_cur_idx = self._accent_tgt_idx
+                cand = [i for i in range(len(_SHOW_ACCENTS)) if i != self._accent_cur_idx]
+                self._accent_tgt_idx = int(self.rng.choice(cand))
+                self._accent_blend = 0.0
+            self._pick_dj_pose(is_drop, is_breakdown, section, chaos)
 
-        fft_peaks = getattr(telem, "fft_peaks", None) if telem else None
-        if fft_peaks is None or len(fft_peaks) < 16:
-            fft_peaks = np.clip(fft_bands + 0.12, 0.0, 1.0)
-        else:
-            fft_peaks = np.asarray(fft_peaks[:16], dtype=np.float32)
+        if drop_onset or mix_onset:
+            self._spawn_confetti_burst(48 if drop_onset else 32, self._palette(), high_energy=drop_onset)
 
-        waveform = getattr(telem, "waveform", None) if telem else None
-        if waveform is None or len(waveform) < 8:
-            waveform = np.zeros(64, dtype=np.float32)
-        else:
-            waveform = np.asarray(waveform, dtype=np.float32)
+        # 2. Bar-level procedural DJ pose & camera director checks
+        if new_bar:
+            self._last_bar = bar_idx
+            self._dj_pose_bars_left -= 1
+            if self._dj_pose_bars_left <= 0:
+                self._pick_dj_pose(is_drop, is_breakdown, section, chaos)
 
-        # Beat bounce curve: snappy upward bounce right on beat 0
-        beat_bounce = math.exp(-beat_phase * 5.0) * (0.45 + 0.55 * kick_env)
-        head_bob = -0.032 * beat_bounce + 0.012 * math.sin(beat_phase * math.tau)
-        hair_sway = math.sin(self.t * 4.5 + beat_phase * math.tau) * (0.018 + 0.024 * energy)
+            # Rotate laser rig every 8 bars even within long drops so light show never stagnates
+            if bar_idx > 0 and bar_idx % 8 == 0:
+                l_cand = [i for i in range(len(_LASER_MODES)) if i != self._laser_mode_idx]
+                self._laser_mode_idx = int(self.rng.choice(l_cand))
+                if self.rng.random() < 0.45:
+                    self._accent_cur_idx = self._accent_tgt_idx
+                    cand = [i for i in range(len(_SHOW_ACCENTS)) if i != self._accent_cur_idx]
+                    self._accent_tgt_idx = int(self.rng.choice(cand))
+                    self._accent_blend = 0.0
 
-        # ------------------------------------------------------------------
-        # 1. Club backdrop & atmospheric fog/haze
-        # ------------------------------------------------------------------
-        vgrad = np.clip((yn + 1.0) * 0.5, 0.0, 1.0)[..., None]
-        px[:] = pal["sky_top"] * (1.0 - vgrad) + pal["sky_bot"] * vgrad
+        # 3. Procedural Camera Cuts (triggered by musical drop/breakdown/section OR varied shot duration)
+        bars_elapsed = (bar_idx - self._shot_bar_start) if bar_valid else int(self._shot_t // 1.45)
+        time_due = (bars_elapsed >= self._shot_bar_len) if bar_valid else (self._shot_t >= self._shot_dur)
+        # Allow punchy cut on major musical transitions (provided current shot held at least 2.0s)
+        musical_cut = (drop_onset or break_onset or new_section or new_track) and (self._shot_t >= 2.2)
 
-        # Sunset fest horizon glow or cyberpunk neon perspective grid behind booth
-        vname = self.variants[self.variant % len(self.variants)]
-        if vname == "sunset_fest":
-            sun_d = np.hypot(xn, (yn + 0.05) * 1.15)
-            sun_glow = np.exp(-sun_d * sun_d * 2.4)[..., None]
-            px += pal["haze"] * sun_glow * (0.42 + 0.25 * pad_env)
-        elif vname == "cyberpunk":
-            # Faint synth backwall grid
-            gx = np.abs(((xn * 4.5 + 0.5) % 1.0) - 0.5)
-            gy = np.abs(((yn * 4.5 + 0.5) % 1.0) - 0.5)
-            grid_line = ((gx < 0.035) | (gy < 0.035)).astype(np.float32) * np.clip(0.35 - yn, 0.0, 1.0)
-            px += pal["booth_trim"] * grid_line[..., None] * (0.08 + 0.06 * pad_env)
-
-        # Atmospheric radial stage haze behind Gemma-chan
-        center_r2 = xn * xn * 0.55 + (yn + 0.12) ** 2
-        haze_amt = (0.30 + 0.35 * pad_env + 0.28 * energy) * np.exp(-center_r2 * 1.55)
-        px += pal["haze"] * haze_amt[..., None]
-
-        # ------------------------------------------------------------------
-        # 2. Towering 16-Band LED Equalizer Wall
-        # ------------------------------------------------------------------
-        eq_half_w = min(aspect * 0.80, 1.04)
-        eq_top = -0.80
-        eq_bot = 0.28
-        in_eq_x = (xn >= -eq_half_w) & (xn <= eq_half_w)
-        in_eq_y = (yn >= eq_top) & (yn <= eq_bot)
-        in_eq = in_eq_x & in_eq_y
-
-        if np.any(in_eq):
-            u_eq = (xn - (-eq_half_w)) / max(2.0 * eq_half_w, 1e-4)  # 0..1
-            band_f = u_eq * 16.0
-            band_i = np.clip(band_f.astype(np.int32), 0, 15)
-            band_frac = band_f - band_i
-            bar_mask = (band_frac > 0.14) & (band_frac < 0.86)
-
-            # Vertical progress from bottom (0) to top (1)
-            v_eq = np.clip((eq_bot - yn) / (eq_bot - eq_top), 0.0, 1.0)
-            # Segmented LED bricks
-            seg_frac = (v_eq * 18.0) % 1.0
-            seg_mask = seg_frac > 0.18
-
-            # Map bands symmetrically/linearly across wall
-            b_val = np.clip(fft_bands[band_i] * (0.85 + 0.25 * energy), 0.02, 1.0)
-            p_val = np.clip(fft_peaks[band_i], b_val, 1.0)
-
-            lit = in_eq & bar_mask & seg_mask & (v_eq <= b_val)
-            peak_lit = in_eq & bar_mask & (np.abs(v_eq - p_val) < 0.032) & (p_val > 0.06)
-            dim_cell = in_eq & bar_mask & seg_mask & (v_eq > b_val)
-
-            # Color gradient along vertical height
-            t_lo = np.clip(v_eq * 2.0, 0.0, 1.0)[..., None]
-            t_hi = np.clip((v_eq - 0.5) * 2.0, 0.0, 1.0)[..., None]
-            eq_col = np.where(
-                v_eq[..., None] < 0.5,
-                pal["eq_lo"] * (1.0 - t_lo) + pal["eq_mid"] * t_lo,
-                pal["eq_mid"] * (1.0 - t_hi) + pal["eq_hi"] * t_hi,
+        if musical_cut or time_due:
+            self._shot_bar_start = bar_idx if bar_valid else 0
+            self._pick_next_shot(
+                forced_cam=None,
+                is_drop=is_drop,
+                is_breakdown=is_breakdown,
+                chaos=chaos,
+                section=section,
+                break_reversed=rev,
             )
 
-            # Slightly dim directly behind Gemma-chan's upper body so her silhouette pops
-            behind_gemma = np.exp(-((xn / 0.42) ** 2 + ((yn + 0.20) / 0.44) ** 2))
-            contrast_keep = 1.0 - 0.48 * behind_gemma
+    # ------------------------------------------------------------------ procedural camera rig
+    def _configure_camera(self, W: int, H: int, is_drop: bool) -> int:
+        """Compute active procedural 3D camera pose and update `self._cam`."""
+        t = self.t
+        vkey = self._variant_key()
+        cam_idx = 2 if vkey == "stage_orbit" else self._cam_idx
 
-            px += eq_col * (lit.astype(np.float32) * (0.72 + 0.22 * energy) * contrast_keep)[..., None]
-            px += pal["eq_peak"] * (peak_lit.astype(np.float32) * 0.85 * contrast_keep)[..., None]
-            px += eq_col * (dim_cell.astype(np.float32) * 0.065 * contrast_keep)[..., None]
+        punch = self._cam_shake * (0.036 if is_drop else 0.018)
+        sh_y = punch * math.sin(t * 26.0)
+        u = min(1.0, self._shot_t / max(self._shot_dur, 1.0))
+        ease_u = u * u * (3.0 - 2.0 * u)
+        d_dir = self._shot_dolly_dir
+        side = self._shot_side
 
-        # ------------------------------------------------------------------
-        # 3. Top Lighting Truss & Volumetric Sweeping RGB Club Lasers
-        # ------------------------------------------------------------------
-        # Truss bar at very top
-        truss_mask = _aa(yn - (-0.86), px_scale)
-        _blend(px, np.array([0.07, 0.08, 0.13], dtype=np.float32), truss_mask * 0.92)
-        # Diagonal truss lattice highlights
-        truss_lat = (yn < -0.86) & (np.abs(((xn * 6.0 + yn * 6.0) % 1.0) - 0.5) < 0.09)
-        px += np.array([0.14, 0.16, 0.24], dtype=np.float32) * truss_lat[..., None]
-
-        # Sweeping club lasers (mirrored L/R widening with stereo_width, snapping on snare/fx)
-        laser_y0 = -0.87
-        dy_l = yn - laser_y0
-        below_truss = np.clip(dy_l * 6.0, 0.0, 1.0)
-        laser_gain = (0.32 if is_breakdown else 0.72) + 0.48 * snare_env + 0.40 * fx_env + 0.30 * self._laser_snap
-        spread_w = 0.45 + 0.55 * stereo_w
-
-        # 3 symmetric laser pairs + 1 center fan
-        for idx, (ox, base_a, freq, col_key) in enumerate((
-            (min(aspect * 0.78, 1.10), 0.48, 1.35, "laser_l"),
-            (min(aspect * 0.46, 0.62), 0.26, -1.95, "laser_c"),
-            (min(aspect * 0.18, 0.24), 0.62, 2.55, "laser_r"),
-        )):
-            sweep = math.sin(self.t * freq + self._laser_seed_angle * 4.0 + idx * 1.3) * 0.55 * spread_w
-            snap_kick = (self._laser_snap * (0.28 if idx % 2 == 0 else -0.24))
-            ang = base_a * spread_w + sweep + snap_kick
-            # Left emitter (-ox) & Right emitter (+ox) mirrored
-            for sign, ckey in ((-1.0, col_key), (1.0, "laser_r" if col_key == "laser_l" else col_key)):
-                ex = sign * ox
-                tx = -sign * math.sin(ang)
-                ty = math.cos(ang)
-                # Perpendicular distance to ray (ex, laser_y0) + s*(tx, ty)
-                rx_ = xn - ex
-                ry_ = dy_l
-                proj = np.maximum(0.0, rx_ * tx + ry_ * ty)
-                perp = np.abs(rx_ * (-ty) + ry_ * tx)
-                # Cone widens gently with distance
-                beam_w = 0.011 + 0.020 * proj
-                core = np.exp(-((perp / beam_w) ** 2))
-                halo = np.exp(-((perp / (beam_w * 4.2)) ** 2)) * 0.30
-                atten = np.exp(-proj * 0.45) * below_truss
-                lcol = pal[ckey]
-                px += lcol * ((core * 0.68 + halo) * atten * laser_gain)[..., None]
-                # Bright white core on sharpest part
-                px += _C_WHITE * (core * core * 0.32 * atten * laser_gain)[..., None]
-
-            # Emitter spotlight flare on truss
-            for sign in (-1.0, 1.0):
-                d_em = np.hypot(xn - sign * ox, yn - laser_y0)
-                px += _C_WHITE * (np.exp(-d_em * d_em * 260.0) * (0.7 + 0.3 * hat_env))[..., None]
-
-        # Drop strobe radial burst behind Gemma-chan
-        if self._strobe_env > 0.02 or self._drop_flash > 0.02:
-            ang_c = np.arctan2(yn + 0.18, xn)
-            rad_c = np.hypot(xn, yn + 0.18)
-            rays = np.maximum(0.0, np.cos(ang_c * 12.0 + self.t * 4.0)) ** 4
-            burst = rays * np.exp(-rad_c * 1.1) * (0.35 * self._drop_flash + 0.55 * self._strobe_env)
-            px += pal["strobe"] * burst[..., None]
-            # Subtle full-room strobe wash
-            px += pal["strobe"] * (self._strobe_env * 0.16)
-
-        # ------------------------------------------------------------------
-        # 4. Flanking Bass Speaker Stacks + Flexing Woofers + Shockwaves
-        # ------------------------------------------------------------------
-        if aspect >= 1.02:
-            spk_cx = min(aspect * 0.83, 1.24)
-            spk_hw = min(0.22, aspect * 0.145)
-            spk_top = -0.58
-            spk_bot = 0.68
-            spk_cy = 0.5 * (spk_top + spk_bot)
-            spk_hy = 0.5 * (spk_bot - spk_top)
-            woofer_flex = 1.0 + 0.16 * sub_env + 0.14 * kick_env
-
-            for side in (-1.0, 1.0):
-                sx = side * spk_cx
-                # Cabinet box
-                d_cab = _sd_box(xn, yn, sx, spk_cy, spk_hw, spk_hy, 0.03)
-                cab_a = _aa(d_cab, px_scale)
-                if np.any(cab_a > 0.005):
-                    # Subtle metallic bevel gradient
-                    bevel = np.clip(0.55 - 0.35 * side * (xn - sx) / max(spk_hw, 1e-4), 0.2, 1.0)
-                    cab_col = np.array([0.08, 0.09, 0.14], dtype=np.float32) * bevel[..., None]
-                    _blend(px, cab_col, cab_a)
-                    # Glowing neon LED edge trim on inner speaker edge
-                    edge_x = sx - side * (spk_hw - 0.018)
-                    d_trim = _sd_box(xn, yn, edge_x, spk_cy, 0.011, spk_hy - 0.04, 0.005)
-                    trim_glow = np.exp(-np.maximum(d_trim, 0.0) * 45.0)
-                    tcol = pal["booth_trim"] if side < 0 else pal["booth_trim2"]
-                    px += tcol * (trim_glow * (0.55 + 0.55 * sub_env))[..., None]
-
-                    # Twin woofer cones (upper mid-bass + larger lower sub)
-                    for wy, base_r in ((-0.26, spk_hw * 0.62), (0.24, spk_hw * 0.78)):
-                        r_cone = base_r * woofer_flex
-                        d_cone = np.hypot(xn - sx, yn - wy)
-                        ring_outer = _aa(d_cone - r_cone, px_scale)
-                        cone_shade = np.clip(d_cone / max(r_cone, 1e-4), 0.0, 1.0)
-                        cone_col = (
-                            np.array([0.04, 0.05, 0.08], dtype=np.float32)
-                            + np.array([0.14, 0.16, 0.22], dtype=np.float32) * (cone_shade ** 2)[..., None]
-                        )
-                        _blend(px, cone_col, ring_outer)
-                        # Neon surround ring
-                        ring_rim = np.exp(-((d_cone - r_cone * 0.92) / 0.018) ** 2)
-                        px += tcol * (ring_rim * (0.45 + 0.65 * kick_env))[..., None]
-                        # Metallic center dust cap
-                        cap_a = _aa(d_cone - r_cone * 0.34, px_scale)
-                        cap_hi = np.clip(1.0 - np.hypot(xn - (sx - 0.02), yn - (wy - 0.02)) / max(r_cone * 0.4, 1e-4), 0.0, 1.0)
-                        cap_col = np.array([0.16, 0.19, 0.26], dtype=np.float32) + _C_WHITE * (0.28 * cap_hi)[..., None]
-                        _blend(px, cap_col, cap_a)
-
-                # Expanding bass shockwave ring from lower subwoofer
-                if self._shock_phase < 1.2:
-                    r_sh = 0.14 + self._shock_phase * 0.62
-                    d_sh = np.hypot(xn - sx, yn - 0.24)
-                    sh_band = np.exp(-((d_sh - r_sh) / 0.028) ** 2)
-                    sh_fade = max(0.0, 1.0 - self._shock_phase / 1.2) * (0.45 + 0.55 * sub_env)
-                    tcol = pal["booth_trim"] if side < 0 else pal["booth_trim2"]
-                    px += tcol * (sh_band * sh_fade * 0.55)[..., None]
-
-        # ------------------------------------------------------------------
-        # 5. Procedural High-Res DJ Gemma-chan (Center Stage Behind Booth)
-        # ------------------------------------------------------------------
-        self._draw_gemma(
-            px,
-            xn,
-            yn,
-            px_scale,
-            pal,
-            beat_phase=beat_phase,
-            head_bob=head_bob,
-            hair_sway=hair_sway,
-            kick_env=kick_env,
-            snare_env=snare_env,
-            energy=energy,
-            is_drop=is_drop,
-        )
-
-        # ------------------------------------------------------------------
-        # 6. DJ Booth, Twin Spinning Vinyl Decks, Mixer VU & Front Waveform
-        # ------------------------------------------------------------------
-        self._draw_dj_booth(
-            px,
-            xn,
-            yn,
-            px_scale,
-            aspect,
-            pal,
-            l_rms=l_rms,
-            r_rms=r_rms,
-            kick_env=kick_env,
-            sub_env=sub_env,
-            energy=energy,
-            waveform=waveform,
-        )
-
-        # ------------------------------------------------------------------
-        # 7. Foreground Silhouette Rave Crowd Bouncing with Raised Hands
-        # ------------------------------------------------------------------
-        self._draw_crowd(
-            px,
-            xn,
-            yn,
-            px_scale,
-            aspect,
-            pal,
-            beat_phase=beat_phase,
-            kick_env=kick_env,
-            energy=energy,
-            is_drop=is_drop,
-        )
-
-        np.clip(px, 0.0, 1.0, out=px)
-        return px
-
-    # ----------------------------------------------------------------------
-    # DJ Gemma-chan character renderer
-    # ----------------------------------------------------------------------
-    def _draw_gemma(
-        self,
-        px: np.ndarray,
-        xn: np.ndarray,
-        yn: np.ndarray,
-        px_scale: float,
-        pal: dict[str, np.ndarray],
-        *,
-        beat_phase: float,
-        head_bob: float,
-        hair_sway: float,
-        kick_env: float,
-        snare_env: float,
-        energy: float,
-        is_drop: bool,
-    ) -> None:
-        # Restrict Gemma-chan SDF evaluation to her screen bounding box (~3x faster!)
-        H, W = px.shape[0], px.shape[1]
-        cx = 0.0
-        cy = -0.29 + head_bob
-        bx0 = max(0, int(((-0.62) / self._aspect * 0.5 + 0.5) * W) - 2)
-        bx1 = min(W, int(((0.62) / self._aspect * 0.5 + 0.5) * W) + 3)
-        by0 = max(0, int(((cy - 0.45) * 0.5 + 0.5) * H) - 2)
-        by1 = min(H, int(((cy + 0.65) * 0.5 + 0.5) * H) + 2)
-        if bx0 >= bx1 or by0 >= by1:
-            return
-        sub_px = px[by0:by1, bx0:bx1]
-        gx = xn[by0:by1, bx0:bx1] - cx
-        gy = yn[by0:by1, bx0:bx1] - cy
-
-        # Dark silhouette contrast backdrop right behind Gemma-chan's head/hair so she pops in ASCII & blocks
-        aura_d = np.hypot(gx * 0.85, gy - 0.04)
-        sub_px *= (1.0 - 0.68 * np.exp(-aura_d * aura_d * 4.8))[..., None]
-        aura = np.exp(-((aura_d - 0.34) / 0.14) ** 2) * (0.18 + 0.14 * energy + 0.14 * kick_env)
-        sub_px += _C_ACCENT * aura[..., None]
-
-        # -- 5a. Back hair & bouncing glossy cyan twin-tails --
-        bounce_y = -0.035 * math.sin(beat_phase * math.tau) - 0.030 * kick_env
-        flare_x = 0.035 * kick_env + 0.025 * self._hype_arm
-        tail_mask = np.zeros_like(gx)
-        tail_hi = np.zeros_like(gx)
-        tail_out = np.full_like(gx, 10.0)
-        for side in (-1.0, 1.0):
-            p0x, p0y = side * 0.21, -0.04
-            p1x, p1y = side * (0.37 + flare_x) + hair_sway, 0.10 + bounce_y
-            p2x, p2y = side * (0.44 + flare_x * 1.4) + hair_sway * 1.5, 0.34 + bounce_y * 1.3
-            d_t1 = _sd_capsule(gx, gy, p0x, p0y, p1x, p1y, 0.072)
-            d_t2 = _sd_capsule(gx, gy, p1x, p1y, p2x, p2y, 0.056)
-            d_tail = np.minimum(d_t1, d_t2)
-            tail_out = np.minimum(tail_out, d_tail)
-            a_t = _aa(d_tail, px_scale)
-            tail_mask = np.maximum(tail_mask, a_t)
-            gloss_band = np.exp(-((gy - (0.04 + bounce_y * 0.6)) / 0.055) ** 2) * a_t
-            tail_hi = np.maximum(tail_hi, gloss_band)
-
-        # Back hair curtain behind neck/shoulders
-        d_back_hair = _sd_ellipse(gx, gy, 0.0, 0.05, 0.27, 0.26)
-        d_all_back = np.minimum(d_back_hair, tail_out)
-        back_hair_a = np.maximum(tail_mask, _aa(d_back_hair, px_scale))
-        _blend(sub_px, _C_OUTLINE, _aa(d_all_back - 0.018, px_scale) * 0.92)
-        hair_grad = np.clip((gy + 0.24) / 0.56, 0.0, 1.0)[..., None]
-        back_col = _C_HAIR * (1.0 - hair_grad * 0.45) + _C_HAIR_SH * (hair_grad * 0.45)
-        back_col = back_col * (1.0 - tail_hi[..., None] * 0.55) + _C_HAIR_HI * (tail_hi[..., None] * 0.55)
-        _blend(sub_px, back_col, back_hair_a)
-
-        # -- 5b. Torso: StasisKit white sailor collar + dark rave jacket + arms --
-        d_torso = _sd_box(gx, gy, 0.0, 0.41, 0.21, 0.20, 0.09)
-        torso_a = _aa(d_torso, px_scale)
-        jacket_col = _C_BERET_DK * 0.85 + pal["rim"] * (0.14 * np.clip(np.abs(gx) / 0.22, 0.0, 1.0))[..., None]
-        _blend(sub_px, jacket_col, torso_a)
-
-        collar_l = _sd_capsule(gx, gy, -0.14, 0.24, 0.0, 0.39, 0.036)
-        collar_r = _sd_capsule(gx, gy, 0.14, 0.24, 0.0, 0.39, 0.036)
-        d_collar = np.minimum(collar_l, collar_r)
-        collar_a = _aa(d_collar, px_scale) * torso_a
-        _blend(sub_px, _C_COLLAR, collar_a)
-        d_tie = _sd_ellipse(gx, gy, 0.0, 0.39, 0.032, 0.042)
-        _blend(sub_px, _C_ACCENT2, _aa(d_tie, px_scale) * torso_a)
-
-        # Animated DJ arms & hands
-        scratch_x = -0.34 + 0.045 * math.sin(self.t * 9.0)
-        scratch_y = 0.53 + 0.015 * math.cos(self.t * 9.0)
-        d_arm_l = _sd_capsule(gx, gy, -0.17, 0.33, scratch_x, scratch_y, 0.044)
-        _blend(sub_px, _C_BERET, _aa(d_arm_l, px_scale))
-        d_wrist_l = _sd_ellipse(gx, gy, scratch_x + 0.025, scratch_y - 0.02, 0.040, 0.022)
-        _blend(sub_px, pal["booth_trim"], _aa(d_wrist_l, px_scale))
-        d_hand_l = _sd_ellipse(gx, gy, scratch_x, scratch_y, 0.046, 0.036)
-        _blend(sub_px, _C_SKIN, _aa(d_hand_l, px_scale))
-
-        hype = self._hype_arm
-        rx_deck = 0.12 + self._hand_fader * 0.18
-        ry_deck = 0.52 + 0.015 * math.sin(self.t * 7.5)
-        rx_up = 0.36 + 0.03 * math.sin(beat_phase * math.tau)
-        ry_up = -0.02 - 0.06 * abs(math.sin(beat_phase * math.pi))
-        rx_hand = rx_deck * (1.0 - hype) + rx_up * hype
-        ry_hand = ry_deck * (1.0 - hype) + ry_up * hype
-        d_arm_r = _sd_capsule(gx, gy, 0.17, 0.33, rx_hand, ry_hand, 0.044)
-        _blend(sub_px, _C_BERET, _aa(d_arm_r, px_scale))
-        d_wrist_r = _sd_ellipse(gx, gy, rx_hand - 0.02, ry_hand + 0.025 * hype, 0.040, 0.022)
-        _blend(sub_px, _C_ACCENT2, _aa(d_wrist_r, px_scale))
-        d_hand_r = _sd_ellipse(gx, gy, rx_hand, ry_hand, 0.048, 0.040)
-        _blend(sub_px, _C_SKIN, _aa(d_hand_r, px_scale))
-
-        d_neck = _sd_box(gx, gy, 0.0, 0.20, 0.052, 0.055, 0.02)
-        _blend(sub_px, _C_SKIN_SH, _aa(d_neck, px_scale))
-
-        # -- 5c. Head & Expressive Anime Face --
-        chin_taper = np.where(gy > 0.02, 1.0 + 0.42 * (gy - 0.02), 1.0)
-        d_face = _sd_ellipse(gx * chin_taper, gy, 0.0, -0.01, 0.215, 0.215)
-        _blend(sub_px, _C_OUTLINE, _aa(d_face - 0.016, px_scale) * 0.94)
-        face_a = _aa(d_face, px_scale)
-        skin_shade = np.clip((gy + 0.14) / 0.36, 0.0, 1.0)
-        skin_col = _C_SKIN * (0.94 - 0.16 * (1.0 - skin_shade))[..., None] + _C_SKIN_SH * (0.16 * (1.0 - skin_shade))[..., None]
-        _blend(sub_px, skin_col, face_a)
-
-        # Rosy cheek blush (#ffb4bc)
-        blush_int = 0.58 + 0.24 * self._hype_arm + 0.10 * energy
-        for side in (-1.0, 1.0):
-            bd = np.hypot((gx - side * 0.118) * 1.15, (gy - 0.072) * 1.8)
-            blush_a = np.exp(-bd * bd * 185.0) * face_a * blush_int
-            _blend(sub_px, _C_BLUSH, blush_a)
-
-        # -- 5d. Animated Eyes (Normal big anime eyes, Blink, Wink, or Hype ^ ^ on drop!) --
-        is_blinking = self._blink_timer < 0.0
-        is_winking = self._wink_timer > 0.0 and not is_drop
-        is_happy = is_drop
-
-        for side in (-1.0, 1.0):
-            ex = side * 0.088
-            ey = 0.005
-            if is_happy:
-                # Crisp arched happy ^ ^ eyes!
-                arc_y = ey + 0.014 - 0.036 * np.cos(np.clip((gx - ex) / 0.056, -1.0, 1.0) * math.pi * 0.5)
-                d_arc = np.abs(gy - arc_y) - 0.014
-                in_x = np.abs(gx - ex) < 0.052
-                _blend(sub_px, _C_EYE_DK, _aa(d_arc, px_scale) * in_x * face_a)
-            elif is_blinking or (is_winking and side > 0.0):
-                wink_curve = (0.024 if (is_winking and side > 0.0) else -0.010) * (
-                    1.0 - np.clip(((gx - ex) / 0.052) ** 2, 0.0, 1.0)
-                )
-                d_line = np.abs(gy - (ey + 0.014 - wink_curve)) - 0.013
-                in_x = np.abs(gx - ex) < 0.050
-                _blend(sub_px, _C_EYE_DK, _aa(d_line, px_scale) * in_x * face_a)
-            else:
-                # Expressive dark anime eyes with cyan iris glint & bright catchlights
-                d_eye = _sd_ellipse(gx, gy, ex, ey, 0.048, 0.058)
-                eye_a = _aa(d_eye, px_scale) * face_a
-                iris_glow = np.clip((gy - (ey - 0.005)) / 0.062, 0.0, 1.0)[..., None]
-                eye_col = _C_EYE_DK * (1.0 - 0.42 * iris_glow) + _C_HAIR_SH * (0.42 * iris_glow)
-                _blend(sub_px, eye_col, eye_a)
-                d_hi1 = np.hypot(gx - (ex - 0.015), gy - (ey - 0.020)) - 0.017
-                d_hi2 = np.hypot(gx - (ex + 0.016), gy - (ey + 0.020)) - 0.009
-                _blend(sub_px, _C_WHITE, _aa(np.minimum(d_hi1, d_hi2), px_scale) * eye_a)
-
-        # -- 5e. Animated Mouth (Open beaming hype smile on drop, smug cat 'ω' otherwise) --
-        my = 0.114
-        if is_happy or snare_env > 0.72:
-            d_mouth_outer = _sd_ellipse(gx, gy, 0.0, my, 0.052, 0.040)
-            mouth_top_cut = _aa(my - 0.014 - gy, px_scale)
-            mouth_a = _aa(d_mouth_outer, px_scale) * (1.0 - mouth_top_cut) * face_a
-            _blend(sub_px, _C_MOUTH_DK, mouth_a)
-            d_tongue = _sd_ellipse(gx, gy, 0.0, my + 0.020, 0.036, 0.020)
-            _blend(sub_px, _C_MOUTH_HI, _aa(d_tongue, px_scale) * mouth_a)
+        if vkey == "stage_orbit":
+            # Non-repeating multi-harmonic front-hemisphere 3D crane flight (strictly forward of speakers!)
+            p = self._orbit_ph
+            ang = 0.56 * math.sin(t * 0.27 + float(p[0])) + 0.40 * math.sin(t * 0.17 + float(p[1]))
+            ang = max(-0.96, min(0.96, ang))
+            rad = 4.82 + 0.38 * math.sin(t * 0.21 + float(p[2])) + 0.18 * math.cos(t * 0.13 + float(p[3]))
+            cy = 2.68 + 0.58 * math.sin(t * 0.31 + float(p[4])) + 0.42 * math.cos(t * 0.19 + float(p[0])) + sh_y
+            cy = max(2.38, min(3.75, cy))
+            pos = (rad * math.sin(ang), cy, 0.45 + rad * math.cos(ang))
+            target = (0.12 * math.sin(t * 0.15 + float(p[1])), 1.54, 0.02)
+            fov = 51.5 + 2.5 * math.sin(t * 0.16 + float(p[2]))
+            roll = -0.024 * math.sin(ang)
+        elif cam_idx == 0:
+            # (a) Front Crowd Hero with smooth procedural dolly/push-in & subtle Dutch tilt
+            sway_x = d_dir * (0.52 * (ease_u - 0.5)) + 0.20 * math.sin(t * 0.42)
+            z_pos = 4.78 - self._shot_push * ease_u + 0.12 * math.cos(t * 0.35)
+            pos = (sway_x, 2.26 + 0.14 * (ease_u - 0.5) + sh_y, z_pos)
+            target = (0.0, 1.58, -0.25)
+            fov = self._shot_fov - 1.5 * self._drop_flash
+            roll = self._shot_dutch + 0.010 * math.sin(t * 0.45)
+        elif cam_idx == 1:
+            # (b) Over-the-Shoulder Booth POV (procedurally left OR right shoulder!)
+            #     Looking past Gemma's navy beret & flowing wavy sky-cyan hair over BOTH decks & crowd!
+            sh_x = side * (1.16 + 0.14 * (ease_u - 0.5))
+            pos = (sh_x, 2.74 + 0.10 * math.cos(t * 0.50) + sh_y * 0.5, -2.02 - 0.12 * ease_u)
+            target = (-side * 0.24, 1.18, 3.25)
+            fov = self._shot_fov
+            roll = self._shot_dutch * 0.6 - side * 0.015
+        elif cam_idx == 2:
+            # (c) Side-Stage Crane Orbit: procedurally varied front-arc sweep (NEVER clips behind speakers!)
+            ang = self._shot_ang0 + d_dir * (0.58 * (ease_u - 0.5))
+            ang = max(-0.92, min(0.92, ang))
+            rad = 4.82 - 0.30 * ease_u
+            cy = self._shot_elev + 0.36 * math.sin(ease_u * math.pi) + sh_y
+            pos = (rad * math.sin(ang), cy, 0.45 + rad * math.cos(ang))
+            target = (0.0, 1.54, 0.04)
+            fov = self._shot_fov
+            roll = self._shot_dutch * 0.7 - 0.018 * math.sin(ang)
+        elif cam_idx == 3:
+            # (d) Close-Up Turntable & DJ: intimate low-angle across left OR right spinning vinyl up at Gemma!
+            ang_drift = 0.16 * (ease_u - 0.5) * d_dir
+            pos = (
+                side * (1.28 + ang_drift),
+                1.72 + 0.08 * ease_u + sh_y * 0.35,
+                1.92 - 0.16 * ease_u,
+            )
+            target = (-side * 0.08, 1.62, -0.02)
+            fov = self._shot_fov
+            roll = side * 0.018 + self._shot_dutch * 0.4
         else:
-            cat_y = my + 0.014 * np.abs(np.sin(np.clip(gx / 0.054, -1.0, 1.0) * math.pi)) - 0.007
-            d_cat = np.abs(gy - cat_y) - 0.011
-            in_mx = np.abs(gx) < 0.052
-            _blend(sub_px, _C_MOUTH_LINE, _aa(d_cat, px_scale) * in_mx * face_a)
+            # (e) High Rafters Laser Aerial: sweeping overhead angle through truss down onto booth & crowd!
+            ang = self._shot_ang0 * 1.1 + d_dir * 0.55 * ease_u
+            pos = (2.75 * math.sin(ang), 5.55 + 0.35 * (0.5 - ease_u) + sh_y * 0.4, 5.05 + 0.55 * math.cos(ang))
+            target = (0.0, 1.05, 1.15)
+            fov = self._shot_fov
+            roll = self._shot_dutch * 0.5 + 0.015 * math.cos(ang)
 
-        # -- 5f. Glossy Cyan Front Bangs & Side-Locks --
-        d_crown = _sd_ellipse(gx, gy, 0.0, -0.145, 0.235, 0.135)
-        bang_notch = _sd_ellipse(gx, gy, -0.01, -0.055, 0.045, 0.055)
-        bang_notch2 = _sd_ellipse(gx, gy, 0.085, -0.055, 0.038, 0.050)
-        d_bangs = np.maximum(d_crown, -np.minimum(bang_notch, bang_notch2))
-        d_lock_l = _sd_capsule(gx, gy, -0.20, -0.06, -0.225 + hair_sway * 0.4, 0.20, 0.045)
-        d_lock_r = _sd_capsule(gx, gy, 0.20, -0.06, 0.225 + hair_sway * 0.4, 0.20, 0.045)
-        d_front_hair = np.minimum(d_bangs, np.minimum(d_lock_l, d_lock_r))
-        front_hair_a = _aa(d_front_hair, px_scale)
-        shine = np.exp(-((gy + 0.135 - 0.02 * np.cos(gx * 8.0)) / 0.032) ** 2)
-        hcol = _C_HAIR * (1.0 - 0.55 * shine)[..., None] + _C_HAIR_HI * (0.55 * shine)[..., None]
-        rim_h = np.clip((np.abs(gx) - 0.16) / 0.10, 0.0, 1.0)[..., None]
-        hcol = np.clip(hcol + pal["rim"] * rim_h * (0.20 + 0.15 * energy), 0.0, 1.0)
-        _blend(sub_px, hcol, front_hair_a)
+        self._cam.update(pos=pos, target=target, up=(0.0, 1.0, 0.0), fov_deg=fov, roll=roll, W=W, H=H)
+        return cam_idx
 
-        # Cute colorful bangs hairpins (left temple)
-        for hx, hy, hcol_pin in (
-            (-0.145, -0.105, _C_PIN_R),
-            (-0.118, -0.118, _C_PIN_Y),
-            (-0.092, -0.125, _C_PIN_B),
-        ):
-            d_hp = _sd_capsule(gx, gy, hx - 0.018, hy - 0.008, hx + 0.018, hy + 0.008, 0.009)
-            _blend(sub_px, hcol_pin, _aa(d_hp, px_scale))
-
-        # -- 5g. Glowing DJ Headphones (Headband + Illuminated LED Earcups) --
-        band_r = np.hypot(gx, (gy + 0.04) * 0.92)
-        d_band = np.abs(band_r - 0.255) - 0.022
-        band_a = _aa(d_band, px_scale) * _aa(gy - 0.02, px_scale)
-        _blend(sub_px, np.array([0.16, 0.19, 0.27], dtype=np.float32), band_a)
-        d_band_hi = np.abs(band_r - 0.268) - 0.008
-        sub_px += _C_ACCENT * (_aa(d_band_hi, px_scale) * _aa(gy - 0.02, px_scale) * (0.45 + 0.45 * kick_env))[..., None]
-
-        for side in (-1.0, 1.0):
-            cup_x = side * 0.242
-            cup_y = 0.015
-            d_cup = _sd_box(gx, gy, cup_x, cup_y, 0.048, 0.074, 0.026)
-            _blend(sub_px, _C_BERET_DK, _aa(d_cup, px_scale))
-            d_led = _sd_ellipse(gx, gy, cup_x + side * 0.012, cup_y, 0.024, 0.048)
-            led_col = _C_ACCENT if side < 0 else _C_ACCENT2
-            led_a = _aa(d_led, px_scale)
-            _blend(sub_px, np.clip(led_col * (0.85 + 0.45 * kick_env), 0.0, 1.0), led_a)
-            cup_glow = np.exp(-((gx - cup_x) ** 2 + (gy - cup_y) ** 2) * 140.0)
-            sub_px += led_col * (cup_glow * (0.28 + 0.35 * kick_env))[..., None]
-
-        # -- 5h. Iconic StasisKit Tilted Dark Beret + 4-Color Google Gem Badge --
-        ca, sa = math.cos(-0.22), math.sin(-0.22)
-        bx = (gx - 0.025) * ca - (gy + 0.235) * sa
-        by = (gx - 0.025) * sa + (gy + 0.235) * ca
-        d_beret = _sd_ellipse(bx, by, 0.0, 0.0, 0.245, 0.105)
-        d_stem = _sd_capsule(bx, by, -0.01, -0.095, 0.015, -0.130, 0.016)
-        d_hat = np.minimum(d_beret, d_stem)
-        _blend(sub_px, _C_OUTLINE, _aa(d_hat - 0.014, px_scale) * 0.90)
-        hat_a = _aa(d_hat, px_scale)
-        hat_hi = np.clip(1.0 - np.hypot(bx + 0.05, by + 0.04) / 0.20, 0.0, 1.0)[..., None]
-        hat_col = _C_BERET * (1.0 - 0.55 * hat_hi) + _C_BERET_HI * (0.55 * hat_hi)
-        _blend(sub_px, hat_col, hat_a)
-
-        # Signature 4-Color Google Gem Pin Cluster right on the beret
-        pin_cx, pin_cy = 0.088, 0.005
-        pin_off = 0.022
-        for px_o, py_o, pcol in (
-            (-pin_off, -pin_off, _C_PIN_R),
-            (pin_off, -pin_off, _C_PIN_B),
-            (-pin_off, pin_off, _C_PIN_Y),
-            (pin_off, pin_off, _C_PIN_G),
-        ):
-            d_gem = _sd_ellipse(bx, by, pin_cx + px_o, pin_cy + py_o, 0.018, 0.018)
-            _blend(sub_px, pcol, _aa(d_gem, px_scale))
-        d_spark = np.hypot(bx - pin_cx, by - pin_cy) - 0.010
-        _blend(sub_px, _C_WHITE, _aa(d_spark, px_scale))
-
-    # ----------------------------------------------------------------------
-    # DJ Booth, Twin Spinning Turntables, Stereo VU Meters & Waveform Strip
-    # ----------------------------------------------------------------------
-    def _draw_dj_booth(
+    # ------------------------------------------------------------------ 5 procedural laser choreographies
+    def _compute_lasers(
         self,
-        px: np.ndarray,
-        xn: np.ndarray,
-        yn: np.ndarray,
-        px_scale: float,
-        aspect: float,
+        pal: dict[str, np.ndarray],
+        stereo_w: float,
+        snare_env: float,
+        fx_env: float,
+        beat_index: int,
+        beat_phase: float,
+        is_drop: bool,
+        is_breakdown: bool,
+    ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]]:
+        """Compute 3D volumetric laser beams across 5 distinct procedural choreography modes!"""
+        t = self.t
+        spread = 0.52 + 0.52 * stereo_w
+        gain = (0.28 if is_breakdown else 0.54) + 0.28 * snare_env + 0.24 * fx_env + 0.20 * self._laser_snap
+        if is_drop:
+            gain += 0.12 + 0.16 * self._strobe_env
+        gain = min(gain, 0.92)
+
+        lmode = _LASER_MODES[self._laser_mode_idx % len(_LASER_MODES)]
+        beams: list[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]] = []
+
+        if lmode == "crisscross_cage":
+            # Intersecting architectural diamond laser cage crossing diagonally across booth & crowd
+            phase = math.sin(t * 1.15 + self._laser_seed * 3.0) * 1.45 * spread
+            for idx, (ox, ck_l, ck_r, tz) in enumerate((
+                (4.10, "laser_l", "laser_r", 4.8),
+                (2.35, "laser_r", "laser_l", 6.8),
+                (0.90, "laser_c", "laser_c", 8.4),
+            )):
+                sw = phase * (1.0 if idx % 2 == 0 else -1.0)
+                for side, ck in ((-1.0, ck_l), (1.0, ck_r)):
+                    orig = np.array([side * ox, 4.44, -1.65], F32)
+                    # Cross cleanly over to the opposite side of the club!
+                    targ = np.array([-side * (ox * 0.72) + sw, 0.0, tz], F32)
+                    beams.append((orig, targ, pal[ck], 0.042, 0.38, gain * 0.44))
+            # Front truss cross-bars completing the cage
+            for side, ck in ((-1.0, "laser_c"), (1.0, "laser_l")):
+                orig = np.array([side * 4.40, 4.82, 2.65], F32)
+                targ = np.array([-side * 2.6 + phase * 0.7, 0.0, 2.2 + 3.2 * (0.5 + 0.5 * math.cos(t * 1.3))], F32)
+                beams.append((orig, targ, pal[ck], 0.045, 0.44, gain * 0.40))
+
+        elif lmode == "tunnel_cones":
+            # Converging rhythmic volumetric tunnel beams pulsing outward radially from stage truss
+            rad_pulse = 1.6 + 2.4 * spread + 0.9 * math.sin(beat_phase * math.tau)
+            for k in range(6):
+                a = (k / 6.0) * math.tau + t * 0.55 + self._laser_seed
+                ox = 2.6 * math.cos(a)
+                orig = np.array([ox, 4.44, -1.65], F32)
+                tx = ox + rad_pulse * math.cos(a)
+                tz = 4.6 + 2.6 * (0.5 + 0.5 * math.sin(a))
+                ck = ("laser_l", "laser_r", "laser_c")[k % 3]
+                beams.append((orig, np.array([tx, 0.0, tz], F32), pal[ck], 0.046, 0.48, gain * 0.44))
+            for side, ck in ((-1.0, "laser_l"), (1.0, "laser_r")):
+                orig = np.array([side * 4.20, 4.80, 2.65], F32)
+                targ = np.array([side * (1.2 + 1.4 * math.sin(t * 1.8)), 0.0, 6.8], F32)
+                beams.append((orig, targ, pal[ck], 0.046, 0.46, gain * 0.38))
+
+        elif lmode == "strobe_chase":
+            # Rapid sequential left-to-right / center-outward chase synced to beat_index & snare hits
+            slots = (-3.8, -2.4, -1.0, +1.0, +2.4, +3.8)
+            active_slot = (beat_index * 2 + int(beat_phase * 2.0)) % len(slots)
+            for idx, ox in enumerate(slots):
+                dist = min(abs(idx - active_slot), len(slots) - abs(idx - active_slot))
+                chase_w = 1.0 if dist == 0 else (0.55 if dist == 1 else 0.22)
+                ang = math.sin(t * 2.1 + idx * 0.9) * 1.8 * spread
+                orig = np.array([ox, 4.44, -1.65], F32)
+                targ = np.array([ox * 1.25 + ang, 0.0, 5.2 + 1.8 * math.cos(t * 1.5 + idx)], F32)
+                ck = ("laser_l", "laser_c", "laser_r")[idx % 3]
+                beams.append((orig, targ, pal[ck], 0.044, 0.42, gain * 0.52 * chase_w))
+            for side, ck in ((-1.0, "laser_r"), (1.0, "laser_l")):
+                orig = np.array([side * 4.25, 4.80, 2.65], F32)
+                targ = np.array([-side * 1.5, 0.0, 6.2], F32)
+                beams.append((orig, targ, pal[ck], 0.046, 0.46, gain * 0.40))
+
+        elif lmode == "liquid_sky":
+            # Wide sweeping horizontal liquid-sky laser sheet slicing right over the cheering crowd!
+            sheet_y = 2.15 + 0.55 * math.sin(t * 1.15)
+            for idx, (ox, ck) in enumerate(((-3.9, "laser_l"), (-1.5, "laser_c"), (+1.5, "laser_c"), (+3.9, "laser_r"))):
+                sw = math.sin(t * (1.2 + 0.3 * idx) + idx) * 2.2 * spread
+                orig = np.array([ox, 4.44, -1.65], F32)
+                targ = np.array([ox * 1.35 + sw, sheet_y, 9.2], F32)
+                beams.append((orig, targ, pal[ck], 0.050, 0.58, gain * 0.42))
+            # Downward crowd anchor beams so the floor still catches vibrant specular pools
+            for side, ck in ((-1.0, "laser_l"), (1.0, "laser_r")):
+                orig = np.array([side * 3.40, 4.80, 2.65], F32)
+                targ = np.array([side * (1.4 + 1.8 * math.sin(t * 1.3)), 0.0, 5.5], F32)
+                beams.append((orig, targ, pal[ck], 0.045, 0.46, gain * 0.44))
+
+        else:
+            # Classic mirrored stereo fan sweeps
+            stage_pairs = (
+                (3.75, 0.44, 1.25, "laser_l", "laser_r", 5.8),
+                (2.05, 0.26, -1.75, "laser_c", "laser_c", 7.4),
+                (0.95, 0.60, 2.25, "laser_r", "laser_l", 8.6),
+            )
+            for idx, (ox, base_a, freq, ck_l, ck_r, reach_z) in enumerate(stage_pairs):
+                sweep = math.sin(t * freq + self._laser_seed * 4.2 + idx * 1.35) * 0.56 * spread
+                snap = self._laser_snap * (0.28 if idx % 2 == 0 else -0.24)
+                az = base_a * spread + sweep + snap
+                pitch_z = reach_z + 2.2 * math.cos(t * (0.9 + 0.35 * idx) + idx)
+                for side, ckey in ((-1.0, ck_l), (1.0, ck_r)):
+                    orig = np.array([side * ox, 4.44, -1.65], F32)
+                    tx = side * ox - side * math.sin(az) * 5.6
+                    tz = -1.65 + max(3.0, pitch_z)
+                    targ = np.array([tx, 0.0, tz], F32)
+                    beams.append((orig, targ, pal[ckey], 0.044, 0.40, gain * 0.44))
+            for side, ckey, ph in ((-1.0, "laser_l", 0.0), (1.0, "laser_r", 1.8)):
+                orig = np.array([side * 4.25, 4.80, 2.65], F32)
+                sw_x = -side * (1.8 + 2.4 * math.sin(t * 1.45 + ph) * spread)
+                sw_z = 5.4 + 2.8 * math.cos(t * 1.15 + ph)
+                targ = np.array([sw_x, 0.0, sw_z], F32)
+                beams.append((orig, targ, pal[ckey], 0.048, 0.48, gain * 0.42))
+
+        # Subtle stage backlight haze shaft BEHIND Gemma (frames silhouette without washing out face!)
+        spot_int = 0.12 + 0.08 * self._drop_flash + 0.09 * self._strobe_env
+        beams.append(
+            (
+                np.array([0.0, 4.46, -1.70], F32),
+                np.array([0.0, 0.45, -1.15], F32),
+                pal["rim"],
+                0.20,
+                1.30,
+                spot_int,
+            )
+        )
+
+        # Extra drop strobe laser fan burst sweeping outward over crowd
+        if self._strobe_env > 0.12:
+            for k in (-2, -1, 1, 2):
+                orig = np.array([k * 1.25, 4.46, -1.65], F32)
+                targ = np.array([k * 3.0 + math.sin(t * 7.0 + k) * 1.1, 0.2, 7.6], F32)
+                beams.append((orig, targ, pal["strobe"], 0.032, 0.30, self._strobe_env * 0.25))
+
+        return beams
+
+    # ------------------------------------------------------------------ sky & reflective dancefloor
+    def _render_backdrop_and_floor(
+        self,
+        fb: FrameBuffer3D,
+        pal: dict[str, np.ndarray],
+        vkey: str,
+        beams: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]],
+        *,
+        sub_env: float,
+        kick_env: float,
+        pad_env: float,
+        energy: float,
+        eq_avg: float,
+    ) -> None:
+        """Analytic club ceiling/sky dome + reflective 3D neon dancefloor grid & laser pools."""
+        cam = self._cam
+        rx, ry, rz = cam.ray_dirs()
+
+        up_t = np.clip((ry + F32(0.18)) / F32(0.95), F32(0.0), F32(1.0))[..., None]
+        sky = pal["sky_bot"] * (F32(1.0) - up_t) + pal["sky_top"] * up_t
+
+        stage_dir = normalize3(np.array([0.0, 0.16, -1.0], F32))
+        s_dot = np.clip(rx * stage_dir[0] + ry * stage_dir[1] + rz * stage_dir[2], F32(0.0), F32(1.0))
+        haze_w = np.power(s_dot, F32(3.5)) * F32(0.22 + 0.26 * pad_env + 0.16 * energy)
+        sky += pal["haze"] * haze_w[..., None]
+
+        if vkey == "sunset_fest":
+            hor = np.exp(-np.square((ry - F32(0.06)) * F32(5.2)))
+            sky += pal["haze"] * (hor * F32(0.30 + 0.18 * pad_env))[..., None]
+        elif vkey == "cyberpunk":
+            c_wash = np.exp(-np.square((ry - F32(0.03)) * F32(6.5))) * F32(0.12 + 0.08 * pad_env)
+            sky += pal["booth_trim"] * c_wash[..., None]
+
+        if self._strobe_env > 0.04:
+            sky += pal["strobe"] * F32(self._strobe_env * 0.05)
+
+        fb.rgb[:] = sky
+        fb.zbuf.fill(F32(1e6))
+        fb.matbuf.fill(U8(MAT_SKY))
+
+        if float(cam.pos[1]) <= 0.02:
+            return
+        down = ry < F32(-1e-4)
+        if not down.any():
+            return
+
+        ray_fwd = rx * cam.fwd[0] + ry * cam.fwd[1] + rz * cam.fwd[2]
+        t_ray = np.where(down, -cam.pos[1] / np.minimum(ry, F32(-1e-4)), F32(1e9))
+        zc = t_ray * ray_fwd
+        hit = down & (zc > F32(cam.near)) & (t_ray < F32(46.0))
+        if not hit.any():
+            return
+
+        hy, hx = np.nonzero(hit)
+        tr = t_ray[hy, hx]
+        zv = zc[hy, hx]
+        wx = cam.pos[0] + rx[hy, hx] * tr
+        wz = cam.pos[2] + rz[hy, hx] * tr
+
+        dist_fade = np.exp(-np.square(tr * F32(0.052)))
+        col = np.broadcast_to(pal["floor_base"].reshape(1, 3), (len(tr), 3)).copy()
+
+        tile = ((np.floor(wx * F32(0.85)).astype(I32) + np.floor(wz * F32(0.85)).astype(I32)) & 1).astype(F32)
+        col *= (F32(0.86) + F32(0.26) * tile)[:, None]
+
+        cell = F32(1.25)
+        gx = np.abs(((wx / cell + F32(0.5)) % F32(1.0)) - F32(0.5))
+        gz = np.abs(((wz / cell + F32(0.5)) % F32(1.0)) - F32(0.5))
+        lw = np.minimum(F32(0.022) + tr * F32(0.0028), F32(0.14))
+        grid_line = np.maximum(
+            np.clip(F32(1.0) - gx / lw, F32(0.0), F32(1.0)),
+            np.clip(F32(1.0) - gz / lw, F32(0.0), F32(1.0)),
+        )
+        grid_str = (F32(0.24) + F32(0.24) * sub_env + F32(0.14) * pad_env) * dist_fade * np.exp(-tr * F32(0.04))
+        col += pal["grid"] * (grid_line * grid_str)[:, None]
+
+        d_booth2 = (wx * F32(0.45)) ** 2 + ((wz - F32(2.6)) * F32(0.32)) ** 2
+        booth_pool = np.exp(-d_booth2 * F32(1.1)) * F32(0.24 + 0.24 * kick_env + 0.16 * energy)
+        side_blend = np.clip((wx + F32(2.6)) / F32(5.2), F32(0.0), F32(1.0))[:, None]
+        b_col = pal["booth_trim"] * (F32(1.0) - side_blend) + pal["booth_trim2"] * side_blend
+        col += b_col * booth_pool[:, None]
+
+        d_eq2 = (wx * F32(0.22)) ** 2 + ((wz - F32(4.2)) * F32(0.18)) ** 2
+        col += pal["eq_mid"] * (np.exp(-d_eq2) * F32(0.14 + 0.18 * eq_avg))[:, None]
+
+        for _, targ, lcol, _, r_end, lint in beams[:8]:
+            if float(targ[1]) <= 0.15 and lint > 0.08:
+                dx_l = wx - targ[0]
+                dz_l = wz - targ[2]
+                r2_l = (dx_l * dx_l + dz_l * dz_l) / F32(max(r_end * r_end * 2.4, 0.35))
+                spot = np.exp(-r2_l) * F32(lint * 0.38)
+                col += lcol * spot[:, None]
+
+        stage_dx = np.maximum(np.abs(wx) - F32(4.7), F32(0.0))
+        stage_dz = np.maximum(np.maximum(F32(-3.5) - wz, wz - F32(1.98)), F32(0.0))
+        stage_dist = np.hypot(stage_dx, stage_dz)
+        ao = F32(0.32) + F32(0.68) * np.clip(stage_dist / F32(0.95), F32(0.0), F32(1.0))
+        col *= ao[:, None]
+
+        col = col * dist_fade[:, None] + pal["sky_bot"] * (F32(1.0) - dist_fade)[:, None]
+
+        fb.rgb[hy, hx] = col
+        fb.zbuf[hy, hx] = zv
+        bright_spot = (grid_line * grid_str > F32(0.28)) | (booth_pool > F32(0.36))
+        fb.matbuf[hy, hx] = np.where(bright_spot, U8(MAT_GLOW), U8(MAT_ROAD))
+
+    # ------------------------------------------------------------------ 3D EQ wall bricks
+    def _render_eq_wall(
+        self,
+        fb: FrameBuffer3D,
+        pal: dict[str, np.ndarray],
+        fft_bands: np.ndarray,
+        fft_peaks: np.ndarray,
+        energy: float,
+        light_dir: np.ndarray,
+    ) -> None:
+        """Render towering curved 16-band 3D segmented LED EQ bricks + peak-hold caps."""
+        eq_v, eq_t, band_t, seg_t, frac_t, dim_t = _EQ_BANK
+
+        b_vals = np.clip(fft_bands * F32(0.86 + 0.22 * energy), F32(0.05), F32(1.0))
+        p_vals = np.clip(np.maximum(fft_peaks, b_vals), F32(0.05), F32(1.0))
+        n_lit = np.clip(np.ceil(b_vals * F32(_EQ_SEGMENTS)).astype(I32), 1, _EQ_SEGMENTS)
+        peak_k = np.clip((p_vals * F32(_EQ_SEGMENTS - 0.01)).astype(I32), 0, _EQ_SEGMENTS - 1)
+
+        is_lit = seg_t < n_lit[band_t]
+        is_peak = (seg_t == peak_k[band_t]) & (p_vals[band_t] > F32(0.10))
+        active = is_lit | is_peak
+        if not np.any(active):
+            return
+
+        sel = np.flatnonzero(active)
+        tris_s = eq_t[sel]
+        fr = frac_t[sel]
+        dm = dim_t[sel]
+        pk = is_peak[sel]
+
+        t_lo = np.clip(fr * F32(2.0), F32(0.0), F32(1.0))[:, None]
+        t_hi = np.clip((fr - F32(0.5)) * F32(2.0), F32(0.0), F32(1.0))[:, None]
+        bar_col = np.where(
+            fr[:, None] < F32(0.5),
+            pal["eq_lo"] * (F32(1.0) - t_lo) + pal["eq_mid"] * t_lo,
+            pal["eq_mid"] * (F32(1.0) - t_hi) + pal["eq_hi"] * t_hi,
+        )
+        gain = (F32(0.58 + 0.16 * energy) * dm)[:, None]
+        em = np.where(pk[:, None], pal["eq_peak"] * (F32(0.82) * dm)[:, None], bar_col * gain)
+        alb = bar_col * F32(0.18)
+
+        rasterize_triangles(
+            fb,
+            self._cam,
+            eq_v,
+            tris_s,
+            alb,
+            mat_ids=MAT_GLOW,
+            light_dir=light_dir,
+            light_col=np.array([0.25, 0.25, 0.30], F32),
+            amb_sky=np.array([0.08, 0.08, 0.12], F32),
+            amb_gnd=np.array([0.04, 0.04, 0.06], F32),
+            point_lights=(),
+            emissive=em,
+            cull_back=True,
+            spec_strength=0.05,
+        )
+
+    # ------------------------------------------------------------------ analytic 3D decks & mixer
+    def _plane_bbox(self, x0: float, x1: float, y: float, z0: float, z1: float):
+        corners = np.array(
+            [[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]],
+            dtype=F32,
+        )
+        sx, sy, _, valid = self._cam.project(corners)
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            return (0, self._cam.W - 1, 0, self._cam.H - 1)
+        px0 = max(0, int(math.floor(float(np.min(sx)))) - 2)
+        px1 = min(self._cam.W - 1, int(math.ceil(float(np.max(sx)))) + 2)
+        py0 = max(0, int(math.floor(float(np.min(sy)))) - 2)
+        py1 = min(self._cam.H - 1, int(math.ceil(float(np.max(sy)))) + 2)
+        if px1 < px0 or py1 < py0:
+            return None
+        return (px0, px1, py0, py1)
+
+    def _render_decks_and_mixer(
+        self,
+        fb: FrameBuffer3D,
         pal: dict[str, np.ndarray],
         *,
         l_rms: float,
@@ -862,151 +1435,416 @@ class RaveScene(Scene):
         sub_env: float,
         energy: float,
         waveform: np.ndarray,
+        light_dir: np.ndarray,
+        point_lights,
     ) -> None:
-        booth_hw = min(aspect * 0.72, 0.96)
-        top_y = 0.22
-        mid_y = 0.46
-        bot_y = 0.68
+        """Render analytic 3D spinning vinyl turntables, chrome tonearms, live VU mixer & front waveform."""
+        cam = self._cam
+        if float(cam.pos[1]) > _DECK_Y + 0.01:
+            ux, uy, uz = cam.unnorm_rays()
 
-        # Perspective trapezoid top surface (narrower at back, wider at front edge)
-        t_persp = np.clip((yn - top_y) / (mid_y - top_y), 0.0, 1.0)
-        half_w_at_y = booth_hw * (0.86 + 0.14 * t_persp)
-        in_top = (yn >= top_y) & (yn <= mid_y) & (np.abs(xn) <= half_w_at_y)
-        in_front = (yn > mid_y) & (yn <= bot_y) & (np.abs(xn) <= booth_hw)
+            r_vinyl = F32(0.37)
+            for side, label_col, trim_col in (
+                (-1.0, GEMMA["accent"], pal["booth_trim"]),
+                (1.0, GEMMA["accent2"], pal["booth_trim2"]),
+            ):
+                dcx = side * _DECK_X
+                dcz = _DECK_Z
+                bbox = self._plane_bbox(dcx - 0.44, dcx + 0.44, _DECK_Y, dcz - 0.44, dcz + 0.44)
+                if bbox is not None:
+                    px0, px1, py0, py1 = bbox
+                    dx = ux[py0 : py1 + 1, px0 : px1 + 1]
+                    dy = uy[py0 : py1 + 1, px0 : px1 + 1]
+                    dz = uz[py0 : py1 + 1, px0 : px1 + 1]
 
-        # Brushed dark metal console top
-        top_col = np.array([0.07, 0.08, 0.13], dtype=np.float32) + np.array([0.05, 0.06, 0.10], dtype=np.float32) * (1.0 - t_persp)[..., None]
-        _blend(px, top_col, in_top.astype(np.float32))
+                    down = dy < F32(-1e-4)
+                    t = np.where(down, (F32(_DECK_Y) - cam.pos[1]) / np.minimum(dy, F32(-1e-4)), F32(1e9))
+                    z_sub = fb.zbuf[py0 : py1 + 1, px0 : px1 + 1]
+                    wx = cam.pos[0] + t * dx
+                    wz = cam.pos[2] + t * dz
+                    vx = (wx - F32(dcx)) / r_vinyl
+                    vz = (wz - F32(dcz)) / r_vinyl
+                    vr = np.hypot(vx, vz)
 
-        # Front DJ booth facade
-        front_t = np.clip((yn - mid_y) / (bot_y - mid_y), 0.0, 1.0)[..., None]
-        front_col = np.array([0.05, 0.055, 0.095], dtype=np.float32) * (1.0 - 0.4 * front_t)
-        _blend(px, front_col, in_front.astype(np.float32))
+                    hit = down & (t > F32(cam.near)) & (t < z_sub + F32(0.02)) & (vr <= F32(1.13))
+                    if hit.any():
+                        hy, hx = np.nonzero(hit)
+                        vr_h = vr[hy, hx]
+                        vang = np.arctan2(vz[hy, hx], vx[hy, hx])
+                        tv = t[hy, hx]
 
-        # Glowing neon console trim strips along front lip & bottom edge
-        for ty, tcol, strength in (
-            (mid_y, pal["booth_trim"], 0.85 + 0.35 * kick_env),
-            (bot_y - 0.01, pal["booth_trim2"], 0.55 + 0.35 * sub_env),
-        ):
-            in_x = np.abs(xn) <= booth_hw
-            lip = np.exp(-((yn - ty) / 0.015) ** 2) * in_x
-            px += tcol * (lip * strength)[..., None]
+                        col = np.broadcast_to(np.array([0.16, 0.18, 0.25], F32).reshape(1, 3), (len(tv), 3)).copy()
+                        mat = np.full(len(tv), U8(MAT_METAL), U8)
 
-        # -- Twin Spinning Vinyl Decks (Deck A left, Deck B right) --
-        deck_dx = booth_hw * 0.52
-        deck_y = 0.34
-        rx = min(0.27, booth_hw * 0.30)
-        ry = 0.102
+                        in_v = vr_h <= F32(1.02)
+                        if in_v.any():
+                            vrv = vr_h[in_v]
+                            vav = vang[in_v]
+                            grooves = F32(0.5) + F32(0.5) * np.sin(vrv * F32(44.0))
+                            sheen = np.power(np.maximum(F32(0.0), np.cos(F32(2.0) * (vav - F32(0.62)))), F32(3.0))
+                            vcol = (
+                                np.array([0.04, 0.045, 0.075], F32)
+                                + np.array([0.06, 0.07, 0.11], F32) * grooves[:, None]
+                                + trim_col * (F32(0.38) * sheen * np.clip(vrv, F32(0.25), F32(1.0)))[:, None]
+                            )
+                            col[in_v] = vcol
 
-        for side, label_col, trim_col in (
-            (-1.0, _C_ACCENT, pal["booth_trim"]),
-            (1.0, _C_ACCENT2, pal["booth_trim2"]),
-        ):
-            dcx = side * deck_dx
-            # Platter base bevel
-            d_platter = _sd_ellipse(xn, yn, dcx, deck_y, rx * 1.07, ry * 1.08)
-            _blend(px, np.array([0.16, 0.18, 0.25], dtype=np.float32), _aa(d_platter, px_scale))
+                        rot_ang = vang - F32(self._vinyl_angle * (1.0 if side < 0 else -0.94))
+                        strobe_ring = np.exp(-np.square((vr_h - F32(0.99)) / F32(0.07)))
+                        dots = np.power(np.maximum(F32(0.0), np.cos(rot_ang * F32(14.0))), F32(6.0))
+                        st_amt = strobe_ring * dots * F32(0.82)
+                        col += _C_WHITE * st_amt[:, None]
 
-            # Vinyl disc
-            vx = (xn - dcx) / max(rx, 1e-4)
-            vy = (yn - deck_y) / max(ry, 1e-4)
-            vr = np.hypot(vx, vy)
-            vang = np.arctan2(vy, vx)
-            in_vinyl = _aa((vr - 1.0) * ry, px_scale)
+                        cue_ang = ((rot_ang + F32(math.pi)) % F32(math.tau)) - F32(math.pi)
+                        cue = (np.abs(cue_ang) < F32(0.13)) & (vr_h > F32(0.35)) & (vr_h < F32(0.90))
+                        if cue.any():
+                            col[cue] = col[cue] * F32(0.2) + _C_WHITE * F32(0.95)
+                            mat[cue] = U8(MAT_GLOW)
 
-            # Rotating vinyl grooves + specular anisotropic vinyl sheen
-            grooves = 0.5 + 0.5 * np.sin(vr * 36.0)
-            sheen = np.maximum(0.0, np.cos(2.0 * (vang - 0.65))) ** 3
-            vinyl_col = (
-                np.array([0.04, 0.045, 0.07], dtype=np.float32)
-                + np.array([0.06, 0.07, 0.11], dtype=np.float32) * grooves[..., None]
-                + trim_col * (0.28 * sheen * np.clip(vr, 0.25, 1.0))[..., None]
-            )
-            _blend(px, vinyl_col, in_vinyl)
+                        in_lbl = vr_h <= F32(0.35)
+                        if in_lbl.any():
+                            notch = (np.abs(cue_ang[in_lbl]) < F32(0.22)) & (vr_h[in_lbl] > F32(0.14))
+                            col[in_lbl] = np.where(notch[:, None], _C_WHITE * F32(0.90), label_col * F32(0.92))
+                            mat[in_lbl] = U8(MAT_GLOW)
+                        in_sp = vr_h <= F32(0.09)
+                        if in_sp.any():
+                            col[in_sp] = _C_WHITE * F32(0.95)
+                            mat[in_sp] = U8(MAT_GLOW)
 
-            # Rotating white strobe-dot ring around outer platter edge!
-            rot_ang = vang - self._vinyl_angle * (1.0 if side < 0 else -0.92)
-            strobe_ring = np.exp(-((vr - 0.94) / 0.065) ** 2)
-            dots = np.maximum(0.0, np.cos(rot_ang * 12.0)) ** 6
-            px += _C_WHITE * (strobe_ring * dots * 0.85 * in_vinyl)[..., None]
+                        rim_glow = np.exp(-np.square((vr_h - F32(1.07)) / F32(0.055))) * F32(0.38 + 0.28 * kick_env)
+                        col += trim_col * rim_glow[:, None]
+                        mat = np.where((st_amt > F32(0.35)) | (rim_glow > F32(0.32)), U8(MAT_GLOW), mat)
 
-            # Bright spinning scratch cue marker line on the vinyl
-            cue_ang = ((rot_ang + math.pi) % math.tau) - math.pi
-            cue_line = (np.abs(cue_ang) < 0.11) & (vr > 0.34) & (vr < 0.88)
-            px += _C_WHITE * (cue_line.astype(np.float32) * 0.85)[..., None]
+                        gy, gx = hy + py0, hx + px0
+                        fb.rgb[gy, gx] = col
+                        fb.zbuf[gy, gx] = tv
+                        fb.matbuf[gy, gx] = mat
 
-            # Center record label + spindle
-            label_a = _aa((vr - 0.34) * ry, px_scale)
-            _blend(px, label_col, label_a)
-            spindle_a = _aa((vr - 0.08) * ry, px_scale)
-            _blend(px, _C_WHITE, spindle_a)
+                piv = np.array([dcx + side * 0.39, _DECK_Y + 0.055, dcz - 0.31], F32)
+                mid = np.array([dcx + side * 0.35, _DECK_Y + 0.050, dcz - 0.06], F32)
+                tip = np.array([dcx + side * 0.21, _DECK_Y + 0.018, dcz + 0.12], F32)
+                draw_capsule_3d(fb, cam, piv, mid, 0.018, _C_CHROME, r1=0.014,
+                                mat_id=MAT_METAL, light_dir=light_dir, point_lights=point_lights, spec=0.65)
+                draw_capsule_3d(fb, cam, mid, tip, 0.014, _C_CHROME, r1=0.012,
+                                mat_id=MAT_METAL, light_dir=light_dir, point_lights=point_lights, spec=0.65)
+                sx, sy, dz_s, ok = cam.project(tip)
+                if bool(ok):
+                    fb.get_stamper().soft_splat(
+                        fb, sx, sy, dz_s, max(1.0, float(cam.pixel_radius(0.045, dz_s))), trim_col * F32(0.75),
+                        additive=True, mat_id=MAT_GLOW,
+                    )
 
-            # Metallic tonearm resting from back-outer corner onto vinyl
-            arm_x0 = dcx + side * rx * 0.95
-            arm_y0 = deck_y - ry * 0.85
-            arm_x1 = dcx + side * rx * 0.42
-            arm_y1 = deck_y + ry * 0.18
-            d_arm = _sd_capsule(xn, yn, arm_x0, arm_y0, arm_x1, arm_y1, 0.010)
-            _blend(px, np.array([0.78, 0.82, 0.90], dtype=np.float32), _aa(d_arm, px_scale))
+            # Center 3D DJ Mixer Faceplate
+            mx_y = _DECK_Y + 0.005
+            mbbox = self._plane_bbox(-0.34, 0.34, mx_y, _DECK_Z - 0.38, _DECK_Z + 0.38)
+            if mbbox is not None:
+                px0, px1, py0, py1 = mbbox
+                dx = ux[py0 : py1 + 1, px0 : px1 + 1]
+                dy = uy[py0 : py1 + 1, px0 : px1 + 1]
+                dz = uz[py0 : py1 + 1, px0 : px1 + 1]
+                down = dy < F32(-1e-4)
+                t = np.where(down, (F32(mx_y) - cam.pos[1]) / np.minimum(dy, F32(-1e-4)), F32(1e9))
+                z_sub = fb.zbuf[py0 : py1 + 1, px0 : px1 + 1]
+                wx = cam.pos[0] + t * dx
+                wz = cam.pos[2] + t * dz
+                lu = wx / F32(0.34)
+                lv = (wz - F32(_DECK_Z)) / F32(0.38)
+                hit = down & (t > F32(cam.near)) & (t < z_sub + F32(0.025)) & (np.abs(lu) <= F32(1.0)) & (np.abs(lv) <= F32(1.0))
+                if hit.any():
+                    hy, hx = np.nonzero(hit)
+                    uh = lu[hy, hx]
+                    vh = lv[hy, hx]
+                    tv = t[hy, hx]
+                    col = np.broadcast_to(np.array([0.075, 0.085, 0.14], F32).reshape(1, 3), (len(tv), 3)).copy()
+                    mat = np.full(len(tv), U8(MAT_METAL), U8)
 
-        # -- Center DJ Mixer: Stereo VU Meters & Crossfader --
-        mix_hw = booth_hw * 0.18
-        d_mix = _sd_box(xn, yn, 0.0, deck_y, mix_hw, 0.105, 0.015)
-        _blend(px, np.array([0.09, 0.10, 0.16], dtype=np.float32), _aa(d_mix, px_scale))
+                    border = (np.abs(uh) > F32(0.92)) | (np.abs(vh) > F32(0.92))
+                    col[border] += pal["booth_trim"] * F32(0.24)
 
-        # L & R vertical glowing VU meter bars (green -> yellow -> hot red)
-        vu_top = deck_y - 0.092
-        vu_bot = deck_y + 0.055
-        for side, level in ((-1.0, l_rms), (1.0, r_rms)):
-            vx0 = side * mix_hw * 0.36
-            in_vu = (np.abs(xn - vx0) < mix_hw * 0.17) & (yn >= vu_top) & (yn <= vu_bot)
-            if np.any(in_vu):
-                v_prog = np.clip((vu_bot - yn) / (vu_bot - vu_top), 0.0, 1.0)
-                seg = ((v_prog * 7.0) % 1.0) > 0.18
-                lit = in_vu & seg & (v_prog <= min(1.0, level * 1.45 + 0.18))
-                vu_col = np.where(
-                    v_prog[..., None] < 0.55,
-                    np.array([0.15, 0.98, 0.45], dtype=np.float32),
-                    np.where(
-                        v_prog[..., None] < 0.82,
-                        np.array([1.0, 0.84, 0.15], dtype=np.float32),
-                        np.array([1.0, 0.20, 0.32], dtype=np.float32),
-                    ),
-                )
-                px += vu_col * (lit.astype(np.float32) * 0.95)[..., None]
+                    in_vu_v = (vh >= F32(-0.78)) & (vh <= F32(0.36))
+                    v_prog = np.clip((F32(0.36) - vh) / F32(1.14), F32(0.0), F32(1.0))
+                    seg = ((v_prog * F32(8.0)) % F32(1.0)) > F32(0.18)
+                    for side_u, level in ((-0.22, l_rms), (+0.22, r_rms)):
+                        in_bar = in_vu_v & (np.abs(uh - F32(side_u)) < F32(0.14))
+                        lit = in_bar & seg & (v_prog <= F32(min(1.0, level * 1.48 + 0.16)))
+                        dim = in_bar & seg & (~lit)
+                        if dim.any():
+                            col[dim] = np.array([0.035, 0.05, 0.07], F32)
+                        if lit.any():
+                            vp = v_prog[lit][:, None]
+                            vc = np.where(vp < F32(0.55), _C_VU_G, np.where(vp < F32(0.82), _C_VU_Y, _C_VU_R))
+                            col[lit] = vc * F32(0.96)
+                            mat[lit] = U8(MAT_GLOW)
 
-        # Crossfader slot & animated fader knob
-        cf_y = deck_y + 0.076
-        d_slot = _sd_box(xn, yn, 0.0, cf_y, mix_hw * 0.65, 0.008, 0.003)
-        _blend(px, np.array([0.02, 0.02, 0.04], dtype=np.float32), _aa(d_slot, px_scale))
-        knob_x = self._hand_fader * mix_hw * 0.52
-        d_knob = _sd_box(xn, yn, knob_x, cf_y, 0.018, 0.018, 0.005)
-        _blend(px, _C_WHITE, _aa(d_knob, px_scale))
+                    for side_u, kcol in ((-0.68, pal["booth_trim"]), (+0.68, pal["booth_trim2"])):
+                        for kv in (-0.58, -0.22, +0.14):
+                            kd = np.hypot(uh - F32(side_u), (vh - F32(kv)) * F32(1.1))
+                            k_ring = (kd > F32(0.09)) & (kd < F32(0.16))
+                            k_in = kd <= F32(0.09)
+                            col[k_in] = np.array([0.14, 0.16, 0.22], F32)
+                            if k_ring.any():
+                                col[k_ring] = kcol * F32(0.68 + 0.25 * energy)
+                                mat[k_ring] = U8(MAT_GLOW)
 
-        # -- Front Booth Live Oscilloscope Waveform Strip --
-        wf_cy = 0.57
-        wf_amp = 0.075 * (0.7 + 0.5 * energy)
-        in_wf = (yn >= mid_y + 0.02) & (yn <= bot_y - 0.02) & (np.abs(xn) <= booth_hw * 0.88)
-        if np.any(in_wf):
-            u_wf = np.clip((xn + booth_hw * 0.88) / max(2.0 * booth_hw * 0.88, 1e-4), 0.0, 0.999)
-            w_idx = (u_wf * (len(waveform) - 1)).astype(np.int32)
-            w_val = waveform[w_idx]
-            d_wf = np.abs(yn - (wf_cy - w_val * wf_amp))
-            wf_line = np.exp(-((d_wf / 0.015) ** 2)) * in_wf
-            wf_glow = np.exp(-((d_wf / 0.045) ** 2)) * in_wf * 0.35
-            wf_col = pal["booth_trim"] * (1.0 - u_wf[..., None]) + pal["booth_trim2"] * u_wf[..., None]
-            px += wf_col * (wf_line * 0.95 + wf_glow)[..., None]
+                    cf_v = F32(0.68)
+                    slot = (np.abs(uh) < F32(0.72)) & (np.abs(vh - cf_v) < F32(0.07))
+                    col[slot] = np.array([0.02, 0.02, 0.04], F32)
+                    knob_u = F32(self._hand_fader * 0.56)
+                    knob = (np.abs(uh - knob_u) < F32(0.11)) & (np.abs(vh - cf_v) < F32(0.16))
+                    if knob.any():
+                        col[knob] = _C_WHITE * F32(0.96)
+                        mat[knob] = U8(MAT_GLOW)
 
-    # ----------------------------------------------------------------------
-    # Foreground Silhouette Rave Crowd Bouncing on Beat with Raised Hands
-    # ----------------------------------------------------------------------
-    def _draw_crowd(
+                    gy, gx = hy + py0, hx + px0
+                    fb.rgb[gy, gx] = col
+                    fb.zbuf[gy, gx] = tv
+                    fb.matbuf[gy, gx] = mat
+
+        # Front Booth Live 3D Oscilloscope Waveform Panel & Crisp Neon Console Trims
+        trim_a = np.array(
+            [
+                [-1.58, _BOOTH_TOP_Y, 1.06],
+                [-1.44, _STAGE_Y + 0.03, 1.00],
+                [-1.58, _BOOTH_TOP_Y, 0.06],
+                [-1.58, _BOOTH_TOP_Y, 0.06],
+                [+1.58, _BOOTH_TOP_Y, 0.06],
+                [-4.65, _STAGE_Y, 1.66],
+                [-4.25, 0.22, 1.96],
+            ],
+            dtype=F32,
+        )
+        trim_b = np.array(
+            [
+                [+1.58, _BOOTH_TOP_Y, 1.06],
+                [+1.44, _STAGE_Y + 0.03, 1.00],
+                [+1.58, _BOOTH_TOP_Y, 0.06],
+                [-1.58, _BOOTH_TOP_Y, 1.06],
+                [+1.58, _BOOTH_TOP_Y, 1.06],
+                [+4.65, _STAGE_Y, 1.66],
+                [+4.25, 0.22, 1.96],
+            ],
+            dtype=F32,
+        )
+        k_pulse = F32(0.58 + 0.30 * kick_env)
+        s_pulse = F32(0.48 + 0.30 * sub_env)
+        trim_c = np.stack(
+            [
+                pal["booth_trim"] * k_pulse,
+                pal["booth_trim2"] * s_pulse,
+                pal["booth_trim"] * F32(0.54 + 0.20 * kick_env),
+                pal["booth_trim"] * F32(0.52),
+                pal["booth_trim2"] * F32(0.52),
+                pal["booth_trim"] * F32(0.48 + 0.24 * sub_env),
+                pal["booth_trim2"] * F32(0.42 + 0.24 * sub_env),
+            ],
+            axis=0,
+        )
+        draw_line_3d(fb, cam, trim_a, trim_b, trim_c, width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.45)
+
+        if float(cam.pos[2]) > 0.98:
+            n_wf = 32
+            idx_wf = np.linspace(0, len(waveform) - 1, n_wf).astype(I32)
+            wf_vals = np.clip(waveform[idx_wf], F32(-1.0), F32(1.0))
+            wx_wf = np.linspace(-1.32, 1.32, n_wf, dtype=F32)
+            wy_wf = F32(0.85) + wf_vals * F32(0.20 * (0.76 + 0.44 * energy))
+            wz_wf = np.full(n_wf, F32(1.085), F32)
+            pts_wf = np.stack((wx_wf, wy_wf, wz_wf), axis=-1)
+            u_seg = np.linspace(0.0, 1.0, n_wf - 1, dtype=F32)[:, None]
+            wf_col = (pal["booth_trim"] * (F32(1.0) - u_seg) + pal["booth_trim2"] * u_seg) * F32(0.82 + 0.22 * kick_env)
+            draw_line_3d(fb, cam, pts_wf[:-1], pts_wf[1:], wf_col, width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.38)
+
+    # ------------------------------------------------------------------ 3D speakers & shockwaves
+    def _render_speakers_and_shockwaves(
         self,
-        px: np.ndarray,
-        xn: np.ndarray,
-        yn: np.ndarray,
-        px_scale: float,
-        aspect: float,
+        fb: FrameBuffer3D,
+        pal: dict[str, np.ndarray],
+        *,
+        sub_env: float,
+        kick_env: float,
+        light_dir: np.ndarray,
+        point_lights,
+    ) -> None:
+        """Render glowing speaker trims, physically flexing 3D woofer cones & kick shockwaves."""
+        cam = self._cam
+        flex_scale = 1.0 + 0.13 * sub_env + 0.13 * kick_env
+        pump_z = 0.06 * sub_env + 0.10 * kick_env
+
+        trim_a, trim_b, trim_c = [], [], []
+        for sx, sy, sz, syaw, side in _SPK_SPECS:
+            R = _rot_y_mat(syaw)
+            tcol = pal["booth_trim"] if side < 0 else pal["booth_trim2"]
+            tcol_p = tcol * F32(0.56 + 0.36 * sub_env)
+            base_c = np.array([sx, sy, sz], F32)
+
+            for lx in (-0.63, +0.63):
+                trim_a.append(base_c + _rot_y_vec(lx, 0.04, 0.535, syaw))
+                trim_b.append(base_c + _rot_y_vec(lx, 2.52, 0.535, syaw))
+                trim_c.append(tcol_p)
+            trim_a.append(base_c + _rot_y_vec(-0.60, 1.38, 0.535, syaw))
+            trim_b.append(base_c + _rot_y_vec(+0.60, 1.38, 0.535, syaw))
+            trim_c.append(tcol_p)
+
+            for wy, base_r, hz_off in ((0.68, 0.45, 0.525), (1.96, 0.37, 0.465)):
+                r_cone = base_r * flex_scale
+                ring_c = base_c + _rot_y_vec(0.0, wy, hz_off + pump_z * 0.45, syaw)
+                draw_ellipsoid_3d(
+                    fb, cam, ring_c, (r_cone * 1.04, r_cone * 1.04, 0.06), tcol * F32(0.82), rot=R,
+                    mat_id=MAT_GLOW, light_dir=light_dir, point_lights=point_lights,
+                    emissive=0.40 + 0.35 * kick_env, spec=0.18,
+                )
+                dish_c = base_c + _rot_y_vec(0.0, wy, hz_off + 0.03 + pump_z * 0.70, syaw)
+                draw_ellipsoid_3d(
+                    fb, cam, dish_c, (r_cone * 0.88, r_cone * 0.88, 0.07), np.array([0.05, 0.06, 0.10], F32), rot=R,
+                    mat_id=MAT_METAL, light_dir=light_dir, point_lights=point_lights, spec=0.25,
+                )
+                cap_c = base_c + _rot_y_vec(0.0, wy, hz_off + 0.08 + pump_z * 1.15, syaw)
+                draw_ellipsoid_3d(
+                    fb, cam, cap_c, (r_cone * 0.34, r_cone * 0.34, 0.10), np.array([0.22, 0.26, 0.36], F32), rot=R,
+                    mat_id=MAT_METAL, light_dir=light_dir, point_lights=point_lights, spec=0.55,
+                )
+
+            if self._shock_phase < 1.25:
+                sh_r = 0.42 + self._shock_phase * 1.38
+                sh_z = 0.62 + self._shock_phase * 1.55
+                fade = max(0.0, 1.0 - self._shock_phase / 1.25) * (0.42 + 0.45 * sub_env)
+                if fade > 0.04:
+                    local_pts = np.empty((len(_RING_XY), 3), F32)
+                    local_pts[:, 0] = _RING_XY[:, 0] * F32(sh_r)
+                    local_pts[:, 1] = _RING_XY[:, 1] * F32(sh_r) + F32(0.68)
+                    local_pts[:, 2] = F32(sh_z)
+                    w_pts = base_c[None, :] + (local_pts @ R.T)
+                    sh_col = tcol * F32(fade * 0.78)
+                    draw_line_3d(fb, cam, w_pts[:-1], w_pts[1:], sh_col, width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.45)
+
+        if trim_a:
+            draw_line_3d(
+                fb, cam, np.array(trim_a, F32), np.array(trim_b, F32), np.array(trim_c, F32),
+                width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.48,
+            )
+
+    # ------------------------------------------------------------------ Reference-Accurate 3D DJ Gemma-chan
+    def _render_gemma(
+        self,
+        fb: FrameBuffer3D,
+        pal: dict[str, np.ndarray],
+        *,
+        beat_phase: float,
+        kick_env: float,
+        snare_env: float,
+        sub_env: float,
+        energy: float,
+        is_drop: bool,
+        is_breakdown: bool,
+    ) -> None:
+        """Render official reference-accurate 3D DJ Gemma-chan with procedural DJ choreography!"""
+        t = self.t
+        beat_bounce = math.exp(-beat_phase * 5.2) * (0.45 + 0.55 * kick_env)
+        head_bob = 0.038 * beat_bounce - 0.014 * math.sin(beat_phase * math.tau)
+        hair_sway = math.sin(t * 4.2 + beat_phase * math.tau) * (0.12 + 0.16 * energy)
+
+        # Official smug/happy anime expressions
+        if self._blink_timer < 0.0:
+            expr = "blink"
+        elif self._wink_timer > 0.0:
+            expr = "wink"
+        elif is_drop and self._dj_pose == "point_hype":
+            expr = "tease"     # iconic half-lidded smug eyes + open cheeky grin (ref #2!)
+        elif is_drop and (self._drop_flash > 0.35 and energy > 0.65):
+            expr = "happy"     # joyful ^ ^ eyes on peak drop!
+        elif snare_env > 0.68:
+            expr = "talk"
+        else:
+            expr = "smug"      # signature half-lidded sky-blue smug grin (ref #1!)
+
+        # Procedural DJ arm choreography (scratching decks / iconic ref #2 smug point / clap / conduct)
+        pose = self._dj_pose
+        if pose == "point_hype":
+            # Iconic Ref #2 smug pointing hype arm raised high (+X) while left hand cues deck or fist!
+            arm_l = "decks" if (self._cam_idx == 3 or not is_drop) else "fist"
+            arm_r = "point"
+        elif pose == "clap_build":
+            arm_l = "clap"
+            arm_r = "clap"
+        elif pose == "conduct_drop":
+            arm_l = "decks"
+            arm_r = "conduct"
+        else:
+            # Active vinyl scratching (left arm over Deck A) + crossfading / beat-pumping right arm
+            scratch_spread = 0.52 + 0.14 * math.sin(t * 8.2)
+            scratch_pitch = 0.96 + 0.08 * math.cos(t * 8.2)
+            arm_l = (scratch_pitch, scratch_spread, 0.38)
+
+            h = self._hype_arm * 0.65
+            fader_pitch = 0.94 + 0.06 * math.sin(t * 6.5)
+            fader_spread = max(0.02, 0.16 + 0.20 * self._hand_fader)
+            fader_bend = 0.44
+            pump = 0.20 * abs(math.sin(beat_phase * math.pi))
+            hype_pitch = 2.40 + pump
+            hype_spread = 0.48 + 0.12 * math.sin(beat_phase * math.tau)
+            hype_bend = 0.36
+            arm_r = (
+                fader_pitch * (1.0 - h) + hype_pitch * h,
+                fader_spread * (1.0 - h) + hype_spread * h,
+                fader_bend * (1.0 - h) + hype_bend * h,
+            )
+
+        gemma_pos = np.array([0.0, _GEMMA_Y, _GEMMA_Z], F32)
+        gemma_scale = _GEMMA_SCALE
+        gemma_yaw = self._gemma_look_yaw + 0.06 * math.sin(t * 1.45)
+        gemma_roll = 0.028 * math.sin(beat_phase * math.tau)
+
+        # Studio-balanced key + subtle club side/back rim lights (keeps white sailor blouse,
+        # flowing sky-cyan hair, smug blue eyes & white-rimmed G badge crisp with zero blowout!)
+        gemma_light_dir = normalize3(np.array([-0.36, 0.66, 0.66], F32))
+        gemma_rim_lights = (
+            (np.array([-2.2, 2.0, 0.3], F32), pal["booth_trim"] * F32(0.15 + 0.10 * sub_env), 4.2),
+            (np.array([+2.2, 2.0, 0.3], F32), pal["booth_trim2"] * F32(0.15 + 0.10 * kick_env), 4.2),
+            (np.array([0.0, 2.8, -2.0], F32), pal["rim"] * F32(0.22 + 0.08 * energy), 4.8),
+        )
+
+        draw_gemma_3d(
+            fb,
+            self._cam,
+            pos=gemma_pos,
+            yaw=gemma_yaw,
+            pitch=0.032 * beat_bounce,
+            roll=gemma_roll,
+            scale=gemma_scale,
+            outfit="dj",
+            expr=expr,
+            arm_l=arm_l,
+            arm_r=arm_r,
+            head_bob=head_bob,
+            hair_sway=hair_sway,
+            light_dir=gemma_light_dir,
+            point_lights=gemma_rim_lights,
+            headphones=True,
+            goggles=False,
+            glowstick=None,
+            t=t,
+            seated=False,
+            backpack=False,
+        )
+
+        # Bass-pulsing subtle neon LED halo locked onto upgraded Gemma's DJ headphone earcups!
+        head_y = 1.43 + head_bob
+        R_g = _rot_y_mat(gemma_yaw)
+        pulse_l = 0.22 + 0.34 * sub_env + 0.20 * kick_env
+        stamper = fb.get_stamper()
+        for sx, led_col in ((-0.318, GEMMA["accent"]), (+0.318, GEMMA["accent2"])):
+            cup_w = gemma_pos + F32(gemma_scale) * (R_g @ np.array([sx, head_y - 0.02, 0.01], F32))
+            psx, psy, pz, ok = self._cam.project(cup_w)
+            if bool(ok):
+                r_px = max(1.3, min(5.8, float(self._cam.pixel_radius(0.115 * gemma_scale, pz))))
+                stamper.soft_splat(
+                    fb, psx, psy, float(pz) - 0.05, r_px, led_col * F32(pulse_l),
+                    additive=True, mat_id=MAT_GLOW, depth_test=True,
+                )
+
+    # ------------------------------------------------------------------ 3D bouncing crowd & procedural waves
+    def _render_crowd(
+        self,
+        fb: FrameBuffer3D,
         pal: dict[str, np.ndarray],
         *,
         beat_phase: float,
@@ -1014,92 +1852,418 @@ class RaveScene(Scene):
         energy: float,
         is_drop: bool,
     ) -> None:
-        # Restrict evaluation to bottom crowd band (below DJ booth waveform)
-        H = px.shape[0]
-        y_start = int(H * 0.78)
-        if y_start >= H:
+        """Render depth-sorted 3D bouncing crowd with procedural wave choreography & waving glowsticks."""
+        cam = self._cam
+        n = len(self._crowd_x)
+        if n == 0:
             return
-        sub_x = xn[y_start:]
-        sub_y = yn[y_start:]
-        sub_px = px[y_start:]
 
-        # Composite silhouette signed distance across crowd members
-        crowd_d = np.full(sub_x.shape, 10.0, dtype=np.float32)
-        glow_acc = np.zeros(sub_px.shape, dtype=np.float32)
+        dx_cam = self._crowd_x - cam.pos[0]
+        dz_cam = self._crowd_z - cam.pos[2]
+        cam_dist2 = dx_cam * dx_cam + dz_cam * dz_cam
+        min_d = 2.65 if float(cam.pos[2]) > 2.0 else 1.85
+        vis_p = cam_dist2 > F32(min_d * min_d)
+        if not np.any(vis_p):
+            return
 
-        drop_boost = 0.055 if is_drop else 0.0
+        iv = np.flatnonzero(vis_p)
+        cx = self._crowd_x[iv]
+        cz = self._crowd_z[iv]
+        h = self._crowd_h[iv]
+        ph = self._crowd_ph[iv]
+        al_p = self._crowd_al[iv]
+        ar_p = self._crowd_ar[iv]
+        gl_p = self._crowd_gl[iv]
+
+        t = self.t
         beat_ang = beat_phase * math.tau
-        glow_colors = (pal["laser_l"], pal["laser_r"], pal["laser_c"])
+        drop_boost = 0.11 if is_drop else 0.0
+        cmode = _CROWD_MODES[self._crowd_mode_idx % len(_CROWD_MODES)]
 
-        for i in range(len(self._crowd_x)):
-            cx = float(self._crowd_x[i])
-            if abs(cx) > aspect + 0.25:
+        if cmode == "stadium_wave":
+            # Sweeping horizontal wave rolling left-to-right across the dancefloor!
+            hop = np.maximum(F32(0.0), np.sin(F32(t * 4.2) - cx * F32(0.75))) * F32(0.16 + 0.12 * kick_env + drop_boost)
+            wave = np.sin(F32(t * 4.2) - cx * F32(0.75)) * F32(0.13)
+        elif cmode == "ripple_out":
+            # Bass shockwave rippling outward from the DJ booth across the crowd!
+            rad_d = np.hypot(cx * F32(0.6), cz - F32(1.8))
+            hop = np.abs(np.sin(F32(beat_ang * 0.5) - rad_d * F32(0.85))) * F32(0.12 + 0.16 * kick_env + drop_boost)
+            wave = np.sin(F32(t * 6.0) - rad_d * F32(0.7)) * F32(0.11)
+        elif cmode == "drop_frenzy":
+            hop = np.abs(np.sin(F32(beat_ang) + ph * F32(0.5))) * F32(0.14 + 0.16 * kick_env + drop_boost)
+            wave = np.sin(F32(t * 8.4) + ph) * F32(0.12)
+        else:
+            hop = np.abs(np.sin(F32(beat_ang * 0.5) + ph * F32(0.4))) * F32(0.10 + 0.13 * kick_env + drop_boost)
+            wave = np.sin(F32(t * 6.2) + ph) * F32(0.09)
+
+        stage_prox = np.clip(F32(1.0) - (cz - F32(2.2)) / F32(8.5), F32(0.24), F32(1.0))
+        rim_gain = stage_prox * F32(0.32 + 0.42 * energy + 0.16 * kick_env)
+        sil_dark = np.array([0.020, 0.018, 0.044], F32)
+        side_t = np.clip((cx + F32(4.5)) / F32(9.0), F32(0.0), F32(1.0))[:, None]
+        rim_col = pal["crowd_rim"] * (F32(1.0) - side_t) + pal["booth_trim"] * side_t
+
+        pts_list: list[np.ndarray] = []
+        rad_list: list[np.ndarray] = []
+        col_list: list[np.ndarray] = []
+
+        pts_list.append(np.stack((cx, F32(0.45) * h + hop * F32(0.45), cz), axis=-1))
+        rad_list.append(F32(0.21) * h)
+        col_list.append(sil_dark + rim_col * (rim_gain * F32(0.12))[:, None])
+
+        pts_list.append(np.stack((cx, F32(0.72) * h + hop * F32(0.65), cz), axis=-1))
+        rad_list.append(F32(0.22) * h)
+        col_list.append(sil_dark + rim_col * (rim_gain * F32(0.22))[:, None])
+
+        pts_list.append(np.stack((cx, F32(0.96) * h + hop * F32(0.82), cz), axis=-1))
+        rad_list.append(F32(0.21) * h)
+        col_list.append(sil_dark + rim_col * (rim_gain * F32(0.34))[:, None])
+
+        for s_sh in (-1.0, 1.0):
+            pts_list.append(np.stack((cx + F32(s_sh * 0.16) * h, F32(1.02) * h + hop * F32(0.85), cz), axis=-1))
+            rad_list.append(F32(0.135) * h)
+            col_list.append(sil_dark + rim_col * (rim_gain * F32(0.48))[:, None])
+
+        head_y = F32(1.28) * h + hop
+        pts_list.append(np.stack((cx, head_y, cz), axis=-1))
+        rad_list.append(F32(0.142) * h)
+        col_list.append(sil_dark * F32(1.15) + rim_col * (rim_gain * F32(0.72))[:, None])
+
+        all_pts = np.concatenate(pts_list, axis=0)
+        all_rad = np.concatenate(rad_list, axis=0)
+        all_col = np.concatenate(col_list, axis=0)
+
+        sx, sy, dep, ok = cam.project(all_pts)
+        if np.any(ok):
+            sel = np.flatnonzero(ok)
+            r_px = np.minimum(cam.pixel_radius(all_rad[sel], dep[sel]), F32(6.2))
+            fb.get_stamper().stamp_discs(
+                fb, sx[sel], sy[sel], dep[sel], r_px, all_col[sel], mat_id=MAT_CHAR, dome=0.35,
+            )
+
+        # Sleek continuous raised cheering arms
+        arm_l_up = (al_p > F32(0.50)) | is_drop
+        arm_r_up = (ar_p > F32(0.44)) | is_drop
+        arm_top_y = F32(1.52 + 0.13 * energy + drop_boost) * h + hop
+        sh_y = F32(1.03) * h + hop * F32(0.85)
+        arm_p0_l, arm_p1_l, arm_col_l = [], [], []
+        for is_up, side_s, w_mul in ((arm_l_up, -1.0, 1.0), (arm_r_up, +1.0, -1.0)):
+            if not np.any(is_up):
                 continue
-            depth = float(self._crowd_depth[i])
-            ph = float(self._crowd_phase[i])
-            # Bouncing motion locked to beat_phase + kick
-            hop = abs(math.sin(beat_ang * 0.5 + ph * 0.35)) * (0.040 + 0.048 * kick_env + drop_boost)
-            base_y = 0.93 + depth * 0.07 - hop
-            scale = 0.85 + 0.25 * depth
+            ia = np.flatnonzero(is_up)
+            p_sh = np.stack((cx[ia] + F32(side_s * 0.18) * h[ia], sh_y[ia], cz[ia]), axis=-1)
+            p_el = np.stack(
+                (
+                    cx[ia] + F32(side_s * 0.25) * h[ia] + wave[ia] * F32(w_mul * 0.45),
+                    (sh_y[ia] + arm_top_y[ia]) * F32(0.5),
+                    cz[ia] - F32(0.02),
+                ),
+                axis=-1,
+            )
+            p_hn = np.stack(
+                (
+                    cx[ia] + F32(side_s * 0.24) * h[ia] + wave[ia] * F32(w_mul),
+                    arm_top_y[ia] + (F32(0.04) if side_s > 0 else F32(0.0)),
+                    cz[ia] - F32(0.04),
+                ),
+                axis=-1,
+            )
+            c_up = sil_dark + rim_col[ia] * (rim_gain[ia] * F32(0.52))[:, None]
+            c_hi = sil_dark + rim_col[ia] * (rim_gain[ia] * F32(0.68))[:, None]
+            arm_p0_l.extend((p_sh, p_el))
+            arm_p1_l.extend((p_el, p_hn))
+            arm_col_l.extend((c_up, c_hi))
+        if arm_p0_l:
+            draw_line_3d(
+                fb, cam,
+                np.concatenate(arm_p0_l, axis=0),
+                np.concatenate(arm_p1_l, axis=0),
+                np.concatenate(arm_col_l, axis=0),
+                width_px=2.1, mat_id=MAT_CHAR, additive=False,
+            )
 
-            # Head + shoulders
-            d_head = np.hypot(sub_x - cx, sub_y - base_y) - 0.062 * scale
-            d_shld = _sd_ellipse(sub_x, sub_y, cx, base_y + 0.14 * scale, 0.115 * scale, 0.12 * scale)
-            d_p = np.minimum(d_head, d_shld)
+        has_gl = arm_r_up & (gl_p > 0)
+        if np.any(has_gl):
+            ig = np.flatnonzero(has_gl)
+            gx0 = cx[ig] + F32(0.24) * h[ig] - wave[ig]
+            gy0 = arm_top_y[ig] + F32(0.04)
+            gz0 = cz[ig] - F32(0.04)
+            gx1 = gx0 - wave[ig] * F32(1.35) + F32(0.04)
+            gy1 = gy0 + F32(0.32) * h[ig]
+            gz1 = gz0 - F32(0.03)
+            p0 = np.stack((gx0, gy0, gz0), axis=-1)
+            p1 = np.stack((gx1, gy1, gz1), axis=-1)
+            g_pal = np.stack((pal["laser_l"], pal["laser_r"], pal["laser_c"]), axis=0)
+            g_col = g_pal[(gl_p[ig] - 1) % 3] * F32(0.80 + 0.24 * energy)
+            draw_line_3d(fb, cam, p0, p1, g_col, width_px=1.35, mat_id=MAT_GLOW, additive=True, glow=0.50)
 
-            # Raised waving hands!
-            wave = math.sin(self.t * 6.5 + ph) * 0.04
-            if self._crowd_arm_l[i] > 0.52 or is_drop:
-                hx_l = cx - 0.095 * scale + wave
-                hy_l = base_y - (0.11 + 0.07 * energy + drop_boost) * scale
-                d_al = _sd_capsule(sub_x, sub_y, cx - 0.07 * scale, base_y + 0.04, hx_l, hy_l, 0.022 * scale)
-                d_p = np.minimum(d_p, d_al)
-            if self._crowd_arm_r[i] > 0.48 or is_drop:
-                hx_r = cx + 0.095 * scale - wave
-                hy_r = base_y - (0.12 + 0.08 * energy + drop_boost) * scale
-                d_ar = _sd_capsule(sub_x, sub_y, cx + 0.07 * scale, base_y + 0.04, hx_r, hy_r, 0.022 * scale)
-                d_p = np.minimum(d_p, d_ar)
+            tsx, tsy, tdep, tok = cam.project(p1)
+            if np.any(tok):
+                ti = np.flatnonzero(tok)
+                fb.get_stamper().soft_splat(
+                    fb, tsx[ti], tsy[ti], tdep[ti], np.minimum(F32(3.6), np.maximum(F32(1.2), cam.pixel_radius(F32(0.11), tdep[ti]))),
+                    g_col[ti] * F32(0.42), additive=True, mat_id=MAT_GLOW, depth_test=True,
+                )
 
-                # Tiny neon glowstick held aloft in raised hand!
-                gkind = int(self._crowd_glow[i])
-                if gkind > 0:
-                    d_gs = _sd_capsule(sub_x, sub_y, hx_r, hy_r, hx_r + wave * 0.9, hy_r - 0.065 * scale, 0.011)
-                    gs_bloom = np.exp(-np.maximum(d_gs, 0.0) * 55.0)
-                    glow_acc += glow_colors[(gkind - 1) % 3] * (gs_bloom * 0.85)[..., None]
+    # ------------------------------------------------------------------ lasers, truss, motes & confetti
+    def _render_truss_lasers_and_fx(
+        self,
+        fb: FrameBuffer3D,
+        pal: dict[str, np.ndarray],
+        beams: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float]],
+        *,
+        hat_env: float,
+        energy: float,
+    ) -> None:
+        """Render overhead 3D truss, volumetric lasers, emitter flares, dust motes & drop confetti/sparks."""
+        cam = self._cam
+        stamper = fb.get_stamper()
 
-            crowd_d = np.minimum(crowd_d, d_p)
+        # 1. Overhead 3D steel lighting truss
+        t_col = _C_TRUSS + _C_TRUSS_HI * F32(0.22 + 0.30 * self._strobe_env)
+        draw_line_3d(fb, cam, _TRUSS_SEGS[0], _TRUSS_SEGS[1], t_col, width_px=1.1, mat_id=MAT_METAL, additive=False)
 
-        # Dark backlit silhouette + crisp neon rim light along top contour of crowd!
-        crowd_a = _aa(crowd_d, px_scale)
-        rim = np.exp(-((crowd_d / 0.018) ** 2)) * (0.45 + 0.55 * energy)
-        sil_col = np.array([0.025, 0.022, 0.048], dtype=np.float32) + pal["crowd_rim"] * (rim * 0.42)[..., None]
-        _blend(sub_px, sil_col, crowd_a)
-        sub_px += glow_acc
+        # 2. Volumetric 3D Laser Beams + Crisp Inner Laser Cores
+        core_a, core_b, core_c = [], [], []
+        em_pts, em_cols = [], []
+        for orig, targ, col, r_s, r_e, inten in beams:
+            if inten <= 0.02:
+                continue
+            draw_volumetric_beam_3d(
+                fb, cam, orig, targ, r_start=r_s, r_end=r_e, color=col,
+                intensity=inten, mat_id=MAT_GLOW, depth_fade=True,
+            )
+            if r_s <= 0.08:
+                core_a.append(orig)
+                core_b.append(targ)
+                core_c.append(col * F32(inten * 0.64) + _C_WHITE * F32(inten * 0.14))
+                em_pts.append(orig)
+                em_cols.append((col * F32(0.50) + _C_WHITE * F32(0.58)) * F32(0.70 + 0.26 * hat_env))
 
-    # ----------------------------------------------------------------------
-    # Crisp minimal booth HUD accents
-    # ----------------------------------------------------------------------
-    def draw_overlay(self, cv, telem=None) -> None:
-        w, h = cv.w, cv.h
-        if w < 56 or h < 18 or telem is None:
+        if core_a:
+            draw_line_3d(
+                fb, cam, np.array(core_a, F32), np.array(core_b, F32), np.array(core_c, F32),
+                width_px=0.95, mat_id=MAT_GLOW, additive=True, glow=0.28,
+            )
+
+        # 3. Emitter spotlight lens flares along truss
+        if em_pts:
+            esx, esy, edep, eok = cam.project(np.array(em_pts, F32))
+            if np.any(eok):
+                ei = np.flatnonzero(eok)
+                er = np.minimum(F32(5.5), np.maximum(F32(1.3), cam.pixel_radius(F32(0.18), edep[ei])))
+                stamper.soft_splat(
+                    fb, esx[ei], esy[ei], edep[ei] - F32(0.1), er, np.array(em_cols, F32)[ei],
+                    additive=True, mat_id=MAT_STAR, depth_test=True,
+                )
+
+        # 4. 3D Pyro Sparks & Fluttering Confetti Bursts (on drops & track mix-ins!)
+        alive = self._conf_life > F32(0.02)
+        if np.any(alive):
+            ia = np.flatnonzero(alive)
+            csx, csy, cdep, cok = cam.project(self._conf_pos[ia])
+            if np.any(cok):
+                ci = np.flatnonzero(cok)
+                idx = ia[ci]
+                fade = np.clip(self._conf_life[idx] / np.maximum(self._conf_max[idx], F32(0.2)), F32(0.0), F32(1.0))
+                shimmer = F32(0.65) + F32(0.35) * np.sin(F32(self.t * 14.0) + self._conf_ph[idx])
+                ccol = self._conf_col[idx] * (fade * shimmer * F32(0.85))[:, None]
+                crad = np.minimum(F32(2.2), np.maximum(F32(0.75), cam.pixel_radius(F32(0.055), cdep[ci])))
+                stamper.soft_splat(
+                    fb, csx[ci], csy[ci], cdep[ci], crad, ccol,
+                    additive=True, mat_id=MAT_STAR, depth_test=True,
+                )
+
+        # 5. Subtle drifting club haze dust motes
+        t = self.t
+        mpos = self._mote_pos.copy()
+        mpos[:, 0] += np.sin(F32(t * 0.45) + self._mote_ph) * F32(0.35)
+        mpos[:, 1] += np.cos(F32(t * 0.38) + self._mote_ph * F32(1.3)) * F32(0.25)
+        msx, msy, mdep, mok = cam.project(mpos)
+        if np.any(mok):
+            mi = np.flatnonzero(mok)
+            mpal = np.stack((pal["laser_l"], pal["laser_r"], pal["strobe"]), axis=0)
+            twinkle = (F32(0.45) + F32(0.55) * np.sin(F32(t * 2.2) + self._mote_ph[mi])) * F32(0.30 + 0.20 * energy)
+            mcol = mpal[self._mote_col_i[mi]] * twinkle[:, None]
+            stamper.soft_splat(
+                fb, msx[mi], msy[mi], mdep[mi], np.full(len(mi), F32(0.80), F32), mcol,
+                additive=True, mat_id=MAT_STAR, depth_test=True,
+            )
+
+    # ------------------------------------------------------------------ core 3D render pipeline
+    def _render_3d(self, fb: FrameBuffer3D, telem: Telemetry, mode: str) -> None:
+        H, W = fb.H, fb.W
+        if H < 2 or W < 1:
             return
-        # Subtle crisp status stamp right on the lower-center DJ booth facade
+        pal = self._palette()
+        vkey = self._variant_key()
+
+        def _f(name: str, default: float) -> float:
+            v = float(getattr(telem, name, default)) if telem is not None else default
+            return default if not math.isfinite(v) else float(np.clip(v, 0.0, 1.0))
+
+        beat_phase = _f("beat_phase", (self.t * 2.75) % 1.0)
+        beat_index = int(getattr(telem, "beat_index", 0)) if telem is not None else 0
+        kick_env = _f("kick_env", 0.3)
+        snare_env = _f("snare_env", 0.2)
+        hat_env = _f("hat_env", 0.2)
+        sub_env = _f("sub_env", 0.35)
+        pad_env = _f("pad_env", 0.3)
+        fx_env = _f("fx_env", 0.12)
+        energy = _f("energy", 0.5)
+        stereo_w = _f("stereo_width", 0.45)
+        l_rms = _f("l_rms", 0.42)
+        r_rms = _f("r_rms", 0.42)
+        is_drop = bool(getattr(telem, "is_drop", False)) if telem is not None else False
+        is_breakdown = bool(getattr(telem, "is_breakdown", False)) if telem is not None else False
+
+        fft_bands = getattr(telem, "fft_bands", None) if telem is not None else None
+        if fft_bands is None or len(fft_bands) < _EQ_N:
+            fft_bands = np.full(_EQ_N, 0.35, dtype=F32)
+        else:
+            fft_bands = np.clip(np.nan_to_num(np.asarray(fft_bands[:_EQ_N], F32), nan=0.0), F32(0.0), F32(1.0))
+
+        fft_peaks = getattr(telem, "fft_peaks", None) if telem is not None else None
+        if fft_peaks is None or len(fft_peaks) < _EQ_N:
+            fft_peaks = np.clip(fft_bands + F32(0.10), F32(0.0), F32(1.0))
+        else:
+            fft_peaks = np.clip(np.nan_to_num(np.asarray(fft_peaks[:_EQ_N], F32), nan=0.0), F32(0.0), F32(1.0))
+
+        waveform = getattr(telem, "waveform", None) if telem is not None else None
+        if waveform is None or len(waveform) < 8:
+            waveform = np.zeros(64, dtype=F32)
+        else:
+            waveform = np.clip(np.nan_to_num(np.asarray(waveform, F32), nan=0.0), F32(-1.0), F32(1.0))
+
+        # 1. Configure active procedural 3D camera
+        self._configure_camera(W, H, is_drop)
+
+        # 2. Compute procedural 3D volumetric laser rig
+        beams = self._compute_lasers(pal, stereo_w, snare_env, fx_env, beat_index, beat_phase, is_drop, is_breakdown)
+
+        # 3. Architectural club lighting rig
+        light_dir = normalize3(np.array([0.28, 0.80, 0.54], F32))
+        eq_avg = float(np.mean(fft_bands))
+        arch_lights = (
+            (np.array([-2.8, 1.85, 0.85], F32), pal["booth_trim"] * F32(0.55 + 0.40 * sub_env), 5.5),
+            (np.array([+2.8, 1.85, 0.85], F32), pal["booth_trim2"] * F32(0.55 + 0.40 * kick_env), 5.5),
+            (np.array([0.0, 2.55, -2.15], F32), pal["eq_mid"] * F32(0.50 + 0.45 * eq_avg), 6.5),
+            (np.array([0.0, 4.35, 1.40], F32), pal["strobe"] * F32(0.28 + 0.70 * self._strobe_env), 8.0),
+        )
+
+        # 4. Backdrop sky dome + reflective 3D neon dancefloor grid & laser spots
+        self._render_backdrop_and_floor(
+            fb, pal, vkey, beams,
+            sub_env=sub_env, kick_env=kick_env, pad_env=pad_env, energy=energy, eq_avg=eq_avg,
+        )
+
+        # 5. Static 3D club architecture
+        sv, st, sc, sm = _STATIC_MESH
+        rasterize_triangles(
+            fb, self._cam, sv, st, sc, mat_ids=sm,
+            light_dir=light_dir, light_col=np.array([0.72, 0.76, 0.90], F32),
+            amb_sky=pal["amb_sky"], amb_gnd=pal["amb_gnd"],
+            point_lights=arch_lights, fog_col=pal["sky_bot"], fog_dist=36.0,
+            cull_back=True, spec_strength=0.25, spec_power=28.0,
+        )
+
+        # 6. Towering 3D 16-Band Segmented LED Equalizer Wall
+        self._render_eq_wall(fb, pal, fft_bands, fft_peaks, energy, light_dir)
+
+        # 7. Flanking 3D Subwoofer Flexing Woofers, Neon Trims & Kick Shockwave Rings
+        self._render_speakers_and_shockwaves(
+            fb, pal, sub_env=sub_env, kick_env=kick_env, light_dir=light_dir, point_lights=arch_lights,
+        )
+
+        # 8. Analytic 3D Spinning Vinyl Turntables, Tonearms, Live VU Mixer & Front Waveform
+        self._render_decks_and_mixer(
+            fb, pal, l_rms=l_rms, r_rms=r_rms, kick_env=kick_env, sub_env=sub_env,
+            energy=energy, waveform=waveform, light_dir=light_dir, point_lights=arch_lights,
+        )
+
+        # 9. Official Reference-Accurate 3D DJ Gemma-chan
+        self._render_gemma(
+            fb, pal, beat_phase=beat_phase, kick_env=kick_env, snare_env=snare_env,
+            sub_env=sub_env, energy=energy, is_drop=is_drop, is_breakdown=is_breakdown,
+        )
+
+        # 10. 3D Bouncing Rave Crowd with Procedural Waves, Rim-Light & Glowsticks
+        self._render_crowd(
+            fb, pal, beat_phase=beat_phase, kick_env=kick_env, energy=energy, is_drop=is_drop,
+        )
+
+        # 11. Overhead 3D Steel Lighting Truss + Volumetric Lasers + Confetti/Sparks + Dust Motes
+        self._render_truss_lasers_and_fx(fb, pal, beams, hat_env=hat_env, energy=energy)
+
+        # 12. StasisKit-grade Post-Processing
+        blocks = mode == "blocks"
+        fb.rgb[:] = add_bloom(fb.rgb, threshold=0.78, strength=0.28 if blocks else 0.12, radius=2)
+        fb.rgb[:] = apply_vignette(fb.rgb, strength=0.20)
+        fb.rgb[:] = tonemap_soft(fb.rgb, exposure=0.98 if blocks else 1.00)
+
+    # ------------------------------------------------------------------ Scene render entrypoints
+    def render(self, cv, mode: str = "ascii", telem: Telemetry | None = None) -> None:
+        if telem is None:
+            telem = Telemetry.synthetic(self.t, self.default_genre)
+        self.ensure_size(cv.w, cv.h)
+        H = max(2, cv.h * 2)
+        W = max(1, cv.w)
+        if self._fb is None:
+            self._fb = FrameBuffer3D(H, W)
+        elif self._fb.H != H or self._fb.W != W:
+            self._fb.resize(H, W)
+            self._held = None
+
+        self._render_3d(self._fb, telem, mode)
+        self._held = blit_semantic(
+            cv,
+            self._fb,
+            mode=mode,
+            held=self._held,
+            edge_strength=0.0,
+            gamma=0.92,
+            floor=0.055,
+            bgfill=0.30,
+        )
+        self.draw_overlay(cv, telem)
+
+    def draw_pixels(self, px: np.ndarray, telem: Telemetry | None = None) -> np.ndarray:
+        """Fallback pixel entrypoint if invoked directly by tests."""
+        H, W = px.shape[0], px.shape[1]
+        if H < 2 or W < 1:
+            return px
+        if telem is None:
+            telem = Telemetry.synthetic(self.t, self.default_genre)
+        if self._fb is None:
+            self._fb = FrameBuffer3D(H, W)
+        elif self._fb.H != H or self._fb.W != W:
+            self._fb.resize(H, W)
+        self._render_3d(self._fb, telem, "blocks")
+        px[:] = self._fb.rgb
+        return px
+
+    # ------------------------------------------------------------------ Minimal crisp camera/deck overlay
+    def draw_overlay(self, cv, telem: Telemetry | None = None) -> None:
+        w, h = cv.w, cv.h
+        if w < 64 or h < 18 or telem is None:
+            return
+        row = h - 3
+        if row < 2:
+            return
+        vkey = self._variant_key()
+        cam_idx = 2 if vkey == "stage_orbit" else self._cam_idx
+        cam_tag = "CAM · 3D CRANE ORBIT" if vkey == "stage_orbit" else _CAM_LABELS[cam_idx % len(_CAM_LABELS)]
         is_drop = bool(getattr(telem, "is_drop", False))
         rev = bool(getattr(telem, "break_reversed", False))
         spd = float(getattr(telem, "break_speed", 1.0))
-        by = int(h * 0.74)
-        if by < 2 or by >= h - 2:
-            return
+        if not math.isfinite(spd):
+            spd = 1.0
+
+        cv.text(2, row, f"◉ {cam_tag}", (0.58, 0.86, 1.0), alpha=0.72)
 
         if is_drop:
-            tag = "◆ DROP ◆"
-            col = (1.0, 0.92, 0.45) if int(self.t * 10) % 2 == 0 else (1.0, 0.42, 0.78)
-            cv.text(w // 2 - len(tag) // 2, by, tag, col)
+            badge = "◆ DROP ◆"
+            col = (1.0, 0.92, 0.48) if int(self.t * 8) % 2 == 0 else (1.0, 0.45, 0.82)
+            cv.text(w - len(badge) - 2, row, badge, col, alpha=0.88)
         elif w >= 88:
-            # Tiny deck telemetry indicators flanking the booth edge
-            a_tag = f"<A {spd:+.1f}x" if rev else f"A> {spd:.1f}x"
-            b_tag = f"B> {int(getattr(telem, 'bpm', 170)):d}"
-            lx = max(2, int(w * 0.24) - len(a_tag) // 2)
-            rx = min(w - len(b_tag) - 2, int(w * 0.76) - len(b_tag) // 2)
-            cv.text(lx, by, a_tag, (0.48, 0.85, 1.0), alpha=0.82)
-            cv.text(rx, by, b_tag, (1.0, 0.56, 0.80), alpha=0.82)
+            deck_tag = f"<A {spd:+.1f}x" if rev else f"A> {spd:.1f}x"
+            cv.text(w - len(deck_tag) - 2, row, deck_tag, (0.98, 0.62, 0.84), alpha=0.70)

@@ -187,8 +187,28 @@ drill = [
 
 [lines.scene]
 rave = [
-  "Front row at DJ {name}'s warehouse set! Look at those lasers—totally synced to my snares, nyo~",
-  "Booth's packed, speakers flexing, turntables spinning! Try pressing [space] and watch the crowd lose it, nyo~",
+  "Full 3D multi-cam live from DJ {name}'s booth! Front row, crane orbit, even over my shoulder on the decks—every angle is iconic, nyo~",
+  "3D booth packed, subwoofers flexing, lasers slicing the haze! Press [space] and watch the whole dancefloor lose it, nyo~",
+]
+ark = [
+  "Whoa, the giant StasisKit Space Ark is descending right over an alien valley—and even the procedural trees and critters are dancing to my breaks, nyo~",
+  "Scanner beams locked onto a landing meadow! Honestly, any exoplanet that grooves on the kick drum deserves a set from {name}, nyo~",
+]
+campfire = [
+  "Moonlit summer campfire party with Neon-nee and Claude! Grab a marshmallow, {human}—and yeah, I brought the portable boombox, nyo~",
+  "Warm embers, fireflies, fairy lights, and liquid breaks floating across the lake... okay fine, even I get cozy out here, dummy~ Nyo~",
+]
+snowboard = [
+  "1080° Alpine Shred! Watch me and Neon-nee carve infinite N64 powder—hit [space] if you want to see me stomp a full 1080° off the kicker, nyo~",
+  "Snow goggles on, sky-blue hair flying, fresh corduroy underneath! Try not to eat powder trying to keep up with us, {human}, nyo~",
+]
+kart = [
+  "Starlight Grand Prix! Hands on the wheel, {human}—I'm already kicking up orange drift sparks ahead of you, catch my navy beret if you can, nyo~",
+  "Hit the turbo pads on the drop! Wait—did Claude's starburst just draft past me on the inside?! NO WAY, nyo~!!",
+]
+whiplash = [
+  "NOT quite my tempo, Claude! Were you rushing or were you DRAGGING on that break?! Again—from bar one, nyo~",
+  "Heh~ look at Claude sweating buckets behind that drum kit! Relax, dummy, I'm only teasing... mostly. NOW GIVE ME 174 BPM, NYO~!",
 ]
 highway = [
   "Midnight highway weave! Watch the streetlights flash on every bell note—don't scratch my bumper, {human}, nyo~",
@@ -198,16 +218,9 @@ jets = [
   "Supersonic canyon run! Afterburners roaring on every kick drum—Mach 2 feels just like a liquid roller, nyo~",
   "Locking onto the wingman's contrails! Watch the cockpit HUD flash when the snare snaps, nyo~",
 ]
-breakmatrix = [
-  "Inside the Breakcore Slice Matrix! Every blazing block is a live break slice firing in real time, nyo~",
-  "Glitch overload! The busier my edits get, the harder the whole tunnel tears apart on the drops, nyo~",
-]
 canopy = [
   "Neon Jungle Canopy~ Monsoon rain on the hi-hats, lightning on the snares, and bass rippling the river, nyo~",
 ]
 skyline = [
   "Liquid Horizon! Every skyscraper's windows are dancing to our 16-band spectrum analyzer, {human}~",
-]
-reactor = [
-  "The Bass Reactor! Pure 3D plasma torus + live oscilloscope, with a beat ring sweeping once around every bar, nyo~",
 ]

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import gc
 import os
 import re
+import resource
 import subprocess
 import sys
 import tempfile
@@ -34,11 +36,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from junglekit.canvas import AnsiEncoder, Canvas
-from junglekit.scenes import SCENES
+from junglekit.scenes import SCENES, SCENE_MAP, get_scene_class
 from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
-EXPECTED_SCENES = ["rave", "highway", "jets", "breakmatrix", "canopy", "skyline", "reactor"]
+EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "highway", "jets", "canopy", "skyline"]
+PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash")
 STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
                 "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
 MOOD_LABELS = ["Focus", "Cruise", "Rave"]
@@ -281,6 +284,9 @@ def test_synthetic_telemetry():
 def test_scene_registry_and_soak():
     keys = [s.key for s in SCENES]
     assert keys == EXPECTED_SCENES, f"SCENES registry order/keys mismatch: {keys} vs {EXPECTED_SCENES}"
+    assert get_scene_class("0") is SCENES[9] and get_scene_class(0) is SCENES[9], (
+        f"key '0' did not resolve to 10th scene ({SCENES[9].key}): got {get_scene_class('0')}"
+    )
 
     for scene_cls in SCENES:
         scene = scene_cls() if isinstance(scene_cls, type) else scene_cls
@@ -341,11 +347,157 @@ def test_scene_performance():
             fps_by_mode[mode] = fps
             assert fps >= 10.0, f"{scene.key} ({mode}) at 140x44 critically slow: {fps:.1f} FPS"
         scene.on_exit()
-        flag = " [SLOW <25fps]" if min(fps_by_mode.values()) < 25.0 else ""
+        min_fps = min(fps_by_mode.values())
+        flag = " [SLOW <20fps]" if min_fps < 20.0 else (" [WARN <25fps]" if min_fps < 25.0 else "")
         print(
             f"  [perf] {scene.key:12s} @ 140x44: ascii={fps_by_mode['ascii']:5.1f} FPS, "
             f"blocks={fps_by_mode['blocks']:5.1f} FPS{flag}"
         )
+
+
+def _read_rss_mb() -> tuple[float, float]:
+    """Return (current_rss_mb, peak_rss_mb) from /proc/self/status with getrusage fallback."""
+    cur_kb = None
+    peak_kb = None
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    cur_kb = float(line.split()[1])
+                elif line.startswith("VmHWM:"):
+                    peak_kb = float(line.split()[1])
+    except OSError:
+        pass
+    if peak_kb is None:
+        ru_max = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        peak_kb = ru_max / 1024.0 if sys.platform == "darwin" else ru_max
+    if cur_kb is None:
+        cur_kb = peak_kb
+    return cur_kb / 1024.0, peak_kb / 1024.0
+
+
+def test_memory_budget():
+    """Verify per-scene RSS retention after on_exit(), 60-frame leak bound, and total peak RAM."""
+    gc.collect()
+    base_rss, _ = _read_rss_mb()
+    peak_total = 0.0
+
+    for scene_cls in SCENES:
+        gc.collect()
+        rss_before, _ = _read_rss_mb()
+        scene = scene_cls() if isinstance(scene_cls, type) else scene_cls
+        key = scene.key
+        genre = scene.default_genre
+
+        cv_140 = Canvas(140, 44)
+        scene.ensure_size(140, 44)
+        scene.on_enter()
+
+        # Warmup both modes so lazy per-mode buffers settle before steady-state leak check
+        for i in range(4):
+            tm = Telemetry.synthetic(0.5 + i / 30.0, genre=genre)
+            scene.update(1.0 / 30.0, tm)
+            scene.render(cv_140, "blocks" if i % 2 else "ascii", tm)
+        gc.collect()
+        rss_warmup, _ = _read_rss_mb()
+
+        # Run 30 frames ascii + 30 frames blocks (60 frames total) at 140x44
+        for mode_idx, mode in enumerate(("ascii", "blocks")):
+            for i in range(30):
+                tm = Telemetry.synthetic(2.0 + (mode_idx * 30 + i) / 30.0, genre=genre)
+                scene.update(1.0 / 30.0, tm)
+                scene.render(cv_140, mode, tm)
+        gc.collect()
+        rss_after_60, _ = _read_rss_mb()
+        growth_60 = rss_after_60 - rss_warmup
+        assert growth_60 < 25.0, (
+            f"{key}: 60-frame RSS growth at 140x44 exceeded 25 MB: {growth_60:+.1f} MB "
+            f"(warmup={rss_warmup:.1f} MB -> after={rss_after_60:.1f} MB)"
+        )
+
+        # Resize to 240x70 and run 5 frames exercising both modes
+        del cv_140
+        cv_240 = Canvas(240, 70)
+        scene.ensure_size(240, 70)
+        for i in range(5):
+            tm = Telemetry.synthetic(5.0 + i / 30.0, genre=genre)
+            scene.update(1.0 / 30.0, tm)
+            scene.render(cv_240, "blocks" if i % 2 else "ascii", tm)
+
+        scene.on_exit()
+        del scene, cv_240
+        gc.collect()
+        rss_after, peak_now = _read_rss_mb()
+        peak_total = max(peak_total, peak_now)
+        delta = rss_after - rss_before
+        warn = ""
+        if delta > 40.0:
+            warn += " [HIGH RETAINED >40MB]"
+        if growth_60 > 20.0:
+            warn += " [LEAK >20MB]"
+        print(
+            f"  [mem] {key:12s}: delta={delta:+5.1f} MB, 60f_growth={growth_60:+5.1f} MB, "
+            f"rss={rss_after:5.1f} MB, peak={peak_now:5.1f} MB{warn}"
+        )
+
+    final_rss, final_peak = _read_rss_mb()
+    peak_total = max(peak_total, final_peak)
+    assert peak_total < 350.0, f"Total peak RSS exceeded 350 MB budget: {peak_total:.1f} MB"
+    print(
+        f"  [ok] memory budget: base={base_rss:.1f} MB, final={final_rss:.1f} MB, "
+        f"peak={peak_total:.1f} MB (< 350 MB)"
+    )
+
+
+def test_procedural_variety():
+    """Verify distant timestamps (t=5s, 45s, 95s) produce genuinely varied frames (non-looped)."""
+    w, h = 100, 32
+    checkpoints = (5.0, 45.0, 95.0)
+    dt = 0.1
+    diffs_summary = []
+    for key in PROCEDURAL_3D_SCENES:
+        cls = SCENE_MAP[key]
+        scene = cls(seed=42)
+        cv = Canvas(w, h)
+        scene.ensure_size(w, h)
+        scene.on_enter()
+        shots: dict[float, np.ndarray] = {}
+        t = 0.0
+        for target in checkpoints:
+            while t + 1e-6 < target:
+                step = min(dt, target - t)
+                t += step
+                tm = Telemetry.synthetic(t, genre=scene.default_genre)
+                scene.update(step, tm)
+            tm = Telemetry.synthetic(t, genre=scene.default_genre)
+            scene.render(cv, "blocks", tm)
+            assert _colours_ok(cv), f"{key} at t={target}s: colours out of [0,1]"
+            shots[target] = np.concatenate([cv.fg, cv.bg], axis=-1).copy()
+        scene.on_exit()
+        pairs = ((5.0, 45.0), (45.0, 95.0), (5.0, 95.0))
+        min_diff = min(float(np.abs(shots[a] - shots[b]).mean()) for a, b in pairs)
+        assert min_diff > 0.012, (
+            f"{key}: distant frames (5s/45s/95s) look nearly identical (min mean RGB diff={min_diff:.4f})"
+        )
+        diffs_summary.append(f"{key}={min_diff:.3f}")
+
+    # Verify snowboard jumps are genuinely rare and timed to musical transitions (not frequent periodic loops)
+    sb = SCENE_MAP["snowboard"](seed=42)
+    sb.ensure_size(100, 32)
+    sb.on_enter()
+    sb_jumps = 0
+    was_air = False
+    sb_dt = 1.0 / 30.0
+    for i in range(int(120.0 / sb_dt)):
+        tm = Telemetry.synthetic(i * sb_dt, genre=sb.default_genre)
+        sb.update(sb_dt, tm)
+        in_air = getattr(sb, "trick_banner_t", 0.0) > 0.0 or getattr(sb, "cam_air_lift", 0.0) > 0.15
+        if in_air and not was_air:
+            sb_jumps += 1
+        was_air = in_air
+    sb.on_exit()
+    assert 1 <= sb_jumps <= 6, f"snowboard jump rate out of rare music-timed band: {sb_jumps} jumps in 120s"
+    print(f"  [ok] procedural variety (t=5s/45s/95s min RGB diff): {', '.join(diffs_summary)}; snowboard {sb_jumps} jumps/120s")
 
 
 class FakeTerminal:
@@ -431,7 +583,11 @@ def test_headless_app_fuzz():
         ["space"],                      # skip boot
         [],                             # initial scene render
         ["right"], ["right"], ["left"], # scene switching
-        ["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"],
+    ]
+    for k in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"):
+        scripted_batches.extend(([k], [], []))  # allow 0.25s fade-out to complete into each scene
+    key_0_done_batch = len(scripted_batches) - 1
+    scripted_batches += [
         ["v"], ["V"],                   # scene variants
         ["l"], ["1"], ["l"],            # style lock toggle + switch
         ["g"], ["G"],                   # style cycle
@@ -475,10 +631,16 @@ def test_headless_app_fuzz():
             show_companion=True,
         )
         off_colour: list[int] = []
+        visited_scenes: set[str] = set()
+        scene_at_zero: list[str] = []
 
         def on_read(n: int):
             if n and not _colours_ok(application.cv):
                 off_colour.append(n - 1)
+            if application.panel is None and getattr(application, "scene", None) is not None:
+                visited_scenes.add(application.scene.key)
+            if n == key_0_done_batch + 1 and getattr(application, "scene", None) is not None:
+                scene_at_zero.append(application.scene.key)
 
         fake_term = FakeTerminal(scripted_batches, size=(120, 36), on_read=on_read)
         application = app_mod.App(load_config(), load_state(), opts)
@@ -490,6 +652,12 @@ def test_headless_app_fuzz():
         f"the session read {fake_term.reads} key batches of {len(scripted_batches)}: it did not end at the last q"
     )
     assert not off_colour, f"colours out of [0,1] in the frames of key batches {off_colour}"
+    assert set(EXPECTED_SCENES) <= visited_scenes, (
+        f"keys 1..9,0 did not visit all 10 scenes: missing {sorted(set(EXPECTED_SCENES) - visited_scenes)}"
+    )
+    assert scene_at_zero == [EXPECTED_SCENES[9]], (
+        f"key '0' landed on {scene_at_zero}, expected {[EXPECTED_SCENES[9]]}"
+    )
     assert len(fake_term.frames) >= 20, f"App emitted too few frames: {len(fake_term.frames)}"
     assert Path(state_path()).exists(), "App shutdown did not persist state.json in temp XDG dir"
     saved = load_state()
@@ -1103,6 +1271,13 @@ def test_cli_smoke():
     res_list = subprocess.run([py, "-m", "junglekit", "--list"], capture_output=True, text=True, env=env, timeout=20)
     assert res_list.returncode == 0, f"CLI --list failed ({res_list.returncode}): {res_list.stderr}"
     rows = [line.split() for line in res_list.stdout.splitlines()]
+    for idx, key in enumerate(EXPECTED_SCENES, start=1):
+        assert any(len(row) >= 2 and row[0] == f"{idx}." and row[1] == key for row in rows), (
+            f"--list missing scene {idx}. {key}:\n{res_list.stdout}"
+        )
+    assert "breakmatrix" not in res_list.stdout and "reactor" not in res_list.stdout, (
+        f"--list still references removed scenes:\n{res_list.stdout}"
+    )
     for key, title in STYLE_TITLES.items():
         assert any(row[:2] == [key, title] and f"{GENRE_DEFAULT_BPMS[key]:.0f}" in row for row in rows), (
             f"--list has no row for the style {key} ({title}, {GENRE_DEFAULT_BPMS[key]:.0f} BPM):\n{res_list.stdout}"
@@ -1174,6 +1349,8 @@ def main() -> int:
         test_synthetic_telemetry()
         test_scene_registry_and_soak()
         test_scene_performance()
+        test_memory_budget()
+        test_procedural_variety()
         test_headless_app_fuzz()
         test_headless_app_engine_client()
         test_app_restarts_audio()

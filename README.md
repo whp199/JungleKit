@@ -96,7 +96,7 @@ turntables.
 
 | Key | Action |
 |---|---|
-| `←` `→` `pgup` `pgdn` `1`–`7` | scene (its style comes along unless the style is locked) |
+| `←` `→` `pgup` `pgdn` `1`–`9` `0` | scene (its style comes along unless the style is locked) |
 | `v` `V` | next / previous variant of the scene |
 | `g` `G` | next / previous style |
 | `b` `B` | next / previous mood |
@@ -124,18 +124,21 @@ or restores the stem, `M` mutes everything, `R` resets the faders to the style's
 
 ## Scenes
 
-Seven scenes draw to the music: the kick, snare, bass and pad levels, the slice the break is
+Ten scenes draw to the music: the kick, snare, bass and pad levels, the slice the break is
 playing, the chord, the section and the drops all reach the visuals about 47 times a second.
 
 | # | Key | Scene | Variants |
 |---|---|---|---|
-| 1 | `rave` | DJ booth, twin decks, club lasers, crowd | `warehouse`, `cyberpunk`, `sunset_fest` |
-| 2 | `highway` | midnight expressway at speed | `wangan`, `memphis`, `outrun` |
-| 3 | `jets` | fighter jets in formation, cockpit HUD | `canyon_run`, `mach_clouds`, `dogfight` |
-| 4 | `breakmatrix` | cyber tunnel and a live map of the break's slices | `glitch_core`, `acid_wire`, `crt_overload` |
-| 5 | `canopy` | night rainforest, lightning, a river that moves with the bass | `monsoon`, `biolum`, `dub_dawn` |
-| 6 | `skyline` | waterfront skyline whose windows are a spectrum analyser | `cobalt_dusk`, `amber_rain`, `emerald_night` |
-| 7 | `reactor` | plasma torus, stereo scope and beat ring | `plasma_ring`, `acid_torus`, `monochrome_scope` |
+| 1 | `rave` | 3D multi-cam DJ booth, twin decks, lasers, crowd | `warehouse`, `cyberpunk`, `sunset_fest`, `booth_pov`, `stage_orbit` |
+| 2 | `ark` | StasisKit Space Ark scanning an exoplanet of dancing flora & creatures | `exo_dawn`, `monsoon_scan`, `biolum_twilight`, `highland_mist` |
+| 3 | `campfire` | moonlit summer campfire party with Gemma, Neon & Claude | `lakeside`, `pine_meadow`, `beach_bonfire` |
+| 4 | `snowboard` | 1080° alpine snowboarding down infinite N64 slopes | `bluebird`, `alpenglow`, `night_powder` |
+| 5 | `kart` | first-person Mario Kart-style race against Gemma, Neon & Claude | `rainbow_road`, `koopa_coast`, `royal_raceway` |
+| 6 | `whiplash` | Gemma-chan teasing Claude on a 3D acoustic drum kit | `conservatory`, `carnegie_stage`, `midnight_practice` |
+| 7 | `highway` | midnight expressway at speed | `wangan`, `memphis`, `outrun` |
+| 8 | `jets` | fighter jets in formation, cockpit HUD | `canyon_run`, `mach_clouds`, `dogfight` |
+| 9 | `canopy` | night rainforest, lightning, a river that moves with the bass | `monsoon`, `biolum`, `dub_dawn` |
+| 10 (`0`) | `skyline` | waterfront skyline whose windows are a spectrum analyser | `cobalt_dusk`, `amber_rain`, `emerald_night` |
 
 Each scene brings a style of its own when you change to it, or start on it with `-s` or
 `start_scene`; press `l` to keep the style you have. A plain start comes back in the style and mood

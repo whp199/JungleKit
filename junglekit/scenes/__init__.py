@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Scene registry — the order here is the order of keys 1–7."""
+"""Scene registry — the order here is the order of keys 1–9, 0."""
 
 from __future__ import annotations
 
@@ -10,12 +10,15 @@ from .base import Scene
 
 _REGISTRY_SPEC: tuple[tuple[str, str], ...] = (
     ("rave", "RaveScene"),
+    ("ark", "ArkScene"),
+    ("campfire", "CampfireScene"),
+    ("snowboard", "SnowboardScene"),
+    ("kart", "KartScene"),
+    ("whiplash", "WhiplashScene"),
     ("highway", "HighwayScene"),
     ("jets", "JetsScene"),
-    ("breakmatrix", "BreakMatrixScene"),
     ("canopy", "CanopyScene"),
     ("skyline", "SkylineScene"),
-    ("reactor", "ReactorScene"),
 )
 
 SCENES: list[Type[Scene]] = []
@@ -43,14 +46,17 @@ def get_scene_class(query: str | int | None) -> Type[Scene] | None:
     if query is None or not SCENES:
         return None
     if isinstance(query, int):
-        if 1 <= query <= len(SCENES):
-            return SCENES[query - 1]
+        idx = 10 if query == 0 else query
+        if 1 <= idx <= len(SCENES):
+            return SCENES[idx - 1]
         return None
     s = str(query).strip().lower()
     if not s:
         return None
     if s.isascii() and s.isdecimal() and len(s) <= 4:
         idx = int(s)
+        if idx == 0:
+            idx = 10
         if 1 <= idx <= len(SCENES):
             return SCENES[idx - 1]
         return None
