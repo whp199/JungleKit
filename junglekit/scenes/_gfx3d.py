@@ -306,19 +306,22 @@ class FrameBuffer3D:
 # -----------------------------------------------------------------------------
 def _parse_point_lights(point_lights):
     """Normalize point light descriptors to list of (pos3, col3, rad)."""
-    out = []
     if not point_lights:
-        return out
+        return ()
+    out = []
     for pl in point_lights:
-        if isinstance(pl, dict):
-            pos = v3(pl["pos"])
-            col = v3(pl["color"])
-            rad = float(pl.get("radius", 12.0))
+        if (
+            isinstance(pl, tuple)
+            and len(pl) == 3
+            and isinstance(pl[0], np.ndarray)
+            and isinstance(pl[1], np.ndarray)
+            and isinstance(pl[2], float)
+        ):
+            out.append(pl)
+        elif isinstance(pl, dict):
+            out.append((v3(pl["pos"]), v3(pl["color"]), max(float(pl.get("radius", 12.0)), 1e-3)))
         else:
-            pos = v3(pl[0])
-            col = v3(pl[1])
-            rad = float(pl[2]) if len(pl) >= 3 else 12.0
-        out.append((pos, col, max(rad, 1e-3)))
+            out.append((v3(pl[0]), v3(pl[1]), max(float(pl[2]) if len(pl) >= 3 else 12.0, 1e-3)))
     return out
 
 

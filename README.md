@@ -73,7 +73,7 @@ A few ways to start it:
 ```bash
 junglekit                                   # where you left off (Atmospheric the very first time)
 junglekit -g atmospheric --genre-variant focus
-junglekit -g jungle --genre-variant rave -s canopy
+junglekit -g jungle --genre-variant rave -s rave
 junglekit --seed 7 -g liquid                # set number 7, in Liquid
 junglekit --no-audio                        # visuals only
 junglekit --screensaver                     # no HUD, scenes change by themselves, any key exits
@@ -148,14 +148,14 @@ playing, the chord, the section and the drops all reach the visuals about 47 tim
 |---|---|---|---|
 | 1 | `rave` | 3D multi-cam DJ booth, twin decks, lasers, crowd | `warehouse`, `cyberpunk`, `sunset_fest`, `booth_pov`, `stage_orbit` |
 | 2 | `ark` | StasisKit Space Ark scanning an exoplanet of dancing flora & creatures | `exo_dawn`, `monsoon_scan`, `biolum_twilight`, `highland_mist` |
-| 3 | `campfire` | moonlit summer campfire party with Gemma, Neon & Claude | `lakeside`, `pine_meadow`, `beach_bonfire` |
+| 3 | `campfire` | moonlit campfire under the landed Space Ark: crafting, tea, dancing & swimming | `lakeside`, `pine_meadow`, `beach_bonfire` |
 | 4 | `snowboard` | 1080° alpine snowboarding down infinite N64 slopes | `bluebird`, `alpenglow`, `night_powder` |
 | 5 | `kart` | first-person Mario Kart-style race against Gemma, Neon & Claude | `rainbow_road`, `koopa_coast`, `royal_raceway` |
 | 6 | `whiplash` | Gemma-chan teasing Claude on a 3D acoustic drum kit | `conservatory`, `carnegie_stage`, `midnight_practice` |
 | 7 | `highway` | midnight expressway at speed | `wangan`, `memphis`, `outrun` |
 | 8 | `jets` | fighter jets in formation, cockpit HUD | `canyon_run`, `mach_clouds`, `dogfight` |
-| 9 | `canopy` | night rainforest, lightning, a river that moves with the bass | `monsoon`, `biolum`, `dub_dawn` |
-| 10 (`0`) | `skyline` | waterfront skyline whose windows are a spectrum analyser | `cobalt_dusk`, `amber_rain`, `emerald_night` |
+| 9 | `pacman` | Pac-Man-ified chibi LLM-tans eating cakes, sweets & sharing hugs | `pastel_bakery`, `neon_arcade`, `tea_garden` |
+| 10 (`0`) | `band` | all 7 LLM-tans jamming live on 3D drums, grand piano, synths, guitar, bass, keytar & violin | `jazz_lounge`, `rooftop_twilight`, `festival_dome` |
 
 Each scene brings a style of its own when you change to it, or start on it with `-s` or
 `start_scene`; press `l` to keep the style you have. A plain start comes back in the style and mood

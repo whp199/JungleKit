@@ -5,15 +5,18 @@ Reference-accurate Gemma-chan (flowing wavy sky-cyan hair, navy beret + white-ri
 4-color G badge, sailor blouse + navy bow + pleated suspender skirt), sleek Neon-chan,
 and expressive stick-body Claude gather around a crackling 3D campfire beneath a
 StasisKit-grade cratered full moon, twinkling stars, drifting cloud veils, shooting
-stars, and a shimmering moonlit lake (or alpine Milky Way ridge / midnight ocean surf).
+stars, the monumental landed StasisKit Space Ark resting on hydraulic struts across
+the far moonlit shore/plateau, and a shimmering moonlit lake (or alpine Milky Way
+spring pond / midnight ocean surf).
 
 A seeded procedural party & weather director (driven by `self.rng`, `Drift`, and
 real musical section/track/energy events) evolves camera framing, summer breeze
-gusts, cloud veils over the moon, firefly flurries, and character storytelling
-(roasting & browning marshmallows, smug teasing, clapping/glowsticks, stoking spark
-bursts, tweaking the retro boombox on track changes, stargazing, and Claude bopping
-with stick-arms or drifting closer to the embers during quiet breakdowns) so no two
-moments ever feel looped.
+gusts, cloud veils over the moon, firefly flurries, and five distinct multi-activity
+character vignettes — crafting handmade paper lanterns at a glowing workbench,
+partying with fizzing golden sparklers & glowsticks, dancing beat-synced in the
+firelit clearing, drinking steaming moonlit tea beside a celadon teapot & toasting
+marshmallows, and swimming under the moonlight surrounded by concentric silver
+ripples — so no two moments ever feel looped.
 """
 
 from __future__ import annotations
@@ -61,6 +64,14 @@ from ._characters import (
     draw_gemma_3d,
     draw_neon_3d,
 )
+from .campfire_props import (
+    CraftStation,
+    TeaCorner,
+    build_landed_arks,
+    draw_sparkler_in_hand,
+    draw_swim_ripples,
+    draw_teacup_in_hand,
+)
 
 # -----------------------------------------------------------------------------
 # Variant visual looks & lighting palettes
@@ -72,7 +83,7 @@ _LOOKS = {
         "milky": np.array([0.034, 0.046, 0.092], F32),
         "moon_col": np.array([0.98, 0.95, 0.86], F32),
         "moon_halo": np.array([0.64, 0.78, 1.00], F32),
-        "moon_dir": normalize3((0.12, 0.182, -0.976)),
+        "moon_dir": normalize3((0.12, 0.162, -0.979)),
         "moon_radius": 0.068,
         "moon_sun": normalize3((-0.24, 0.14, 0.96)),  # near-full gibbous
         "cloud_col": np.array([0.11, 0.16, 0.27], F32),
@@ -107,7 +118,7 @@ _LOOKS = {
         "milky": np.array([0.092, 0.102, 0.205], F32),
         "moon_col": np.array([0.97, 0.96, 0.90], F32),
         "moon_halo": np.array([0.58, 0.74, 1.00], F32),
-        "moon_dir": normalize3((-0.14, 0.190, -0.972)),
+        "moon_dir": normalize3((-0.14, 0.186, -0.972)),
         "moon_radius": 0.062,
         "moon_sun": normalize3((0.36, 0.16, 0.92)),   # luminous waxing gibbous
         "cloud_col": np.array([0.09, 0.13, 0.25], F32),
@@ -142,7 +153,7 @@ _LOOKS = {
         "milky": np.array([0.030, 0.050, 0.092], F32),
         "moon_col": np.array([1.00, 0.96, 0.84], F32),
         "moon_halo": np.array([0.66, 0.82, 1.00], F32),
-        "moon_dir": normalize3((0.10, 0.180, -0.978)),
+        "moon_dir": normalize3((0.10, 0.160, -0.982)),
         "moon_radius": 0.070,
         "moon_sun": normalize3((-0.12, 0.08, 0.99)),  # glowing full moon
         "cloud_col": np.array([0.12, 0.18, 0.29], F32),
@@ -176,11 +187,23 @@ _LOOKS = {
 # Procedural camera framing presets: (az, dist, cam_y_delta, tgt_x, tgt_y_delta, fov)
 _CAM_FRAMINGS = {
     "hearth_wide":     ( 0.00, 5.75,  0.00,  0.00,  0.02, 50.0),
-    "gemma_tent":      (-0.24, 5.30, -0.05, -0.42,  0.02, 49.5),
-    "neon_claude_jam": ( 0.26, 5.32, -0.04,  0.40,  0.02, 49.5),
-    "stargaze_vista":  (-0.08, 6.08, -0.24,  0.05,  0.24, 52.0),
-    "intimate_hearth": ( 0.09, 5.12, -0.08,  0.00,  0.04, 49.5),
+    "gemma_tent":      (-0.22, 5.42, -0.04, -0.44,  0.02, 49.5),
+    "craft_focus":     (-0.18, 5.52, -0.02, -0.46,  0.02, 49.5),
+    "neon_claude_jam": ( 0.24, 5.38, -0.04,  0.40,  0.02, 49.5),
+    "stargaze_vista":  (-0.08, 6.08, -0.22,  0.04,  0.22, 52.0),
+    "intimate_hearth": ( 0.08, 5.20, -0.06,  0.00,  0.04, 49.5),
+    "dance_floor":     ( 0.02, 5.65,  0.08,  0.00,  0.04, 50.5),
+    "lakeside_swim":   (-0.14, 5.25,  0.16, -0.45,  0.08, 51.0),
 }
+
+# All five procedural summer night campsite activity vignettes (cycled via shuffled bag)
+_PARTY_MODES = (
+    "tea_party",
+    "craft_tea",
+    "dance_floor",
+    "party_sparklers",
+    "moonlit_swim",
+)
 
 
 # -----------------------------------------------------------------------------
@@ -574,35 +597,34 @@ class CampfireScene(Scene):
         r_far = periodic_noise(1, k_rid, beta=2.0, seed=int(rng.integers(1 << 30)))[0]
         r_mid = periodic_noise(1, k_rid, beta=1.35, seed=int(rng.integers(1 << 30)))[0]
         self._ridge_far = (0.042 + 0.095 * (r_far ** 1.25)).astype(F32)
-        self._ridge_alp = (0.058 + 0.145 * (r_far ** 1.15) + 0.036 * np.abs(r_mid - 0.5)).astype(F32)
+        self._ridge_alp = (0.046 + 0.106 * (r_far ** 1.15) + 0.028 * np.abs(r_mid - 0.5)).astype(F32)
         self._ridge_near = (0.014 + 0.042 * r_mid + 0.018 * (r_mid > 0.45)).astype(F32)
 
         # Shooting stars: list of [dir0(3), vel(3), age, life]
         self._meteors: list[list] = []
         self._meteor_cd = float(rng.uniform(1.8, 3.8))
 
-        # Static 3D campfire boulder ring (10 plump varied river stones)
+        # Static 3D campfire boulder ring (8 plump varied river stones)
         self._stones = []
-        n_stones = 10
+        n_stones = 8
         for i in range(n_stones):
             ang = (2.0 * math.pi * i) / n_stones + float(rng.uniform(-0.10, 0.10))
             rr = float(rng.uniform(0.84, 0.96))
             sx = math.cos(ang) * rr
             sz = math.sin(ang) * rr
-            rx = float(rng.uniform(0.20, 0.28))
-            ry = float(rng.uniform(0.13, 0.19))
-            rz = float(rng.uniform(0.18, 0.26))
+            rx = float(rng.uniform(0.24, 0.32))
+            ry = float(rng.uniform(0.14, 0.20))
+            rz = float(rng.uniform(0.20, 0.28))
             sh = float(rng.uniform(0.78, 1.18))
             col = np.array([0.28, 0.27, 0.29], F32) * sh
             self._stones.append((np.array([sx, ry * 0.65, sz], F32), (rx, ry, rz), _rot_y(ang), col))
 
-        # Crossed charred campfire logs (5 logs stacked in a cozy teepee/cradle)
+        # Crossed charred campfire logs (4 logs stacked in a cozy teepee/cradle)
         self._fire_logs = [
-            (v3(-0.62, 0.08, 0.24), v3(0.18, 0.44, -0.06), 0.085, 0.068),
-            (v3(0.58, 0.09, 0.26), v3(-0.16, 0.46, -0.08), 0.082, 0.065),
-            (v3(-0.10, 0.08, -0.64), v3(0.06, 0.48, 0.14), 0.088, 0.066),
-            (v3(-0.46, 0.10, -0.40), v3(0.28, 0.36, 0.22), 0.078, 0.064),
-            (v3(0.42, 0.10, -0.44), v3(-0.26, 0.38, 0.24), 0.076, 0.062),
+            (v3(-0.62, 0.08, 0.24), v3(0.18, 0.44, -0.06), 0.088, 0.068),
+            (v3(0.58, 0.09, 0.26), v3(-0.16, 0.46, -0.08), 0.085, 0.066),
+            (v3(-0.10, 0.08, -0.64), v3(0.06, 0.48, 0.14), 0.090, 0.068),
+            (v3(-0.44, 0.10, -0.40), v3(0.26, 0.38, 0.22), 0.080, 0.065),
         ]
 
         # Glowing coal ember bed particles
@@ -627,11 +649,11 @@ class CampfireScene(Scene):
             (7.8, -4.8, 7.0, 1.80),
         ]
         pine_specs_meadow = pine_specs_lake + [
-            (-4.2, -10.5, 4.9, 1.45),
-            (4.1, -10.2, 4.8, 1.42),
-            (-6.8, -9.8, 6.4, 1.75),
-            (6.9, -9.8, 6.2, 1.72),
-            (1.6, -15.5, 4.6, 1.35),
+            (-4.9, -10.5, 4.9, 1.45),
+            (7.6, -10.2, 5.1, 1.46),
+            (-7.0, -9.8, 6.4, 1.75),
+            (9.4, -9.8, 6.2, 1.72),
+            (-6.2, -14.8, 4.8, 1.38),
         ]
         palm_specs_beach = [
             (-4.9, 0.5, 3.65, 1.15, -0.25),
@@ -645,6 +667,11 @@ class CampfireScene(Scene):
         self._pines_meadow = _build_pine_forest(rng, pine_specs_meadow)
         self._palms_beach = _build_palm_grove(rng, palm_specs_beach)
         self._grass = _build_grass_tufts(rng, 185)
+
+        # Wave 3: Landed StasisKit Space Ark (per variant) + Craft Workbench + Tea Corner
+        self._arks = build_landed_arks()
+        self._craft_station = CraftStation()
+        self._tea_corner = TeaCorner()
 
         # Cozy glowing camping tent cleanly visible to the left of Gemma-chan
         self._tent_pos = (-4.42, 0.0, -1.65)
@@ -757,19 +784,34 @@ class CampfireScene(Scene):
         self._cam_tyd = 0.0
         self._cam_fov = 50.0
 
-        # ---- Wave 2 Procedural Character Storytelling State Machines ----
-        # Gemma-chan: "roast" -> "admire", "tease", "clap_vibe", "stoke"
+        # ---- Wave 3 Coordinated 5-Activity Procedural Storytelling Director ----
+        # Shuffled non-repeating bag guarantees crafting, partying, dancing, tea,
+        # and moonlit swimming all emerge organically across every night!
+        bag_init = list(_PARTY_MODES)
+        rng.shuffle(bag_init)
+        self._party_mode = bag_init.pop(0)
+        self._party_bag = bag_init
+        self._party_t = float(rng.uniform(11.0, 14.5))
+        self._party_elapsed = 0.0
+        self._swimmer = "gemma" if rng.random() < 0.55 else "neon"
+        self._craft_count = 2  # starts with 2 hanging handmade lanterns, grows up to 4!
+
+        # Gemma-chan: smooth world pose + cozy hearth micro-beats
         self._gemma_act = "roast"
         self._gemma_t = float(rng.uniform(7.5, 11.5))
         self._mallow_toast = float(rng.uniform(0.15, 0.45))  # 0=white, 1=golden-caramel
         self._stoke_boost = 0.0
         self._stoke_sparked = False
+        self._gemma_pos = np.array([-2.02, 0.08, 0.24], F32)
+        self._gemma_seated = True
         self._gemma_yaw_cur = 0.50
         self._gemma_pitch_cur = 0.0
 
-        # Neon-chan: "sway", "boombox", "stargaze", "cheer"
+        # Neon-chan: smooth world pose + boombox / stargaze micro-beats
         self._neon_act = "sway"
         self._neon_t = float(rng.uniform(8.0, 13.0))
+        self._neon_pos = np.array([2.04, 0.08, 0.28], F32)
+        self._neon_seated = True
         self._neon_yaw_cur = -0.52
         self._neon_pitch_cur = 0.0
         self._boom_tweak_glow = 0.0
@@ -779,6 +821,7 @@ class CampfireScene(Scene):
         self._claude_t = float(rng.uniform(7.0, 12.0))
         self._claude_xz = np.array([0.96, -1.00], F32)
         self._claude_yaw_cur = -0.22
+        self._sync_initial_party_pose()
 
         # Musical transition trackers
         self._last_section = ""
@@ -855,9 +898,121 @@ class CampfireScene(Scene):
             self._fb = None
         self._held = None
 
+    def _var_key(self) -> str:
+        return self.variants[self.variant % len(self.variants)]
+
     def _look(self) -> dict:
-        key = self.variants[self.variant % len(self.variants)]
-        return _LOOKS[key]
+        return _LOOKS[self._var_key()]
+
+    def _water_depth_at(self, x: float, z: float, look: dict) -> float:
+        """Return 0.0 on dry land -> 1.0 chest-deep in the moonlit lake/pond/surf."""
+        if look["has_lake"]:
+            z_sh = -3.65 + 0.55 * math.sin(x * 0.28) + 0.22 * math.cos(x * 0.64)
+            return max(0.0, min(1.0, (z_sh - z) / 0.85))
+        if look["has_ocean"]:
+            z_sh = -4.45 + 0.48 * math.sin(x * 0.22) + 0.18 * math.cos(x * 0.55)
+            return max(0.0, min(1.0, (z_sh - z) / 0.85))
+        # Pine meadow moonlit alpine spring pond
+        rx = 3.15 + 0.24 * math.sin(z * 1.1)
+        rz = 1.90 + 0.18 * math.cos(x * 0.95)
+        r = math.hypot((x + 1.65) / rx, (z + 5.15) / rz)
+        dist_in = (1.0 - r) * 1.90
+        return max(0.0, min(1.0, dist_in / 0.80))
+
+    def _party_targets(self, t: float, look: dict):
+        """Return target (g_pos3, g_yaw, g_pitch, g_seated, n_pos3, n_yaw, n_pitch, n_seated)."""
+        pm = self._party_mode
+        if pm == "craft_tea":
+            # Gemma stands behind the glowing craft workbench facing 3/4 toward camera & bench!
+            g_p = (-3.38, 0.0, -0.34)
+            g_yaw, g_pit, g_seat = 0.46, 0.08, False
+            # Neon relaxes on the right sitting log sipping steaming moonlit tea!
+            n_p = (2.04, 0.08, 0.28)
+            n_yaw, n_pit, n_seat = -0.52, -0.02, True
+        elif pm == "party_sparklers":
+            # Both companions stand hyped by the roaring campfire waving sparklers & glowsticks!
+            g_p = (-1.72, 0.0, 0.84)
+            g_yaw, g_pit, g_seat = 0.42, 0.0, False
+            n_p = (1.72, 0.0, 0.82)
+            n_yaw, n_pit, n_seat = -0.42, 0.0, False
+        elif pm == "dance_floor":
+            # Beat-synced firelit clearing dance (framed wide so Stick-Body Claude shines cleanly too!)
+            sw = 0.18 * math.sin(t * 2.4)
+            sz = 0.12 * math.cos(t * 2.4)
+            spin_phase = (t * 0.22) % 1.0
+            twirl_g = (2.0 * math.pi * ((spin_phase - 0.82) / 0.18)) if spin_phase > 0.82 else 0.0
+            spin_n = ((t * 0.22 + 0.5) % 1.0)
+            twirl_n = (2.0 * math.pi * ((spin_n - 0.82) / 0.18)) if spin_n > 0.82 else 0.0
+            g_p = (-1.70 + sw, 0.0, 1.08 + sz)
+            g_yaw, g_pit, g_seat = 0.32 + twirl_g, 0.0, False
+            n_p = (1.72 - sw, 0.0, 1.06 - sz)
+            n_yaw, n_pit, n_seat = -0.32 - twirl_n, 0.0, False
+        elif pm == "moonlit_swim":
+            # One companion glides in the moonlit lake/pond/surf while the other waves from shore!
+            swim_z0 = -5.45 if look["has_ocean"] else (-4.85 if look["has_lake"] else -5.05)
+            sx = -1.65 + 0.62 * math.sin(t * 0.62)
+            sz = swim_z0 + 0.28 * math.cos(t * 0.52)
+            svx = 0.62 * 0.62 * math.cos(t * 0.62)
+            s_yaw = 0.48 * math.sin(math.atan2(svx, 0.45))
+            if self._swimmer == "gemma":
+                g_p = (sx, -0.95 * 1.26, sz)
+                g_yaw, g_pit, g_seat = s_yaw, 0.04, False
+                n_p = (1.92, 0.0, 0.78)
+                n_yaw, n_pit, n_seat = -0.46, 0.0, False
+            else:
+                # Shore companion always waves from the open right shore so the left-center swim vista is 100% clear!
+                g_p = (1.92, 0.0, 0.78)
+                g_yaw, g_pit, g_seat = -0.46, 0.0, False
+                n_p = (sx, -0.95 * 1.26, sz)
+                n_yaw, n_pit, n_seat = s_yaw, 0.04, False
+        else:  # "tea_party" (cozy seated moonlit tea & marshmallow roasting!)
+            g_p = (-2.02, 0.08, 0.24)
+            g_yaw = 0.64 if self._gemma_act == "tease" else (0.56 if self._gemma_act == "stoke" else 0.48)
+            g_pit = 0.14 if self._gemma_act == "stoke" else (-0.06 if self._gemma_act == "admire" else 0.0)
+            g_seat = True
+            n_p = (2.04, 0.08, 0.28)
+            n_yaw = -0.82 if self._neon_act == "boombox" else (-0.44 if self._neon_act == "stargaze" else -0.52)
+            n_pit = -0.20 if self._neon_act == "stargaze" else (0.10 if self._neon_act == "boombox" else 0.0)
+            n_seat = True
+        return g_p, g_yaw, g_pit, g_seat, n_p, n_yaw, n_pit, n_seat
+
+    def _sync_initial_party_pose(self) -> None:
+        look = self._look()
+        g_p, g_yaw, g_pit, g_seat, n_p, n_yaw, n_pit, n_seat = self._party_targets(0.0, look)
+        self._gemma_pos[:] = v3(g_p)
+        self._gemma_yaw_cur = g_yaw
+        self._gemma_pitch_cur = g_pit
+        self._gemma_seated = g_seat
+        self._neon_pos[:] = v3(n_p)
+        self._neon_yaw_cur = n_yaw
+        self._neon_pitch_cur = n_pit
+        self._neon_seated = n_seat
+        cm_map = {
+            "craft_tea": "craft_focus",
+            "moonlit_swim": "lakeside_swim",
+            "dance_floor": "dance_floor",
+            "party_sparklers": "intimate_hearth",
+            "tea_party": "hearth_wide",
+        }
+        self._cam_mode = cm_map.get(self._party_mode, "hearth_wide")
+        t_az, t_dist, t_yd, t_tx, t_tyd, t_fov = _CAM_FRAMINGS[self._cam_mode]
+        self._cam_az, self._cam_dist, self._cam_yd = t_az, t_dist, t_yd
+        self._cam_tx, self._cam_tyd, self._cam_fov = t_tx, t_tyd, t_fov
+
+    def _pick_next_party_mode(self, prefer: tuple[str, ...] | None = None) -> str:
+        rng = self.rng
+        if not self._party_bag:
+            bag = list(_PARTY_MODES)
+            rng.shuffle(bag)
+            if bag[0] == self._party_mode and len(bag) > 1:
+                bag[0], bag[-1] = bag[-1], bag[0]
+            self._party_bag = bag
+        if prefer:
+            for p in prefer:
+                if p in self._party_bag:
+                    self._party_bag.remove(p)
+                    return p
+        return self._party_bag.pop(0)
 
     @staticmethod
     def _safe_f(val, lo: float = 0.0, hi: float = 1.5, default: float = 0.0) -> float:
@@ -918,25 +1073,64 @@ class CampfireScene(Scene):
         # Subtle moonlight softening when heavy cloud cover sweeps over the moon
         self._moon_cloud_dim = float(np.clip(1.06 - 0.22 * max(0.0, self._cloud_veil - 0.55), 0.76, 1.06))
 
-        # 2. Procedural Camera Framing Director (smooth non-repeating shifts!)
+        # 2. Wave 3 Coordinated 5-Activity Procedural Vignette Director!
+        self._party_t -= dt
+        self._party_elapsed += dt
+        want_switch = self._party_t <= 0.0
+        prefer_modes: tuple[str, ...] | None = None
+        if not want_switch and self._party_elapsed >= 5.5:
+            if drop_edge and self._party_mode in ("tea_party", "craft_tea"):
+                want_switch = True
+                prefer_modes = ("dance_floor", "party_sparklers")
+            elif bd_edge and self._party_mode in ("dance_floor", "party_sparklers"):
+                want_switch = True
+                prefer_modes = ("moonlit_swim", "tea_party")
+
+        if want_switch:
+            if self._party_mode == "craft_tea":
+                self._craft_count = min(4, self._craft_count + 1)
+            self._party_mode = self._pick_next_party_mode(prefer=prefer_modes)
+            self._party_t = float(rng.uniform(11.0, 15.0))
+            self._party_elapsed = 0.0
+            if self._party_mode == "moonlit_swim":
+                self._swimmer = "neon" if self._swimmer == "gemma" else "gemma"
+            elif self._party_mode == "party_sparklers":
+                self._spawn_spark_burst(count=14, boost=1.20)
+            # Align camera framing organically with the new campsite vignette!
+            cam_pools = {
+                "craft_tea":       ("craft_focus", "gemma_tent"),
+                "moonlit_swim":    ("lakeside_swim",),
+                "dance_floor":     ("dance_floor", "hearth_wide"),
+                "party_sparklers": ("intimate_hearth", "hearth_wide"),
+                "tea_party":       ("hearth_wide", "stargaze_vista", "neon_claude_jam"),
+            }
+            cpool = cam_pools[self._party_mode]
+            self._cam_mode = cpool[int(rng.integers(0, len(cpool)))]
+            self._cam_mode_t = float(rng.uniform(9.5, 16.0))
+
+        # 2B. Procedural Camera Framing Director (smooth non-repeating shifts!)
         self._cam_mode_t -= dt
         if self._cam_mode_t <= 0.0 or bd_edge or drop_edge or track_changed:
-            if bd_edge:
+            if self._party_mode == "moonlit_swim":
+                pool = ("lakeside_swim",)
+            elif self._party_mode == "craft_tea":
+                pool = ("craft_focus", "gemma_tent", "hearth_wide")
+            elif bd_edge:
                 pool = ("stargaze_vista", "gemma_tent", "hearth_wide")
             elif drop_edge:
-                pool = ("intimate_hearth", "neon_claude_jam", "hearth_wide")
+                pool = ("dance_floor", "intimate_hearth", "neon_claude_jam")
             elif track_changed:
                 pool = ("neon_claude_jam", "hearth_wide", "gemma_tent")
             else:
-                pool = tuple(k for k in _CAM_FRAMINGS if k != self._cam_mode)
+                pool = tuple(k for k in _CAM_FRAMINGS if k not in (self._cam_mode, "lakeside_swim"))
             self._cam_mode = pool[int(rng.integers(0, len(pool)))]
-            self._cam_mode_t = float(rng.uniform(10.0, 18.0))
+            self._cam_mode_t = float(rng.uniform(10.0, 17.5))
 
         t_az, t_dist, t_yd, t_tx, t_tyd, t_fov = _CAM_FRAMINGS[self._cam_mode]
-        az_w = 0.09 * self._cam_az_drift.step(dt)
-        r_w = 0.24 * self._cam_r_drift.step(dt)
-        y_w = 0.09 * self._cam_y_drift.step(dt)
-        ease = min(1.0, dt * 0.85)
+        az_w = 0.08 * self._cam_az_drift.step(dt)
+        r_w = 0.22 * self._cam_r_drift.step(dt)
+        y_w = 0.08 * self._cam_y_drift.step(dt)
+        ease = min(1.0, dt * 0.95)
         self._cam_az += ((t_az + az_w) - self._cam_az) * ease
         self._cam_dist += ((t_dist + r_w) - self._cam_dist) * ease
         self._cam_yd += ((t_yd + y_w) - self._cam_yd) * ease
@@ -1035,16 +1229,35 @@ class CampfireScene(Scene):
         self._claude_xz[1] += F32((cz_t - float(self._claude_xz[1])) * ce)
         self._claude_yaw_cur += (cyaw_t - self._claude_yaw_cur) * ce
 
-        # Smoothly ease Gemma & Neon poses
-        g_yaw_t = 0.64 if self._gemma_act == "tease" else (0.56 if self._gemma_act == "stoke" else 0.48)
-        g_pit_t = 0.14 if self._gemma_act == "stoke" else (-0.06 if self._gemma_act == "admire" else 0.0)
-        self._gemma_yaw_cur += (g_yaw_t - self._gemma_yaw_cur) * min(1.0, dt * 2.5)
-        self._gemma_pitch_cur += (g_pit_t - self._gemma_pitch_cur) * min(1.0, dt * 2.5)
+        # Smoothly glide Gemma & Neon world positions + natural water wading depth!
+        g_p, g_yaw_t, g_pit_t, g_seat, n_p, n_yaw_t, n_pit_t, n_seat = self._party_targets(self.t, look)
+        move_e = min(1.0, dt * 2.8)
+        self._gemma_pos[0] += F32((g_p[0] - float(self._gemma_pos[0])) * move_e)
+        self._gemma_pos[2] += F32((g_p[2] - float(self._gemma_pos[2])) * move_e)
+        g_wd = self._water_depth_at(float(self._gemma_pos[0]), float(self._gemma_pos[2]), look)
+        g_land_y = 0.08 if g_seat else 0.0
+        g_y_t = g_land_y * (1.0 - g_wd) + (-0.95 * 1.26) * g_wd
+        self._gemma_pos[1] += F32((g_y_t - float(self._gemma_pos[1])) * min(1.0, dt * 5.0))
+        self._gemma_seated = g_seat and (math.hypot(float(self._gemma_pos[0]) - g_p[0], float(self._gemma_pos[2]) - g_p[2]) < 0.28)
+        # Allow clean fast spin in dance_floor without laggy angle wrapping
+        if self._party_mode == "dance_floor":
+            self._gemma_yaw_cur = g_yaw_t
+        else:
+            self._gemma_yaw_cur += (g_yaw_t - self._gemma_yaw_cur) * min(1.0, dt * 2.8)
+        self._gemma_pitch_cur += (g_pit_t - self._gemma_pitch_cur) * min(1.0, dt * 2.8)
 
-        n_yaw_t = -0.82 if self._neon_act == "boombox" else (-0.44 if self._neon_act == "stargaze" else -0.52)
-        n_pit_t = -0.20 if self._neon_act == "stargaze" else (0.10 if self._neon_act == "boombox" else 0.0)
-        self._neon_yaw_cur += (n_yaw_t - self._neon_yaw_cur) * min(1.0, dt * 2.4)
-        self._neon_pitch_cur += (n_pit_t - self._neon_pitch_cur) * min(1.0, dt * 2.4)
+        self._neon_pos[0] += F32((n_p[0] - float(self._neon_pos[0])) * move_e)
+        self._neon_pos[2] += F32((n_p[2] - float(self._neon_pos[2])) * move_e)
+        n_wd = self._water_depth_at(float(self._neon_pos[0]), float(self._neon_pos[2]), look)
+        n_land_y = 0.08 if n_seat else 0.0
+        n_y_t = n_land_y * (1.0 - n_wd) + (-0.95 * 1.26) * n_wd
+        self._neon_pos[1] += F32((n_y_t - float(self._neon_pos[1])) * min(1.0, dt * 5.0))
+        self._neon_seated = n_seat and (math.hypot(float(self._neon_pos[0]) - n_p[0], float(self._neon_pos[2]) - n_p[2]) < 0.28)
+        if self._party_mode == "dance_floor":
+            self._neon_yaw_cur = n_yaw_t
+        else:
+            self._neon_yaw_cur += (n_yaw_t - self._neon_yaw_cur) * min(1.0, dt * 2.8)
+        self._neon_pitch_cur += (n_pit_t - self._neon_pitch_cur) * min(1.0, dt * 2.8)
 
     def update(self, dt: float, telem: Telemetry | None = None):
         dt = max(0.0, min(0.15, float(dt))) if math.isfinite(float(dt)) else 1.0 / 30.0
@@ -1346,8 +1559,12 @@ class CampfireScene(Scene):
             z_shore = F32(-4.45) + F32(0.48) * np.sin(wx * F32(0.22)) + F32(0.18) * np.cos(wx * F32(0.55))
             is_water = wz < z_shore
         else:
-            z_shore = np.full_like(wx, F32(-999.0))
-            is_water = np.zeros(len(wx), dtype=bool)
+            # Pine meadow: glowing moonlit alpine spring pond nestled in the back-left clearing!
+            pond_rx = F32(3.15) + F32(0.24) * np.sin(wz * F32(1.1))
+            pond_rz = F32(1.90) + F32(0.18) * np.cos(wx * F32(0.95))
+            pond_r = np.sqrt(((wx + F32(1.65)) / pond_rx) ** 2 + ((wz + F32(5.15)) / pond_rz) ** 2)
+            is_water = pond_r < F32(1.0)
+            z_shore = wz + np.maximum(F32(0.0), F32(1.0) - pond_r) * F32(1.90)
 
         out_rgb = np.empty((len(wx), 3), F32)
         out_mat = np.full(len(wx), U8(MAT_TERRAIN), U8)
@@ -1439,6 +1656,16 @@ class CampfireScene(Scene):
                 + f_col_align * (F32(0.18) + F32(0.82) * rip_flick) * F32(0.82)
             ) * fire_att
             wcol = wcol + fire_ref[:, None] * fire_col * F32(0.72)
+
+            # Subtle shimmering emerald-gold Hydroponics Dome reflection of the Landed Space Ark!
+            ark = self._arks[self._var_key()]
+            ark_x = float(ark.dome_center[0])
+            ark_z = float(ark.dome_center[2])
+            ark_align = np.exp(-np.square((x_w - F32(ark_x)) / F32(3.4)))
+            ark_zfade = np.exp(-np.maximum(F32(0.0), z_w - F32(ark_z)) * F32(0.052))
+            ark_ref = ark_align * ark_zfade * (F32(0.32) + F32(0.68) * ripple_gate) * F32(0.34 + 0.14 * self._pad_s)
+            ark_col = np.array([0.24, 0.88, 0.58], F32) * F32(0.74) + np.array([0.96, 0.72, 0.30], F32) * F32(0.26)
+            wcol = wcol + ark_ref[:, None] * ark_col
 
             dist_shore = z_shore[wi] - z_w
             if look["has_ocean"]:
@@ -1536,10 +1763,16 @@ class CampfireScene(Scene):
                     att_tk = F32(1.0) / (F32(1.0) + d2_tk / F32(2.8))
                     g_lit = g_lit + albedo * np.array([1.00, 0.56, 0.18], F32) * (att_tk * F32(0.52))[:, None]
 
-            # Grounded soft contact shadows under logs, companions, stick-body Claude, stump & tent!
+            # Grounded soft contact shadows under logs, craft bench, tea stump, moving companions & tent!
             sh = np.ones(len(x_g), F32)
-            sh *= F32(1.0) - F32(0.52) * np.exp(-(((x_g + F32(2.02)) / F32(0.86)) ** 2 + ((z_g - F32(0.24)) / F32(0.56)) ** 2))
-            sh *= F32(1.0) - F32(0.52) * np.exp(-(((x_g - F32(2.04)) / F32(0.86)) ** 2 + ((z_g - F32(0.28)) / F32(0.56)) ** 2))
+            sh *= F32(1.0) - F32(0.46) * np.exp(-(((x_g + F32(2.02)) / F32(0.86)) ** 2 + ((z_g - F32(0.24)) / F32(0.56)) ** 2))
+            sh *= F32(1.0) - F32(0.46) * np.exp(-(((x_g - F32(2.04)) / F32(0.86)) ** 2 + ((z_g - F32(0.28)) / F32(0.56)) ** 2))
+            sh *= F32(1.0) - F32(0.44) * np.exp(-(((x_g + F32(3.16)) / F32(0.58)) ** 2 + ((z_g - F32(0.14)) / F32(0.40)) ** 2))
+            sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - F32(2.74)) / F32(0.38)) ** 2 + ((z_g - F32(0.24)) / F32(0.38)) ** 2))
+            if float(self._gemma_pos[1]) > -0.25:
+                sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._gemma_pos[0]) / F32(0.44)) ** 2 + ((z_g - self._gemma_pos[2]) / F32(0.40)) ** 2))
+            if float(self._neon_pos[1]) > -0.25:
+                sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._neon_pos[0]) / F32(0.44)) ** 2 + ((z_g - self._neon_pos[2]) / F32(0.40)) ** 2))
             sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._claude_xz[0]) / F32(0.36)) ** 2 + ((z_g - self._claude_xz[1]) / F32(0.32)) ** 2))
             sh *= F32(1.0) - F32(0.48) * np.exp(-(((x_g - F32(1.50)) / F32(0.44)) ** 2 + ((z_g + F32(1.38)) / F32(0.44)) ** 2))
             if look["has_tent"]:
@@ -1639,6 +1872,10 @@ class CampfireScene(Scene):
         bark_b = np.array([0.16, 0.10, 0.07], F32)
         wood_cut = np.array([0.52, 0.36, 0.21], F32)
         fire_only = point_lights[:1]
+
+        # 0. Monumental Landed StasisKit Space Ark resting on far moonlit shore/plateau!
+        # Drawn before foreground trees/props so pines, palms & companions Z-occlude it cleanly.
+        self._arks[self._var_key()].draw(fb, cam, look, t, self._pad_s, self._moon_cloud_dim)
 
         # 1. Trees (Pines or Beach Palms) — matte bark (spec=0.0) + fire_only for crisp speed
         if look["has_palms"]:
@@ -1759,12 +1996,9 @@ class CampfireScene(Scene):
         bcen = self._boom_center
         hl = bcen + Rb @ v3(-0.29, 0.29, 0.0)
         hr = bcen + Rb @ v3(0.29, 0.29, 0.0)
-        draw_capsule_3d(fb, cam, bcen + Rb @ v3(-0.29, 0.19, 0.0), hl, 0.022, v3(0.55, 0.60, 0.68),
-                        mat_id=MAT_METAL, light_dir=mdir, light_col=lcol, point_lights=fire_only, spec=0.5)
-        draw_capsule_3d(fb, cam, bcen + Rb @ v3(0.29, 0.19, 0.0), hr, 0.022, v3(0.55, 0.60, 0.68),
-                        mat_id=MAT_METAL, light_dir=mdir, light_col=lcol, point_lights=fire_only, spec=0.5)
-        draw_capsule_3d(fb, cam, hl, hr, 0.024, v3(0.62, 0.68, 0.76),
-                        mat_id=MAT_METAL, light_dir=mdir, light_col=lcol, point_lights=fire_only, spec=0.55)
+        h_p0 = np.stack((bcen + Rb @ v3(-0.29, 0.19, 0.0), hl, hr), axis=0)
+        h_p1 = np.stack((hl, hr, bcen + Rb @ v3(0.29, 0.19, 0.0)), axis=0)
+        draw_line_3d(fb, cam, h_p0, h_p1, v3(0.62, 0.68, 0.76), width_px=1.1, mat_id=MAT_METAL)
 
         thump = 0.020 * self._kick_s + 0.012 * self._bass_s + 0.012 * self._boom_tweak_glow
         for sx_sp in (-0.27, 0.27):
@@ -1857,12 +2091,25 @@ class CampfireScene(Scene):
             fb, cam, r1, (0.20, 0.20, 0.08), wood_cut, rot=_rot_y(-0.75),
             mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
         )
-        for fy_off, fx_off in ((0.09, -0.14), (0.09, 0.04), (0.22, -0.05)):
+        for fy_off, fx_off in ((0.09, -0.10), (0.20, -0.02)):
             draw_capsule_3d(
                 fb, cam, v3(-1.45 + fx_off, fy_off, -1.65), v3(-0.92 + fx_off, fy_off, -1.95),
-                0.085, log_bark, mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol,
+                0.095, log_bark, mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol,
                 amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
             )
+
+        # 5B. Cozy Craft Workbench (+ hanging paper lanterns) & Moonlit Tea Corner!
+        self._craft_station.draw(
+            fb, cam, look, fire_only, t,
+            active=(self._party_mode == "craft_tea"),
+            craft_count=self._craft_count,
+            wind_x=self._wind_x,
+        )
+        self._tea_corner.draw(
+            fb, cam, look, fire_only, t,
+            active=(self._party_mode in ("tea_party", "craft_tea")),
+            wind_x=self._wind_x,
+        )
 
         # 6. Hero Campfire Ring Boulders, Glowing Coal Bed & Crossed Charred Timber Logs
         for cen, rad, rot, col in self._stones:
@@ -1909,9 +2156,11 @@ class CampfireScene(Scene):
         telem: Telemetry,
         char_lights: list,
         claude_pos: np.ndarray,
+        fire_col: np.ndarray,
     ) -> None:
         t = self.t
         mdir = look["moon_dir"]
+        pm = self._party_mode
         beat_ph = self._safe_f(telem.beat_phase, 0.0, 1.0, (t * 2.8) % 1.0)
         is_drop = bool(telem.is_drop) or self._energy_s > 0.68
         bob = 0.028 * self._kick_s + 0.015 * math.sin(beat_ph * 2.0 * math.pi)
@@ -1920,16 +2169,41 @@ class CampfireScene(Scene):
         blink_g = (t % 4.3) > 4.14
         blink_n = ((t + 1.9) % 5.1) > 4.94
 
-        # ---- 1. Reference-Accurate Gemma-chan (Left sitting log!) ----
-        g_pos = v3(-2.02, 0.08, 0.24)
-        g_yaw = self._gemma_yaw_cur + 0.05 * math.sin(t * 0.72)
+        # ---- 1. Reference-Accurate Gemma-chan (All 5 Procedural Activities!) ----
+        g_wd = self._water_depth_at(float(self._gemma_pos[0]), float(self._gemma_pos[2]), look)
+        g_swimming = g_wd > 0.35
+        g_seated = bool(self._gemma_seated) and not g_swimming
+        g_sc = 1.26 if g_swimming else 1.22
+        g_hop = 0.0
+        if pm == "dance_floor" and not g_swimming:
+            g_hop = 0.065 * self._kick_s + 0.045 * abs(math.sin(beat_ph * math.pi))
+        elif pm == "party_sparklers" and not g_swimming:
+            g_hop = 0.032 * self._kick_s
+        elif g_swimming:
+            g_hop = 0.045 * math.sin(t * 3.1)
+
+        g_pos = v3(float(self._gemma_pos[0]), float(self._gemma_pos[1]) + g_hop, float(self._gemma_pos[2]))
+        g_yaw = self._gemma_yaw_cur + (0.0 if pm == "dance_floor" else 0.045 * math.sin(t * 0.72))
         g_pitch = self._gemma_pitch_cur
-        g_roll = 0.042 * math.sin(t * 2.3)
-        g_sc = 1.22
+        g_roll = (
+            0.11 * math.sin(beat_ph * 2.0 * math.pi)
+            if pm == "dance_floor"
+            else (0.07 * math.sin(t * 4.8) if g_swimming else 0.042 * math.sin(t * 2.3))
+        )
 
         g_act = self._gemma_act
         if blink_g:
             g_expr = "blink"
+        elif g_swimming:
+            g_expr = "wink" if (int(t * 0.7) % 3) == 1 else "happy"
+        elif pm == "craft_tea":
+            g_expr = "happy" if (int(t * 0.6) % 2) == 0 else "smug"
+        elif pm == "dance_floor":
+            g_expr = "hype" if is_drop else "happy"
+        elif pm == "party_sparklers":
+            g_expr = "hype" if is_drop else "wink"
+        elif pm == "moonlit_swim":
+            g_expr = "happy"
         elif g_act == "admire":
             g_expr = "happy"
         elif g_act == "tease":
@@ -1941,52 +2215,76 @@ class CampfireScene(Scene):
         else:
             g_expr = "happy" if self._lead_s > 0.60 else "smug"
 
-        # Seated slender white tights & glossy black Mary Jane shoes resting naturally on the ground!
         Rg = _rot_y(g_yaw)
-        for sx in (-1.0, 1.0):
-            knee = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.11, 0.30, 0.28))
-            ankle = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.12, 0.04, 0.33))
-            shoe = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.12, 0.025, 0.40))
-            draw_capsule_3d(
-                fb, cam, knee, ankle, 0.048 * g_sc, GEMMA["tights"], r1=0.040 * g_sc, color_b=GEMMA["tights_sh"],
-                mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.10,
-            )
-            draw_ellipsoid_3d(
-                fb, cam, shoe, (0.054 * g_sc, 0.042 * g_sc, 0.088 * g_sc), GEMMA["shoe"], rot=Rg,
-                mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.45,
-            )
+        # Seated slender white tights & glossy black Mary Janes ONLY when seated on her log!
+        if g_seated:
+            for sx in (-1.0, 1.0):
+                knee = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.11, 0.30, 0.28))
+                ankle = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.12, 0.04, 0.33))
+                shoe = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.12, 0.025, 0.40))
+                draw_capsule_3d(
+                    fb, cam, knee, ankle, 0.048 * g_sc, GEMMA["tights"], r1=0.040 * g_sc, color_b=GEMMA["tights_sh"],
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.10,
+                )
+                draw_ellipsoid_3d(
+                    fb, cam, shoe, (0.054 * g_sc, 0.042 * g_sc, 0.088 * g_sc), GEMMA["shoe"], rot=Rg,
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.45,
+                )
 
-        # Expressive procedural arm choreography!
-        show_stick = g_act in ("roast", "admire", "stoke")
-        show_glowstick = False
-        if g_act == "roast":
-            g_arm_l = "hip"
-            g_arm_r = "roast"
-        elif g_act == "admire":
-            g_arm_l = "fist"
-            g_arm_r = (1.15, 0.16, 0.42)
-        elif g_act == "tease":
-            # Iconic smug pointing pose from reference sheet #2!
-            g_arm_l = "fist"
-            g_arm_r = "point"
-        elif g_act == "clap_vibe":
-            if is_drop:
-                g_arm_l = "wave"
-                g_arm_r = "fist"
-                show_glowstick = True
+        # Expressive multi-activity arm choreography for Gemma-chan!
+        show_stick = False
+        show_teacup_g = False
+        show_sparkler_g = False
+        show_glowstick_g = False
+        if g_swimming:
+            g_arm_l, g_arm_r = "swim", "swim"
+        elif pm == "craft_tea":
+            g_arm_l, g_arm_r = "craft", "craft"
+        elif pm == "dance_floor":
+            g_arm_l, g_arm_r = "dance", "dance"
+        elif pm == "party_sparklers":
+            g_arm_l, g_arm_r = "wave", ("point" if (int(t * 0.8) % 2) == 0 else "cheer")
+            show_sparkler_g = True
+        elif pm == "moonlit_swim":
+            g_arm_l, g_arm_r = "wave", "hip"
+        else:  # "tea_party" (steaming teacup + classic roasting/teasing micro-beats!)
+            show_teacup_g = g_seated
+            g_arm_l = "tea" if g_seated else "hip"
+            if g_act in ("roast", "admire", "stoke") and g_seated:
+                show_stick = True
+                g_arm_r = (1.15, 0.16, 0.42) if g_act == "admire" else "roast"
+            elif g_act == "tease":
+                g_arm_r = "point"
+            elif g_act == "clap_vibe" and is_drop:
+                g_arm_r = "wave"
+                show_glowstick_g = True
             else:
-                g_arm_l = "clap"
-                g_arm_r = "clap"
-        else:  # "stoke"
-            g_arm_l = "hip"
-            g_arm_r = "roast"
+                g_arm_r = "warm"
 
         draw_gemma_3d(
             fb, cam, g_pos, yaw=g_yaw, pitch=g_pitch, roll=g_roll, scale=g_sc,
             outfit=look["gemma_outfit"], expr=g_expr, arm_l=g_arm_l, arm_r=g_arm_r,
             head_bob=bob, hair_sway=sway_h, light_dir=mdir, point_lights=char_lights,
-            glowstick=None, t=t, seated=True, backpack=False,
+            glowstick=None, t=t, seated=g_seated, backpack=False,
+            lod=0 if g_swimming else 1,
         )
+
+        # Concentric glowing silver moonlit water ripples & splash droplets when Gemma swims!
+        if g_swimming:
+            draw_swim_ripples(fb, cam, float(g_pos[0]), float(g_pos[2]), t, look["moon_col"], fire_col)
+
+        # Gemma's steaming porcelain teacup in her left hand!
+        if show_teacup_g:
+            y_off_g = -0.34 if g_seated else 0.0
+            hnd_l = g_pos + F32(g_sc) * (Rg @ v3(-0.135, 1.13 + y_off_g + 0.04 * math.sin(t * 2.2), 0.29))
+            draw_teacup_in_hand(fb, cam, hnd_l, mdir, char_lights, t, cup_col=(0.98, 0.95, 0.88))
+
+        # Gemma's blazing golden fizzing summer sparkler!
+        if show_sparkler_g:
+            y_off_g = -0.34 if g_seated else 0.0
+            sw_l = 0.10 * math.sin(t * 7.5 - 1.0)
+            hnd_l = g_pos + F32(g_sc) * (Rg @ v3(-(0.405 + sw_l), 1.48 + y_off_g, 0.21))
+            draw_sparkler_in_hand(fb, cam, hnd_l, Rg, g_sc, t, side=-1)
 
         # Gemma's 3D wooden marshmallow roasting stick (smoothly browns as she roasts, then lifts!)
         if show_stick:
@@ -1995,7 +2293,6 @@ class CampfireScene(Scene):
                 hand_r = g_pos + F32(g_sc) * (Rg @ v3(0.21, 0.88, 0.34))
                 stick_tip = g_pos + F32(g_sc) * (Rg @ v3(0.44, 1.12, 0.56))
             else:
-                # Exact hand coord for _resolve_arm_pose("roast", side=+1, sh_y=1.16, sh_x=0.175) + y_off=-0.34
                 hand_r = g_pos + F32(g_sc) * (Rg @ v3(0.155, 0.70 + sw_r, 0.42))
                 stoke_dip = -0.18 if g_act == "stoke" else 0.0
                 m_bob = 0.04 * math.sin(t * 2.8) + 0.025 * self._kick_s
@@ -2005,7 +2302,6 @@ class CampfireScene(Scene):
                 mat_id=MAT_WOOD, light_dir=mdir, point_lights=char_lights, spec=0.05,
             )
             if g_act != "stoke":
-                # Marshmallow visibly toasts from snowy cream -> golden toast -> warm caramel!
                 tc_w = float(self._mallow_toast)
                 m_raw = np.array([1.00, 0.97, 0.90], F32)
                 m_gold = np.array([0.96, 0.72, 0.38], F32)
@@ -2021,71 +2317,132 @@ class CampfireScene(Scene):
                     emissive=np.array([0.22, 0.14, 0.06], F32), spec=0.12,
                 )
 
-        if show_glowstick:
-            sw_l = 0.10 * math.sin(t * 7.5 - 1.0)
-            hand_l = g_pos + F32(g_sc) * (Rg @ v3(-0.40 - sw_l, 1.14, 0.21))
-            gtip = hand_l + F32(g_sc) * (Rg @ v3(-0.08, 0.25, 0.06))
-            draw_line_3d(fb, cam, hand_l, gtip, GEMMA["accent"], width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.32)
-            draw_line_3d(fb, cam, hand_l, gtip, v3(0.95, 0.98, 1.0), width_px=0.65, mat_id=MAT_GLOW, additive=True)
+        if show_glowstick_g:
+            sw_r = 0.10 * math.sin(t * 7.5 + 1.0)
+            hand_r = g_pos + F32(g_sc) * (Rg @ v3(0.405 + sw_r, 1.14, 0.21))
+            gtip = hand_r + F32(g_sc) * (Rg @ v3(0.08, 0.25, 0.06))
+            draw_line_3d(fb, cam, hand_r, gtip, GEMMA["accent"], width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.32)
+            draw_line_3d(fb, cam, hand_r, gtip, v3(0.95, 0.98, 1.0), width_px=0.65, mat_id=MAT_GLOW, additive=True)
 
-        # ---- 2. Sleek Upgraded Neon-chan (Right sitting log!) ----
-        n_pos = v3(2.04, 0.08, 0.28)
-        n_yaw = self._neon_yaw_cur + 0.05 * math.sin(t * 0.65 + 1.4)
+        # ---- 2. Sleek Upgraded Neon-chan (All 5 Procedural Activities!) ----
+        n_wd = self._water_depth_at(float(self._neon_pos[0]), float(self._neon_pos[2]), look)
+        n_swimming = n_wd > 0.35
+        n_seated = bool(self._neon_seated) and not n_swimming
+        n_sc = 1.26 if n_swimming else 1.20
+        n_hop = 0.0
+        if pm == "dance_floor" and not n_swimming:
+            n_hop = 0.060 * self._kick_s + 0.042 * abs(math.cos(beat_ph * math.pi))
+        elif pm == "party_sparklers" and not n_swimming:
+            n_hop = 0.028 * self._kick_s
+        elif n_swimming:
+            n_hop = 0.045 * math.sin(t * 3.1 + 0.8)
+
+        n_pos = v3(float(self._neon_pos[0]), float(self._neon_pos[1]) + n_hop, float(self._neon_pos[2]))
+        n_yaw = self._neon_yaw_cur + (0.0 if pm == "dance_floor" else 0.045 * math.sin(t * 0.65 + 1.4))
         n_pitch = self._neon_pitch_cur
-        n_roll = (-0.042 * math.sin(t * 2.1 + 0.6)) + (0.07 if self._neon_act == "boombox" else 0.0)
-        n_sc = 1.20
+        n_roll = (
+            -0.11 * math.sin(beat_ph * 2.0 * math.pi)
+            if pm == "dance_floor"
+            else (
+                -0.07 * math.sin(t * 4.8)
+                if n_swimming
+                else ((-0.042 * math.sin(t * 2.1 + 0.6)) + (0.07 if self._neon_act == "boombox" and n_seated else 0.0))
+            )
+        )
 
         n_act = self._neon_act
         if blink_n:
             n_expr = "blink"
-        elif n_act == "cheer":
+        elif n_swimming:
+            n_expr = "happy"
+        elif pm == "dance_floor":
             n_expr = "happy" if is_drop else "wink"
-        elif n_act == "boombox":
-            n_expr = "focused"
-        elif n_act == "stargaze":
+        elif pm == "party_sparklers":
+            n_expr = "happy"
+        elif pm in ("craft_tea", "tea_party"):
+            n_expr = "focused" if (n_act == "boombox" and pm == "tea_party") else ("happy" if self._pad_s > 0.45 else "wink")
+        elif pm == "moonlit_swim":
+            n_expr = "happy"
+        else:
             n_expr = "idle"
-        else:
-            n_expr = "happy" if self._pad_s > 0.56 else "idle"
 
-        # Seated lower legs & glowing cyan/pink-soled midnight boots on ground
         Rn = _rot_y(n_yaw)
-        for sx in (-1.0, 1.0):
-            knee = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.11, 0.32, 0.29))
-            ankle = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.12, 0.04, 0.34))
-            toe = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.12, 0.03, 0.42))
-            draw_capsule_3d(
-                fb, cam, knee, ankle, 0.048 * n_sc, NEON["outline"], r1=0.046 * n_sc,
-                mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.28,
-            )
-            sole = NEON["cyan"] if sx < 0 else NEON["pink"]
-            draw_ellipsoid_3d(
-                fb, cam, toe, (0.054 * n_sc, 0.040 * n_sc, 0.088 * n_sc), sole, rot=Rn,
-                mat_id=MAT_GLOW, light_dir=mdir, point_lights=char_lights, emissive=0.40,
-            )
+        # Seated lower legs & glowing cyan/pink-soled midnight boots ONLY when seated!
+        if n_seated:
+            for sx in (-1.0, 1.0):
+                knee = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.12, 0.30, 0.35))
+                ankle = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.13, 0.04, 0.42))
+                toe = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.13, 0.03, 0.50))
+                draw_capsule_3d(
+                    fb, cam, knee, ankle, 0.050 * n_sc, NEON["jacket"], r1=0.046 * n_sc, color_b=NEON["outline"],
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.32,
+                )
+                sole = NEON["cyan"] if sx < 0 else NEON["pink"]
+                draw_ellipsoid_3d(
+                    fb, cam, toe, (0.056 * n_sc, 0.042 * n_sc, 0.090 * n_sc), sole, rot=Rn,
+                    mat_id=MAT_GLOW, light_dir=mdir, point_lights=char_lights, emissive=0.45,
+                )
 
-        if n_act == "boombox":
-            n_arm_l = "decks"
-            n_arm_r = "hip"
-        elif n_act == "stargaze":
-            n_arm_l = "rest"
-            n_arm_r = "hip"
-        elif n_act == "cheer":
-            n_arm_l = "warm"
-            n_arm_r = "wave"
-        else:
-            n_arm_l = "warm"
-            n_arm_r = "warm"
+        show_teacup_n = False
+        show_sparkler_n = False
+        show_glowstick_n = False
+        if n_swimming:
+            n_arm_l, n_arm_r = "swim", "swim"
+        elif pm == "dance_floor":
+            n_arm_l, n_arm_r = "dance", "dance"
+        elif pm == "party_sparklers":
+            n_arm_l, n_arm_r = "wave", "wave"
+            show_glowstick_n = True
+            show_sparkler_n = True
+        elif pm == "moonlit_swim":
+            n_arm_l, n_arm_r = "wave", "hip"
+        elif pm == "craft_tea":
+            n_arm_l, n_arm_r = "tea", "hip"
+            show_teacup_n = n_seated
+        else:  # "tea_party"
+            if n_act == "boombox" and n_seated:
+                n_arm_l, n_arm_r = "decks", "hip"
+            elif n_act == "stargaze" and n_seated:
+                n_arm_l, n_arm_r = "tea", "rest"
+                show_teacup_n = True
+            else:
+                n_arm_l, n_arm_r = "tea", "warm"
+                show_teacup_n = n_seated
 
         draw_neon_3d(
             fb, cam, n_pos, yaw=n_yaw, pitch=n_pitch, roll=n_roll, scale=n_sc,
             outfit=look["neon_outfit"], expr=n_expr, arm_l=n_arm_l, arm_r=n_arm_r,
             head_bob=bob * 0.85, hair_sway=-sway_h * 0.9, light_dir=mdir, point_lights=char_lights,
-            glowstick=True if (n_act == "cheer" and is_drop and self._lead_s > 0.50) else None,
-            t=t, seated=True,
+            glowstick=True if show_glowstick_n else None,
+            t=t, seated=n_seated,
+            lod=0 if n_swimming else 1,
         )
+
+        # Concentric glowing silver moonlit water ripples & splash droplets when Neon swims!
+        if n_swimming:
+            draw_swim_ripples(fb, cam, float(n_pos[0]), float(n_pos[2]), t, look["moon_col"], fire_col)
+
+        # Neon's steaming celadon-rimmed porcelain teacup in her left hand!
+        if show_teacup_n:
+            y_off_n = -0.34 if n_seated else 0.0
+            hnd_ln = n_pos + F32(n_sc) * (Rn @ v3(-0.135, 1.17 + y_off_n + 0.04 * math.sin(t * 2.2), 0.29))
+            draw_teacup_in_hand(fb, cam, hnd_ln, mdir, char_lights, t, cup_col=(0.86, 0.97, 0.95))
+
+        # Neon's blazing golden fizzing summer sparkler in her right hand!
+        if show_sparkler_n:
+            y_off_n = -0.34 if n_seated else 0.0
+            sw_rn = 0.10 * math.sin(t * 7.5 + 1.0)
+            hnd_rn = n_pos + F32(n_sc) * (Rn @ v3(0.405 + sw_rn, 1.52 + y_off_n, 0.21))
+            draw_sparkler_in_hand(fb, cam, hnd_rn, Rn, n_sc, t, side=+1)
 
         # ---- 3. Expressive Stick-Body Claude Bopping by the Boombox & Fire! ----
         c_act = self._claude_act
+        if pm in ("dance_floor", "party_sparklers"):
+            c_act = "jam_hype"
+        elif pm == "craft_tea":
+            c_act = "chat_gemma"
+        elif pm == "tea_party":
+            c_act = "hearth_drift"
         hop = (0.075 * self._kick_s + 0.03 * abs(math.sin(beat_ph * math.pi))) if c_act in ("dj_bop", "jam_hype") else 0.02 * self._kick_s
         c_feet = v3(float(self._claude_xz[0]), hop, float(self._claude_xz[1]))
         c_yaw = self._claude_yaw_cur + 0.14 * math.sin(t * 0.9)
@@ -2095,10 +2452,9 @@ class CampfireScene(Scene):
         if c_act == "jam_hype":
             c_arm_l, c_arm_r, c_expr = "wave", "wave", "happy"
         elif c_act == "hearth_drift":
-            # Holding little stick hands warmly toward the campfire embers!
             c_arm_l, c_arm_r, c_expr = (0.95, 0.10, 0.55), (0.95, 0.10, 0.55), "happy"
         elif c_act == "chat_gemma":
-            c_arm_l, c_arm_r, c_expr = "wave", "bob", "idle"
+            c_arm_l, c_arm_r, c_expr = "wave", "bob", "happy"
         else:  # "dj_bop"
             c_arm_l = "wave" if int(t * 1.2) % 2 == 0 else "bob"
             c_arm_r = "bob" if int(t * 1.2) % 2 == 0 else "wave"
@@ -2342,7 +2698,7 @@ class CampfireScene(Scene):
         self._draw_props(fb, cam, look, telem, prop_lights, fire_pos, fire_col, claude_head_pos, claude_col)
 
         # 3. Reference-Accurate Gemma-chan, Sleek Neon-chan & Stick-Body Claude!
-        self._draw_companions(fb, cam, look, telem, char_lights, claude_head_pos)
+        self._draw_companions(fb, cam, look, telem, char_lights, claude_head_pos, fire_col)
 
         # 4. Volumetric 3D Campfire Flames, Smoke, Spiraling Sparks & Summer Fireflies
         self._draw_fire_and_particles(fb, cam, look, mode)

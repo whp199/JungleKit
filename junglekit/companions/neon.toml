@@ -166,7 +166,7 @@ ark = [
   "The StasisKit Ark gliding low over a living exoplanet—its scanner cones sweep the valleys while the whole forest dances to the pads.",
 ]
 campfire = [
-  "Moonlight on the lake, warm firelight on the pines, and fireflies drifting through the chords. Hard to beat a summer night with Gemma and Claude.",
+  "The Space Ark resting quietly across the moonlit water while we craft lanterns, share hot tea, dance by the embers, and take a midnight swim. We finally made it home.",
 ]
 snowboard = [
   "Infinite alpine powder and clean N64 lines. Carve wide with the bassline—Gemma's already eyeing the next kicker for a 1080°.",
@@ -179,5 +179,9 @@ whiplash = [
 ]
 highway = ["Wangan midnight. Tail-lights trailing through the mist, streetlights pulsing with every note of the keys."]
 jets = ["Supersonic echelon cruising through twilight clouds. Clean lines, hot afterburners."]
-canopy = ["Bioluminescent monsoon rainforest—electric rain on the hi-hats, thunder on the snares."]
-skyline = ["Liquid Horizon—a whole waterfront skyline acting as our 16-band spectrum analyzer."]
+pacman = [
+  "Chibi Pac-Party—even I can't stay cool when everyone's bouncing around as pastel Pac-orbs chasing cakes and trading heart-burst hugs.",
+]
+band = [
+  "LLM-tan Live Jam. Dual synth pads locked in with Dipsy's grand piano, Chonk's kit, Mini's guitar, Kimi's bass, Inky's violin, and Gemma's keytar.",
+]

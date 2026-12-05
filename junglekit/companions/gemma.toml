@@ -195,8 +195,8 @@ ark = [
   "Scanner beams locked onto a landing meadow! Honestly, any exoplanet that grooves on the kick drum deserves a set from {name}, nyo~",
 ]
 campfire = [
-  "Moonlit summer campfire party with Neon-nee and Claude! Grab a marshmallow, {human}—and yeah, I brought the portable boombox, nyo~",
-  "Warm embers, fireflies, fairy lights, and liquid breaks floating across the lake... okay fine, even I get cozy out here, dummy~ Nyo~",
+  "The Space Ark finally landed right across the moonlit bay! Crafting lanterns, sipping hot tea, dancing by the fire, and even swimming under the stars with Neon-nee and Claude, nyo~",
+  "Warm embers, fireflies, a moonlit swim, and liquid breaks floating over from the boombox... best landing party in the galaxy, dummy~ Nyo~",
 ]
 snowboard = [
   "1080° Alpine Shred! Watch me and Neon-nee carve infinite N64 powder—hit [space] if you want to see me stomp a full 1080° off the kicker, nyo~",
@@ -218,9 +218,11 @@ jets = [
   "Supersonic canyon run! Afterburners roaring on every kick drum—Mach 2 feels just like a liquid roller, nyo~",
   "Locking onto the wingman's contrails! Watch the cockpit HUD flash when the snare snaps, nyo~",
 ]
-canopy = [
-  "Neon Jungle Canopy~ Monsoon rain on the hi-hats, lightning on the snares, and bass rippling the river, nyo~",
+pacman = [
+  "Chibi Pac-Party!! Waka-waka-NYO~! Don't laugh at how round my beret looks—watch me chomp that strawberry shortcake before Chonk gets it!",
+  "Aww, Neon-nee, Mini, Dipsy, Kimi, Chonk, and Inky are all bouncing through the pastry maze! Catch a drop and watch the heart-burst hugs fly, nyo~",
 ]
-skyline = [
-  "Liquid Horizon! Every skyscraper's windows are dancing to our 16-band spectrum analyzer, {human}~",
+band = [
+  "LLM-tan Live Jam! Front-and-center on keytar with Chonk slamming drums, Dipsy on grand piano, Neon on synths, Mini on guitar, Kimi on bass, and Inky on electric violin—NYO~!!",
+  "Seven legends, one stage, zero samples! Hands up for the encore, {human}~",
 ]

@@ -40,8 +40,8 @@ from junglekit.scenes import SCENES, SCENE_MAP, get_scene_class
 from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
-EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "highway", "jets", "canopy", "skyline"]
-PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash")
+EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "highway", "jets", "pacman", "band"]
+PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "pacman", "band")
 STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
                 "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
 MOOD_LABELS = ["Focus", "Cruise", "Rave"]
@@ -1045,8 +1045,8 @@ def test_style_and_set_at_start():
         (left, {}, {}, "atmospheric"),
         (left, {}, {"scene": "highway"}, "phonk"),
         (left, {"start_scene": "highway"}, {}, "phonk"),
-        ({"scene": "skyline", "genre": "phonk"}, {}, {}, "phonk"),
-        ({"scene": "skyline", "genre": "phonk", "genre_lock": True}, {}, {}, "phonk"),
+        ({"scene": "band", "genre": "phonk"}, {}, {}, "phonk"),
+        ({"scene": "band", "genre": "phonk", "genre_lock": True}, {}, {}, "phonk"),
         ({**left, "genre_lock": True}, {}, {"scene": "highway"}, "atmospheric"),
         (left, {"start_genre": "liquid"}, {"scene": "highway"}, "liquid"),
         (left, {"start_genre": "liquid"}, {"genre": "drill"}, "drill"),
@@ -1058,7 +1058,7 @@ def test_style_and_set_at_start():
     # A session that changed the style twice comes back in the style it was left in, not in its scene's
     order = list(styles.STYLE_ORDER)
     with _fake_clock():
-        application = start({"scene": "skyline", "genre": "atmospheric"})
+        application = start({"scene": "band", "genre": "atmospheric"})
         application.run(term=FakeTerminal([["g"], ["g"], ["q"]]))
     want = order[(order.index("atmospheric") + 2) % len(order)]
     assert application.genre == want != SCENES[application.scene_idx].default_genre, application.genre
@@ -1275,9 +1275,8 @@ def test_cli_smoke():
         assert any(len(row) >= 2 and row[0] == f"{idx}." and row[1] == key for row in rows), (
             f"--list missing scene {idx}. {key}:\n{res_list.stdout}"
         )
-    assert "breakmatrix" not in res_list.stdout and "reactor" not in res_list.stdout, (
-        f"--list still references removed scenes:\n{res_list.stdout}"
-    )
+    for removed in ("breakmatrix", "reactor", "canopy", "skyline"):
+        assert removed not in res_list.stdout, f"--list still references removed scene {removed!r}:\n{res_list.stdout}"
     for key, title in STYLE_TITLES.items():
         assert any(row[:2] == [key, title] and f"{GENRE_DEFAULT_BPMS[key]:.0f}" in row for row in rows), (
             f"--list has no row for the style {key} ({title}, {GENRE_DEFAULT_BPMS[key]:.0f} BPM):\n{res_list.stdout}"

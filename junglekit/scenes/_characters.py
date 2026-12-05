@@ -200,6 +200,71 @@ def _resolve_arm_pose(spec, side: int, outfit: str, t: float, sh_y: float = 1.15
             elb = sh + np.array([side * 0.04, -0.15, 0.18], F32)
             hnd = elb + np.array([-side * 0.06, 0.03 + sw, 0.24], F32)
             return sh, elb, hnd, False
+        if s == "guitar_l":
+            # Fretting hand extended out along guitar/bass/keytar neck
+            fr = 0.04 * math.sin(t * 6.5)
+            elb = sh + np.array([side * 0.14, -0.16, 0.15], F32)
+            hnd = elb + np.array([side * (0.16 + fr), 0.02 + 0.03 * math.cos(t * 6.5), 0.16], F32)
+            return sh, elb, hnd, False
+        if s == "guitar_r":
+            # Strumming / picking hand pumping rhythmically over body
+            st = 0.065 * math.sin(t * 14.0)
+            elb = sh + np.array([side * 0.10, -0.16, 0.14], F32)
+            hnd = elb + np.array([-side * 0.15, -0.05 + st, 0.16], F32)
+            return sh, elb, hnd, False
+        if s == "piano":
+            # Hands gracefully playing piano / synth keys
+            tap = 0.035 * math.sin(t * 11.0 + side * 1.7)
+            drift = 0.04 * math.sin(t * 3.2 + side)
+            elb = sh + np.array([side * 0.08, -0.17, 0.16], F32)
+            hnd = elb + np.array([drift, -0.03 + tap, 0.22], F32)
+            return sh, elb, hnd, False
+        if s == "violin_l":
+            # Raised left hand holding violin neck near cheek/shoulder
+            vib = 0.018 * math.sin(t * 16.0)
+            elb = sh + np.array([side * 0.06, -0.08, 0.22], F32)
+            hnd = elb + np.array([-side * 0.02 + vib, 0.16, 0.18], F32)
+            return sh, elb, hnd, False
+        if s == "violin_r":
+            # Graceful bowing arm sweeping across violin strings
+            bow = 0.15 * math.sin(t * 5.2)
+            elb = sh + np.array([side * (0.16 + bow * 0.5), -0.04, 0.16], F32)
+            hnd = elb + np.array([-side * (0.10 - bow * 0.6), 0.06 + 0.04 * math.cos(t * 5.2), 0.16], F32)
+            return sh, elb, hnd, False
+        if s == "drum_up":
+            elb = sh + np.array([side * 0.14, 0.04, 0.16], F32)
+            hnd = elb + np.array([-side * 0.02, 0.22, 0.15], F32)
+            return sh, elb, hnd, False
+        if s == "drum_hit":
+            elb = sh + np.array([side * 0.12, -0.11, 0.19], F32)
+            hnd = elb + np.array([-side * 0.05, -0.09, 0.22], F32)
+            return sh, elb, hnd, False
+        if s == "tea":
+            # Cozy teacup sip raised gently near chin/chest
+            sip = 0.04 * math.sin(t * 2.2)
+            elb = sh + np.array([side * 0.07, -0.15, 0.15], F32)
+            hnd = elb + np.array([-side * 0.11, 0.12 + sip, 0.14], F32)
+            return sh, elb, hnd, False
+        if s == "craft":
+            # Both hands tinkering delicately at a craft table in front
+            wk = 0.04 * math.sin(t * 9.0 + side * 1.6)
+            elb = sh + np.array([side * 0.06, -0.16, 0.16], F32)
+            hnd = elb + np.array([-side * 0.10 + wk * 0.5, -0.03 + wk, 0.20], F32)
+            return sh, elb, hnd, False
+        if s == "swim":
+            # Alternating water-paddling stroke!
+            ph = t * 5.0 + (0.0 if side < 0 else math.pi)
+            sw_z = 0.20 + 0.14 * math.sin(ph)
+            sw_y = -0.04 + 0.12 * math.cos(ph)
+            elb = sh + np.array([side * 0.16, sw_y * 0.5, sw_z * 0.55], F32)
+            hnd = elb + np.array([side * 0.10, sw_y, sw_z * 0.65], F32)
+            return sh, elb, hnd, False
+        if s == "dance":
+            # Energetic beat-synced dance arm sway & bounce!
+            ph = t * 6.8 + (0.0 if side < 0 else math.pi * 0.85)
+            elb = sh + np.array([side * (0.18 + 0.06 * math.sin(ph)), 0.04 + 0.12 * math.cos(ph), 0.10], F32)
+            hnd = elb + np.array([side * (0.08 + 0.08 * math.cos(ph)), 0.18 + 0.10 * math.sin(ph), 0.12], F32)
+            return sh, elb, hnd, False
         if s in ("up", "cheer", "hype"):
             bob = 0.07 * math.sin(t * 6.5 + side)
             elb = sh + np.array([side * 0.15, 0.13 + bob * 0.5, 0.11], F32)
@@ -795,6 +860,7 @@ def draw_gemma_3d(
     t: float = 0.0,
     seated: bool = False,
     backpack: bool = False,
+    lod: int = 1,
 ) -> None:
     """Draw official reference-accurate Gemma-chan in 3D:
     flowing wavy sky-cyan hair (NO twin-tails!), deep navy beret + white-rimmed
@@ -815,8 +881,12 @@ def draw_gemma_3d(
         return
 
     ldir = normalize3(light_dir)
+    pls = tuple((v3(pl[0]), v3(pl[1]), max(float(pl[2]) if len(pl) >= 3 else 12.0, 1e-3)) if not isinstance(pl, dict)
+                else (v3(pl["pos"]), v3(pl["color"]), max(float(pl.get("radius", 12.0)), 1e-3)) for pl in point_lights) if point_lights else ()
+    point_lights = pls
     head_y = 1.43 + y_off + float(head_bob)
     neck_y = 1.22 + y_off + float(head_bob) * 0.4
+    fast = int(lod) <= 0
 
     # Outfit tuning while keeping iconic sailor blouse + navy bow + pleated skirt unmistakable
     blouse_col = GEMMA["white"]
@@ -834,22 +904,23 @@ def draw_gemma_3d(
         knee_z = 0.07 if out_k in ("snow", "winter") else 0.015
         for sx in (-1.0, 1.0):
             hip = _xform(p, R, sc, sx * stance_w, 0.68 + y_off, 0.0)
-            knee = _xform(p, R, sc, sx * (stance_w + 0.01), 0.36 + y_off, knee_z)
             ankle = _xform(p, R, sc, sx * (stance_w + 0.01), 0.08 + y_off, 0.01)
-            # Slender white tights
-            draw_capsule_3d(fb, cam, hip, knee, 0.062 * sc, GEMMA["tights"], r1=0.052 * sc, color_b=GEMMA["tights_sh"],
-                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.08)
-            draw_capsule_3d(fb, cam, knee, ankle, 0.050 * sc, GEMMA["tights"], r1=0.042 * sc, color_b=GEMMA["tights_sh"],
-                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.08)
-            # Black Mary Jane shoes + strap
-            shoe_c = _xform(p, R, sc, sx * (stance_w + 0.01), 0.048 + y_off, 0.065)
-            draw_ellipsoid_3d(fb, cam, shoe_c, (0.056 * sc, 0.045 * sc, 0.095 * sc), GEMMA["shoe"], rot=R,
-                              mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.45, spec_power=32.0)
-            if out_k in ("snow", "winter"):
-                # Snow boot cuff
-                draw_capsule_3d(fb, cam, _xform(p, R, sc, sx * (stance_w + 0.01), 0.20 + y_off, 0.01), ankle,
-                                0.056 * sc, GEMMA["beret"], r1=0.060 * sc,
-                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+            if fast:
+                draw_capsule_3d(fb, cam, hip, ankle, 0.058 * sc, GEMMA["tights"], r1=0.044 * sc, color_b=GEMMA["shoe"],
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.08)
+            else:
+                knee = _xform(p, R, sc, sx * (stance_w + 0.01), 0.36 + y_off, knee_z)
+                draw_capsule_3d(fb, cam, hip, knee, 0.062 * sc, GEMMA["tights"], r1=0.052 * sc, color_b=GEMMA["tights_sh"],
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.08)
+                draw_capsule_3d(fb, cam, knee, ankle, 0.050 * sc, GEMMA["tights"], r1=0.042 * sc, color_b=GEMMA["tights_sh"],
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.08)
+                shoe_c = _xform(p, R, sc, sx * (stance_w + 0.01), 0.048 + y_off, 0.065)
+                draw_ellipsoid_3d(fb, cam, shoe_c, (0.056 * sc, 0.045 * sc, 0.095 * sc), GEMMA["shoe"], rot=R,
+                                  mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.45, spec_power=32.0)
+                if out_k in ("snow", "winter"):
+                    draw_capsule_3d(fb, cam, _xform(p, R, sc, sx * (stance_w + 0.01), 0.20 + y_off, 0.01), ankle,
+                                    0.056 * sc, GEMMA["beret"], r1=0.060 * sc,
+                                    mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
     else:
         for sx in (-1.0, 1.0):
             hip = _xform(p, R, sc, sx * 0.10, 0.68 + y_off, 0.02)
@@ -873,50 +944,53 @@ def draw_gemma_3d(
         mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.10,
     )
     # Sailor collar cape across shoulders (white with navy edge trim)
-    draw_ellipsoid_3d(
-        fb, cam, _xform(p, R, sc, 0.0, 1.19 + y_off, -0.02),
-        (0.185 * sc, 0.058 * sc, 0.155 * sc), GEMMA["beret"], rot=R,
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.12,
-    )
-    draw_ellipsoid_3d(
-        fb, cam, _xform(p, R, sc, 0.0, 1.20 + y_off, 0.00),
-        (0.168 * sc, 0.052 * sc, 0.138 * sc), blouse_col, rot=R,
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.10,
-    )
-    # Twin navy suspender straps & tiny gold diamond waist buttons (matches ref #1 & #2!)
-    for sx in (-0.078, 0.078):
-        draw_capsule_3d(
-            fb, cam,
-            _xform(p, R, sc, sx, 0.95 + y_off, 0.118),
-            _xform(p, R, sc, sx * 1.15, 1.19 + y_off, 0.105),
-            0.019 * sc, skirt_dark,
-            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.14,
+    if not fast:
+        draw_ellipsoid_3d(
+            fb, cam, _xform(p, R, sc, 0.0, 1.19 + y_off, -0.02),
+            (0.185 * sc, 0.058 * sc, 0.155 * sc), GEMMA["beret"], rot=R,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.12,
         )
         draw_ellipsoid_3d(
-            fb, cam, _xform(p, R, sc, sx, 0.94 + y_off, 0.142),
-            (0.022 * sc, 0.024 * sc, 0.016 * sc), GEMMA["gold"], rot=R,
-            mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.30, spec=0.65,
+            fb, cam, _xform(p, R, sc, 0.0, 1.20 + y_off, 0.00),
+            (0.168 * sc, 0.052 * sc, 0.138 * sc), blouse_col, rot=R,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.10,
         )
+        # Twin navy suspender straps & tiny gold diamond waist buttons (matches ref #1 & #2!)
+        for sx in (-0.078, 0.078):
+            draw_capsule_3d(
+                fb, cam,
+                _xform(p, R, sc, sx, 0.95 + y_off, 0.118),
+                _xform(p, R, sc, sx * 1.15, 1.19 + y_off, 0.105),
+                0.019 * sc, skirt_dark,
+                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.14,
+            )
+            draw_ellipsoid_3d(
+                fb, cam, _xform(p, R, sc, sx, 0.94 + y_off, 0.142),
+                (0.022 * sc, 0.024 * sc, 0.016 * sc), GEMMA["gold"], rot=R,
+                mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.30, spec=0.65,
+            )
 
-    # Big iconic navy sailor chest ribbon bow (center knot + left/right bow loops + ribbon tails!)
+    # Big iconic navy sailor chest ribbon bow
     bow_c = _xform(p, R, sc, 0.0, 1.115 + y_off, 0.152)
-    draw_ellipsoid_3d(fb, cam, bow_c, (0.036 * sc, 0.034 * sc, 0.032 * sc), skirt_dark, rot=R,
-                      mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.18)
-    for sx in (-1.0, 1.0):
-        # Bow wing loop
-        draw_ellipsoid_3d(
-            fb, cam, _xform(p, R, sc, sx * 0.068, 1.125 + y_off, 0.155),
-            (0.064 * sc, 0.044 * sc, 0.028 * sc), skirt_col, rot=R,
-            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.18,
-        )
-        # Hanging bow tail
-        draw_capsule_3d(
-            fb, cam,
-            _xform(p, R, sc, sx * 0.018, 1.10 + y_off, 0.154),
-            _xform(p, R, sc, sx * 0.042, 1.02 + y_off, 0.155),
-            0.022 * sc, skirt_dark, r1=0.018 * sc,
-            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.16,
-        )
+    if fast:
+        draw_ellipsoid_3d(fb, cam, bow_c, (0.115 * sc, 0.048 * sc, 0.036 * sc), skirt_col, rot=R,
+                          mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.18)
+    else:
+        draw_ellipsoid_3d(fb, cam, bow_c, (0.036 * sc, 0.034 * sc, 0.032 * sc), skirt_dark, rot=R,
+                          mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.18)
+        for sx in (-1.0, 1.0):
+            draw_ellipsoid_3d(
+                fb, cam, _xform(p, R, sc, sx * 0.068, 1.125 + y_off, 0.155),
+                (0.064 * sc, 0.044 * sc, 0.028 * sc), skirt_col, rot=R,
+                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.18,
+            )
+            draw_capsule_3d(
+                fb, cam,
+                _xform(p, R, sc, sx * 0.018, 1.10 + y_off, 0.154),
+                _xform(p, R, sc, sx * 0.042, 1.02 + y_off, 0.155),
+                0.022 * sc, skirt_dark, r1=0.018 * sc,
+                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.16,
+            )
 
     # Slender neck
     draw_capsule_3d(
@@ -970,23 +1044,31 @@ def draw_gemma_3d(
 
     # --- 6. Flowing Wavy Sky-Cyan Hair Cascading Loosely Down Back & Shoulders (NO TWIN-TAILS!) ---
     wind_back = -0.22 if out_k in ("snow", "winter", "kart", "racer") else -0.04
-    # 5 overlapping flowing wavy strands forming a lush silky curtain behind shoulders & back
-    for idx_s, (sx, z_root, len_y, flare_x) in enumerate((
-        (-0.20, -0.08, 0.44, -0.14),
-        (-0.11, -0.17, 0.47, -0.05),
-        ( 0.00, -0.20, 0.49,  0.00),
-        ( 0.11, -0.17, 0.47,  0.05),
-        ( 0.20, -0.08, 0.44,  0.14),
-    )):
+    strands = (
+        ((-0.19, -0.09, 0.44, -0.14), (0.00, -0.19, 0.48, 0.00), (0.19, -0.09, 0.44, 0.14))
+        if fast
+        else (
+            (-0.20, -0.08, 0.44, -0.14),
+            (-0.11, -0.17, 0.47, -0.05),
+            (0.00, -0.20, 0.49, 0.00),
+            (0.11, -0.17, 0.47, 0.05),
+            (0.20, -0.08, 0.44, 0.14),
+        )
+    )
+    for idx_s, (sx, z_root, len_y, flare_x) in enumerate(strands):
         sw = float(hair_sway) + 0.045 * math.sin(t * 3.0 + idx_s * 0.85)
         h0 = _xform(p, R, sc, sx, head_y + 0.06, z_root)
-        h1 = _xform(p, R, sc, sx * 1.12 + sw * 0.22, head_y - len_y * 0.48, z_root - 0.05 + wind_back * 0.55)
         h2 = _xform(p, R, sc, sx * 1.18 + flare_x + sw * 0.48, head_y - len_y, z_root - 0.04 + wind_back * 1.25)
-        c_top = GEMMA["hair_hi"] if idx_s in (1, 3) else GEMMA["hair"]
-        draw_capsule_3d(fb, cam, h0, h1, 0.082 * sc, c_top, r1=0.086 * sc, color_b=GEMMA["hair"],
-                        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.22)
-        draw_capsule_3d(fb, cam, h1, h2, 0.082 * sc, GEMMA["hair"], r1=0.042 * sc, color_b=GEMMA["hair_sh"],
-                        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+        if fast:
+            draw_capsule_3d(fb, cam, h0, h2, 0.105 * sc, GEMMA["hair"], r1=0.052 * sc, color_b=GEMMA["hair_sh"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+        else:
+            h1 = _xform(p, R, sc, sx * 1.12 + sw * 0.22, head_y - len_y * 0.48, z_root - 0.05 + wind_back * 0.55)
+            c_top = GEMMA["hair_hi"] if idx_s in (1, 3) else GEMMA["hair"]
+            draw_capsule_3d(fb, cam, h0, h1, 0.082 * sc, c_top, r1=0.086 * sc, color_b=GEMMA["hair"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.22)
+            draw_capsule_3d(fb, cam, h1, h2, 0.082 * sc, GEMMA["hair"], r1=0.042 * sc, color_b=GEMMA["hair_sh"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
 
     # --- 7. Deep Navy Beret + Tiny Top Nib + Crisp White-Rimmed 4-Color Google `G` Badge ---
     R_beret = R @ _rot_matrix(0.0, -0.24, 0.14)
@@ -1047,6 +1129,7 @@ def draw_neon_3d(
     glowstick=None,
     t: float = 0.0,
     seated: bool = False,
+    lod: int = 1,
 ) -> None:
     """Draw sleek anime-proportioned Neon-chan in 3D: cascading layered indigo
     hair + glowing electric cyan & hot magenta ribbons, half-lidded luminous
@@ -1063,6 +1146,10 @@ def draw_neon_3d(
         return
 
     ldir = normalize3(light_dir)
+    pls = tuple((v3(pl[0]), v3(pl[1]), max(float(pl[2]) if len(pl) >= 3 else 12.0, 1e-3)) if not isinstance(pl, dict)
+                else (v3(pl["pos"]), v3(pl["color"]), max(float(pl.get("radius", 12.0)), 1e-3)) for pl in point_lights) if point_lights else ()
+    point_lights = pls
+    fast = int(lod) <= 0
     # Neon-chan is Gemma's sleek slightly taller older sister (~1.77 height)
     head_y = 1.47 + y_off + float(head_bob)
     neck_y = 1.26 + y_off + float(head_bob) * 0.4
@@ -1073,16 +1160,20 @@ def draw_neon_3d(
         knee_z = 0.07 if out_k in ("snow", "winter") else 0.01
         for sx in (-1.0, 1.0):
             hip = _xform(p, R, sc, sx * stance_w, 0.70 + y_off, 0.0)
-            knee = _xform(p, R, sc, sx * (stance_w + 0.01), 0.37 + y_off, knee_z)
             ankle = _xform(p, R, sc, sx * (stance_w + 0.01), 0.08 + y_off, 0.01)
-            draw_capsule_3d(fb, cam, hip, knee, 0.058 * sc, NEON["jacket"], r1=0.049 * sc,
-                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.15)
-            draw_capsule_3d(fb, cam, knee, ankle, 0.050 * sc, NEON["outline"], r1=0.048 * sc,
-                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.35)
             sole_col = NEON["cyan"] if sx < 0 else NEON["pink"]
-            draw_ellipsoid_3d(fb, cam, _xform(p, R, sc, sx * (stance_w + 0.01), 0.045 + y_off, 0.07),
-                              (0.055 * sc, 0.040 * sc, 0.092 * sc), sole_col, rot=R,
-                              mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.40)
+            if fast:
+                draw_capsule_3d(fb, cam, hip, ankle, 0.056 * sc, NEON["jacket"], r1=0.048 * sc, color_b=sole_col,
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+            else:
+                knee = _xform(p, R, sc, sx * (stance_w + 0.01), 0.37 + y_off, knee_z)
+                draw_capsule_3d(fb, cam, hip, knee, 0.058 * sc, NEON["jacket"], r1=0.049 * sc,
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.15)
+                draw_capsule_3d(fb, cam, knee, ankle, 0.050 * sc, NEON["outline"], r1=0.048 * sc,
+                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.35)
+                draw_ellipsoid_3d(fb, cam, _xform(p, R, sc, sx * (stance_w + 0.01), 0.045 + y_off, 0.07),
+                                  (0.055 * sc, 0.040 * sc, 0.092 * sc), sole_col, rot=R,
+                                  mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.40)
     else:
         for sx in (-1.0, 1.0):
             hip = _xform(p, R, sc, sx * 0.10, 0.70 + y_off, 0.02)
@@ -1157,33 +1248,46 @@ def draw_neon_3d(
 
     # --- 5. Sleek Flowing Layered Midnight-Indigo Hair + Glowing Cyan & Magenta Ribbons ---
     wind_back = -0.22 if out_k in ("snow", "winter", "kart", "racer") else -0.05
-    for idx_s, (sx, z_root, len_y, flare_x) in enumerate((
-        (-0.19, -0.09, 0.62, -0.10),
-        (-0.10, -0.17, 0.68, -0.04),
-        ( 0.00, -0.20, 0.72,  0.00),
-        ( 0.10, -0.17, 0.68,  0.04),
-        ( 0.19, -0.09, 0.62,  0.10),
-    )):
+    n_strands = (
+        ((-0.18, -0.09, 0.62, -0.10), (0.00, -0.19, 0.70, 0.00), (0.18, -0.09, 0.62, 0.10))
+        if fast
+        else (
+            (-0.19, -0.09, 0.62, -0.10),
+            (-0.10, -0.17, 0.68, -0.04),
+            (0.00, -0.20, 0.72, 0.00),
+            (0.10, -0.17, 0.68, 0.04),
+            (0.19, -0.09, 0.62, 0.10),
+        )
+    )
+    for idx_s, (sx, z_root, len_y, flare_x) in enumerate(n_strands):
         sw = float(hair_sway) + 0.045 * math.sin(t * 2.8 + idx_s * 0.8)
         h0 = _xform(p, R, sc, sx, head_y + 0.04, z_root)
-        h1 = _xform(p, R, sc, sx * 1.08 + sw * 0.22, head_y - len_y * 0.48, z_root - 0.04 + wind_back * 0.6)
         h2 = _xform(p, R, sc, sx * 1.14 + flare_x + sw * 0.50, head_y - len_y, z_root - 0.03 + wind_back * 1.3)
-        c_top = NEON["hair_hi"] if idx_s in (1, 3) else NEON["hair"]
-        draw_capsule_3d(fb, cam, h0, h1, 0.075 * sc, c_top, r1=0.072 * sc, color_b=NEON["hair"],
-                        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.22)
-        draw_capsule_3d(fb, cam, h1, h2, 0.070 * sc, NEON["hair"], r1=0.034 * sc, color_b=NEON["hair_dark"],
-                        mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+        if fast:
+            draw_capsule_3d(fb, cam, h0, h2, 0.095 * sc, NEON["hair"], r1=0.044 * sc, color_b=NEON["hair_dark"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+        else:
+            h1 = _xform(p, R, sc, sx * 1.08 + sw * 0.22, head_y - len_y * 0.48, z_root - 0.04 + wind_back * 0.6)
+            c_top = NEON["hair_hi"] if idx_s in (1, 3) else NEON["hair"]
+            draw_capsule_3d(fb, cam, h0, h1, 0.075 * sc, c_top, r1=0.072 * sc, color_b=NEON["hair"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.22)
+            draw_capsule_3d(fb, cam, h1, h2, 0.070 * sc, NEON["hair"], r1=0.034 * sc, color_b=NEON["hair_dark"],
+                            mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
 
     # Luminous electric cyan (left) & hot magenta (right) ribbons streaming over shoulders & back!
     for sx, rcol, rcol_hi in ((-1.0, NEON["cyan"], NEON["cyan_hi"]), (1.0, NEON["pink"], NEON["pink_hi"])):
         sw = float(hair_sway) + 0.06 * math.sin(t * 3.4 + sx * 1.2)
         r0 = _xform(p, R, sc, sx * 0.25, head_y + 0.05, -0.04)
-        r1 = _xform(p, R, sc, sx * 0.29 + sw * 0.22, head_y - 0.26, -0.09 + wind_back * 0.55)
         r2 = _xform(p, R, sc, sx * 0.32 + sw * 0.48, head_y - 0.58, -0.12 + wind_back * 1.2)
-        draw_capsule_3d(fb, cam, r0, r1, 0.044 * sc, rcol_hi, r1=0.040 * sc, color_b=rcol,
-                        mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.55)
-        draw_capsule_3d(fb, cam, r1, r2, 0.038 * sc, rcol, r1=0.020 * sc, color_b=rcol_hi,
-                        mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.55)
+        if fast:
+            draw_capsule_3d(fb, cam, r0, r2, 0.044 * sc, rcol_hi, r1=0.024 * sc, color_b=rcol,
+                            mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.55)
+        else:
+            r1 = _xform(p, R, sc, sx * 0.29 + sw * 0.22, head_y - 0.26, -0.09 + wind_back * 0.55)
+            draw_capsule_3d(fb, cam, r0, r1, 0.044 * sc, rcol_hi, r1=0.040 * sc, color_b=rcol,
+                            mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.55)
+            draw_capsule_3d(fb, cam, r1, r2, 0.038 * sc, rcol, r1=0.020 * sc, color_b=rcol_hi,
+                            mat_id=MAT_GLOW, light_dir=ldir, point_lights=point_lights, emissive=0.55)
 
     # Dual cyan+magenta temple hair-clip
     draw_ellipsoid_3d(fb, cam, _xform(p, R, sc, 0.19, head_y + 0.14, 0.17), 0.040 * sc, NEON["cyan_hi"],
@@ -1576,11 +1680,34 @@ def draw_claude_3d(
             )
 
 
+from ._characters_llms import (
+    CHONK,
+    DIPSY,
+    INKY,
+    KIMI,
+    MINI,
+    draw_chonk_3d,
+    draw_dipsy_3d,
+    draw_inky_3d,
+    draw_kimi_3d,
+    draw_mini_3d,
+)
+
 __all__ = [
     "GEMMA",
     "NEON",
     "CLAUDE",
+    "MINI",
+    "INKY",
+    "CHONK",
+    "KIMI",
+    "DIPSY",
     "draw_gemma_3d",
     "draw_neon_3d",
     "draw_claude_3d",
+    "draw_mini_3d",
+    "draw_inky_3d",
+    "draw_chonk_3d",
+    "draw_kimi_3d",
+    "draw_dipsy_3d",
 ]
