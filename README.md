@@ -6,7 +6,7 @@ JungleKit writes its own tracks and mixes them into one another like a DJ would:
 last track's drop, a bass swap on the phrase, a breakdown, a second drop, the next record. The set
 never repeats and never stops. Leave it running while you work, or turn the mood up for a party.
 
-Every sound is made by the program. There are no samples and no loops in the repository: a modelled
+The audio engine uses no samples and no loops: a modelled
 drummer plays original breaks on a modelled kit, the takes go through a modelled tape machine and
 sampler, and the composer chops them the way jungle producers chopped funk records. Drum machines,
 basses, electric pianos, pads, flutes, bells, rain and vinyl surface are synthesised the same way,
@@ -14,6 +14,23 @@ the first time a track needs them.
 
 Sister project of **StasisKit**: the same terminal framework and companions, for work and parties
 instead of sleep.
+
+![JungleKit visual gallery](docs/gallery.png)
+
+## Audio samples
+
+**[▶ Listen in browser (interactive audio showcase)](https://whp199.github.io/JungleKit/)**
+
+Each 33-second excerpt below was exported straight from the procedural engine with `--start drop`:
+
+| Style | Mood | Home tempo | Listen / Download | Replay in JungleKit |
+|---|---|---|---|---|
+| Atmospheric | Cruise | 166 BPM | [MP3](docs/audio/atmospheric.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/atmospheric.mp3) | `junglekit --seed 42 -g atmospheric --genre-variant cruise` |
+| Liquid | Cruise | 172 BPM | [MP3](docs/audio/liquid.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/liquid.mp3) | `junglekit --seed 7 -g liquid --genre-variant cruise` |
+| Jungle | Rave | 164 BPM | [MP3](docs/audio/jungle.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/jungle.mp3) | `junglekit --seed 3 -g jungle --genre-variant rave` |
+| Drumfunk | Rave | 170 BPM | [MP3](docs/audio/drumfunk.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/drumfunk.mp3) | `junglekit --seed 11 -g breakcore --genre-variant rave` |
+| Halftime | Cruise | 160 BPM | [MP3](docs/audio/halftime.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/halftime.mp3) | `junglekit --seed 19 -g phonk --genre-variant cruise` |
+| Techstep | Cruise | 172 BPM | [MP3](docs/audio/techstep.mp3) · [Download](https://github.com/whp199/JungleKit/raw/main/docs/audio/techstep.mp3) | `junglekit --seed 23 -g drill --genre-variant cruise` |
 
 ## Quick start
 
