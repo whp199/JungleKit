@@ -177,7 +177,10 @@ kart = [
 whiplash = [
   "Gemma's been yelling 'not quite my tempo' at Claude for twenty minutes—and somehow his ghost notes are actually getting cleaner.",
 ]
-highway = ["Wangan midnight. Tail-lights trailing through the mist, streetlights pulsing with every note of the keys."]
+christmas = [
+  "LLM-tan Christmas—Cloud and Local friends trading gifts, clinking warm cocoa mugs, and gathering quietly around the candlelit Nativity under the white dove.",
+  "Claude's still wrestling that strand of fairy lights on the ladder while Gemma gives 'helpful' directions from below. Never a dull winter night with this crew.",
+]
 jets = ["Supersonic echelon cruising through twilight clouds. Clean lines, hot afterburners."]
 pacman = [
   "Chibi Pac-Party—even I can't stay cool when everyone's bouncing around as pastel Pac-orbs chasing cakes and trading heart-burst hugs.",

@@ -152,7 +152,7 @@ playing, the chord, the section and the drops all reach the visuals about 47 tim
 | 4 | `snowboard` | 1080° alpine snowboarding down infinite N64 slopes | `bluebird`, `alpenglow`, `night_powder` |
 | 5 | `kart` | first-person Mario Kart-style race against Gemma, Neon & Claude | `rainbow_road`, `koopa_coast`, `royal_raceway` |
 | 6 | `whiplash` | Gemma-chan teasing Claude on a 3D acoustic drum kit | `conservatory`, `carnegie_stage`, `midnight_practice` |
-| 7 | `highway` | midnight expressway at speed | `wangan`, `memphis`, `outrun` |
+| 7 | `christmas` | Cloud & Local LLM-tans + Claude decorating a dove-topped tree, gifting, toasting & admiring the Nativity | `cozy_lodge`, `starlight_chapel`, `snowy_courtyard` |
 | 8 | `jets` | fighter jets in formation, cockpit HUD | `canyon_run`, `mach_clouds`, `dogfight` |
 | 9 | `pacman` | Pac-Man-ified chibi LLM-tans eating cakes, sweets & sharing hugs | `pastel_bakery`, `neon_arcade`, `tea_garden` |
 | 10 (`0`) | `band` | all 7 LLM-tans jamming live on 3D drums, grand piano, synths, guitar, bass, keytar & violin | `jazz_lounge`, `rooftop_twilight`, `festival_dome` |

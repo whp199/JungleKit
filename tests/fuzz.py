@@ -40,8 +40,8 @@ from junglekit.scenes import SCENES, SCENE_MAP, get_scene_class
 from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
-EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "highway", "jets", "pacman", "band"]
-PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "pacman", "band")
+EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jets", "pacman", "band"]
+PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "pacman", "band")
 STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
                 "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
 MOOD_LABELS = ["Focus", "Cruise", "Rave"]
@@ -1043,12 +1043,12 @@ def test_style_and_set_at_start():
     cases = [
         ({}, {}, {}, "atmospheric"),
         (left, {}, {}, "atmospheric"),
-        (left, {}, {"scene": "highway"}, "phonk"),
-        (left, {"start_scene": "highway"}, {}, "phonk"),
+        (left, {}, {"scene": "kart"}, "breakcore"),
+        (left, {"start_scene": "kart"}, {}, "breakcore"),
         ({"scene": "band", "genre": "phonk"}, {}, {}, "phonk"),
         ({"scene": "band", "genre": "phonk", "genre_lock": True}, {}, {}, "phonk"),
-        ({**left, "genre_lock": True}, {}, {"scene": "highway"}, "atmospheric"),
-        (left, {"start_genre": "liquid"}, {"scene": "highway"}, "liquid"),
+        ({**left, "genre_lock": True}, {}, {"scene": "kart"}, "atmospheric"),
+        (left, {"start_genre": "liquid"}, {"scene": "kart"}, "liquid"),
         (left, {"start_genre": "liquid"}, {"genre": "drill"}, "drill"),
     ]
     for state, config, cli, want in cases:
@@ -1093,7 +1093,7 @@ def test_style_and_set_at_start():
         found = re.search(r"\bjunglekit (--seed .*) plays it again", text)
         assert found, f"the farewell does not say how to hear set {n} again: {text!r}"
         args = vars(build_parser().parse_args(found.group(1).split()))
-        left_in = {"scene": "highway", "genre": application.genre, "genre_variant": application.genre_variant}
+        left_in = {"scene": "christmas", "genre": application.genre, "genre_variant": application.genre_variant}
         again = start(left_in, config, **args)
         assert (again.audio_enabled, args["seed"]) == (False, n), found.group(0)
         assert (again.genre, again.genre_variant, again.tempo_hold) == began, f"{found.group(0)} after {left_in}"
@@ -1275,7 +1275,7 @@ def test_cli_smoke():
         assert any(len(row) >= 2 and row[0] == f"{idx}." and row[1] == key for row in rows), (
             f"--list missing scene {idx}. {key}:\n{res_list.stdout}"
         )
-    for removed in ("breakmatrix", "reactor", "canopy", "skyline"):
+    for removed in ("breakmatrix", "reactor", "canopy", "skyline", "highway"):
         assert removed not in res_list.stdout, f"--list still references removed scene {removed!r}:\n{res_list.stdout}"
     for key, title in STYLE_TITLES.items():
         assert any(row[:2] == [key, title] and f"{GENRE_DEFAULT_BPMS[key]:.0f}" in row for row in rows), (

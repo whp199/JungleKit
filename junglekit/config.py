@@ -275,7 +275,7 @@ always_show_companion = false # keep the companion portrait visible when quiet (
 human_name = ""               # what your companion calls you
 fps = 30                      # 4 .. 60
 render_mode = "ascii"         # "ascii" or "blocks" (hi-res half-block pixels)
-start_scene = ""              # "" = resume last scene, or rave/ark/campfire/snowboard/kart/whiplash/highway/jets/pacman/band
+start_scene = ""              # "" = resume last scene, or rave/ark/campfire/snowboard/kart/whiplash/christmas/jets/pacman/band
                               # (a scene named here brings its own style unless the style is locked)
 start_genre = ""              # style: "" = resume last style, or atmospheric/liquid/jungle/breakcore/phonk/drill
                               # (breakcore is Drumfunk, phonk is Halftime, drill is Techstep)

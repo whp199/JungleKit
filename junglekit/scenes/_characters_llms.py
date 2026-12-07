@@ -267,8 +267,11 @@ def _make_llm_head_shader(
                         if eye_emissive > 0.0:
                             em[iris] = eye_hi * F32(eye_emissive)
                     spark = in_eye & (((ex + F32(0.045)) ** 2 + (ey - F32(0.02)) ** 2) < F32(0.042 ** 2))
+                    if ex_k == "awe":
+                        spark2 = in_eye & (((ex - F32(0.045)) ** 2 + (ey + F32(0.035)) ** 2) < F32(0.030 ** 2))
+                        spark = spark | spark2
                     out[spark] = white
-                    em[spark] = white * F32(0.32)
+                    em[spark] = white * F32(0.45 if ex_k == "awe" else 0.32)
                 lash = face & (np.abs(ex) < F32(0.195)) & (ey >= lid_y - F32(0.024)) & (ey <= lid_y + F32(0.046))
                 out[lash] = eye_dark
 
@@ -291,6 +294,11 @@ def _make_llm_head_shader(
             if in_m.any():
                 out[in_m] = mouth_col
                 out[in_m & (my > F32(0.01))] = mouth_deep
+        elif ex_k == "awe":
+            ar2 = (mx / F32(0.068)) ** 2 + (my / F32(0.058)) ** 2
+            in_a = face & (ar2 < F32(1.0))
+            if in_a.any():
+                out[in_a] = mouth_col
         else:
             s_curve = F32(0.032) * (mx / F32(0.12)) ** 2 - F32(0.012)
             m_line = face & (np.abs(mx) < F32(0.125)) & (np.abs(my - s_curve) < F32(0.025))

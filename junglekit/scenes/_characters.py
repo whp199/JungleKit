@@ -265,6 +265,38 @@ def _resolve_arm_pose(spec, side: int, outfit: str, t: float, sh_y: float = 1.15
             elb = sh + np.array([side * (0.18 + 0.06 * math.sin(ph)), 0.04 + 0.12 * math.cos(ph), 0.10], F32)
             hnd = elb + np.array([side * (0.08 + 0.08 * math.cos(ph)), 0.18 + 0.10 * math.sin(ph), 0.12], F32)
             return sh, elb, hnd, False
+        if s == "toast":
+            # Festive mug/goblet raised forward & slightly inward in a cheerful clink bob!
+            bob = 0.045 * math.sin(t * 5.6 + side * 0.6)
+            elb = sh + np.array([side * 0.10, -0.05 + bob * 0.4, 0.18], F32)
+            hnd = elb + np.array([-side * 0.06, 0.17 + bob, 0.16], F32)
+            return sh, elb, hnd, False
+        if s == "hold_gift":
+            # Cradling a wrapped present warmly in front of torso with excited bounce!
+            bob = 0.028 * math.sin(t * 6.2)
+            elb = sh + np.array([side * 0.09, -0.15 + bob * 0.5, 0.14], F32)
+            hnd = np.array([side * 0.13, sh_y - 0.14 + bob, 0.30], F32)
+            return sh, elb, hnd, False
+        if s == "reach_up":
+            # Stretching high upward & forward to hang an ornament/tinsel on a high branch!
+            sw = 0.035 * math.sin(t * 3.8 + side)
+            elb = sh + np.array([side * 0.11, 0.18, 0.13], F32)
+            hnd = elb + np.array([-side * 0.02 + sw, 0.23, 0.14], F32)
+            return sh, elb, hnd, False
+        if s == "clasp":
+            # Hands brought gently together in front of heart/chest in peaceful reverence!
+            breathe = 0.014 * math.sin(t * 2.2)
+            elb = sh + np.array([side * 0.08, -0.16, 0.12], F32)
+            hnd = np.array([side * 0.03, sh_y - 0.14 + breathe, 0.24], F32)
+            return sh, elb, hnd, False
+        if s == "bat_paw":
+            # Playful cat-like paw batting swipe at a shiny dangling ornament!
+            ph = t * 7.8 + (0.0 if side < 0 else math.pi)
+            sw_x = 0.11 * math.sin(ph)
+            sw_y = -0.07 * abs(math.sin(ph))
+            elb = sh + np.array([side * 0.13, -0.04 + sw_y * 0.5, 0.17], F32)
+            hnd = elb + np.array([side * 0.04 + sw_x, 0.08 + sw_y, 0.18], F32)
+            return sh, elb, hnd, False
         if s in ("up", "cheer", "hype"):
             bob = 0.07 * math.sin(t * 6.5 + side)
             elb = sh + np.array([side * 0.15, 0.13 + bob * 0.5, 0.11], F32)
@@ -441,10 +473,13 @@ def _make_gemma_head_shader(expr: str):
                     out[pupil] = eye_dark
                     em[iris] = eye_hi * F32(0.22)
 
-                # Crisp white specular catchlight
+                # Crisp white specular catchlight (extra starlight sparkle in "awe"!)
                 spark = in_eye & (((ex + F32(0.045)) ** 2 + (ey - F32(0.022)) ** 2) < F32(0.042 ** 2))
+                if ex_key == "awe":
+                    spark2 = in_eye & (((ex - F32(0.045)) ** 2 + (ey + F32(0.035)) ** 2) < F32(0.030 ** 2))
+                    spark = spark | spark2
                 out[spark] = white
-                em[spark] = white * F32(0.35)
+                em[spark] = white * F32(0.45 if ex_key == "awe" else 0.35)
 
             # Iconic thick dark half-lidded upper eyelash line!
             lash = (
@@ -466,6 +501,12 @@ def _make_gemma_head_shader(expr: str):
                 out[in_m] = mouth_col
                 deep = in_m & (my > F32(0.01))
                 out[deep] = mouth_deep
+        elif ex_key == "awe":
+            # Gentle peaceful little 'o' / serene warm wonder smile
+            ar2 = (mx / F32(0.068)) ** 2 + (my / F32(0.058)) ** 2
+            in_a = face & (ar2 < F32(1.0))
+            if in_a.any():
+                out[in_a] = mouth_col
         elif ex_key in ("smug", "idle", "wink", "blink"):
             # Confident cheeky curved smug grin (unmistakable at every distance!)
             s_curve = F32(0.042) * (mx / F32(0.145)) ** 2 - F32(0.018)
@@ -709,8 +750,11 @@ def _make_neon_head_shader(expr: str):
                     em[iris] = eye_hi * F32(0.32)
 
                 spark = in_eye & (((ex + F32(0.045)) ** 2 + (ey - F32(0.02)) ** 2) < F32(0.042 ** 2))
+                if ex_key == "awe":
+                    spark2 = in_eye & (((ex - F32(0.045)) ** 2 + (ey + F32(0.035)) ** 2) < F32(0.030 ** 2))
+                    spark = spark | spark2
                 out[spark] = white
-                em[spark] = white * F32(0.36)
+                em[spark] = white * F32(0.45 if ex_key == "awe" else 0.36)
 
             lash = face & (np.abs(ex) < F32(0.195)) & (ey >= lid_y - F32(0.025)) & (ey <= lid_y + F32(0.046))
             out[lash] = eye_dark
@@ -723,6 +767,11 @@ def _make_neon_head_shader(expr: str):
             if in_m.any():
                 out[in_m] = mouth_col
                 out[in_m & (my > F32(0.005))] = mouth_deep
+        elif ex_key == "awe":
+            ar2 = (mx / F32(0.068)) ** 2 + (my / F32(0.058)) ** 2
+            in_a = face & (ar2 < F32(1.0))
+            if in_a.any():
+                out[in_a] = mouth_col
         else:
             s_curve = F32(0.026) * (mx / F32(0.11)) ** 2 - F32(0.01)
             m_line = face & (np.abs(mx) < F32(0.115)) & (np.abs(my - s_curve) < F32(0.024))
@@ -1352,6 +1401,15 @@ def _make_claude_face_shader(expr: str):
                 rim = front & (r2 >= F32(0.68)) & (r2 < F32(1.05))
                 pin = front & (r2 < F32(0.18))
                 out[rim | pin] = dark
+            elif ex_k == "awe":
+                # Big warm sparkling peaceful wondering eyes!
+                r2 = (ex / F32(0.15)) ** 2 + (ey / F32(0.18)) ** 2
+                eye = front & (r2 < F32(1.0))
+                out[eye] = dark
+                sp1 = eye & (((ex + F32(0.045)) ** 2 + (ey - F32(0.055)) ** 2) < F32(0.055 ** 2))
+                sp2 = eye & (((ex - F32(0.045)) ** 2 + (ey + F32(0.045)) ** 2) < F32(0.035 ** 2))
+                out[sp1 | sp2] = w
+                em[sp1 | sp2] = w * F32(0.55)
             else:
                 # Cute expressive dark oval eyes (with angled determined brows if focused)
                 r2 = (ex / F32(0.13)) ** 2 + (ey / F32(0.16)) ** 2
@@ -1373,6 +1431,10 @@ def _make_claude_face_shader(expr: str):
             # Squiggly tense mouth!
             sq_m = front & (np.abs(mx) < F32(0.22)) & (np.abs(my - F32(0.045) * np.sin(mx * F32(28.0))) < F32(0.042))
             out[sq_m] = dark
+        elif ex_k == "awe":
+            # Soft serene wondering little 'o'
+            om = front & (((mx / F32(0.085)) ** 2 + (my / F32(0.095)) ** 2) < F32(1.0))
+            out[om] = dark
         elif ex_k in ("focused", "determined"):
             grit = front & (np.abs(mx) < F32(0.18)) & (np.abs(my) < F32(0.042))
             out[grit] = dark
@@ -1418,6 +1480,37 @@ def _resolve_claude_arm(spec, side: int, t: float, sh_y: float):
             elb = sh + np.array([side * 0.18, 0.12, 0.10], F32)
             hnd = elb + np.array([side * (0.06 + sw), 0.22, 0.08], F32)
             return sh, elb, hnd, np.array([0.0, 0.3, 0.2], F32)
+        if s == "toast":
+            bob = 0.045 * math.sin(t * 5.6 + side * 0.6)
+            elb = sh + np.array([side * 0.12, -0.04 + bob * 0.4, 0.18], F32)
+            hnd = elb + np.array([-side * 0.06, 0.18 + bob, 0.16], F32)
+            return sh, elb, hnd, np.array([0.0, 0.25, 0.20], F32)
+        if s == "hold_gift":
+            bob = 0.028 * math.sin(t * 6.2)
+            elb = sh + np.array([side * 0.10, -0.14 + bob * 0.5, 0.15], F32)
+            hnd = np.array([side * 0.13, sh_y - 0.14 + bob, 0.30], F32)
+            return sh, elb, hnd, np.array([0.0, 0.0, 0.25], F32)
+        if s == "reach_up":
+            sw = 0.04 * math.sin(t * 3.8 + side)
+            elb = sh + np.array([side * 0.13, 0.18, 0.14], F32)
+            hnd = elb + np.array([-side * 0.02 + sw, 0.24, 0.15], F32)
+            return sh, elb, hnd, np.array([0.0, 0.35, 0.25], F32)
+        if s == "clasp":
+            breathe = 0.014 * math.sin(t * 2.2)
+            elb = sh + np.array([side * 0.10, -0.15, 0.13], F32)
+            hnd = np.array([side * 0.03, sh_y - 0.14 + breathe, 0.24], F32)
+            return sh, elb, hnd, np.array([0.0, 0.0, 0.20], F32)
+        if s == "tangled":
+            # Hilarious awkward wobbling arms tangled in fairy lights on the step-ladder!
+            wob = math.sin(t * 8.5 + side * 1.9)
+            elb = sh + np.array([side * (0.22 + 0.05 * wob), 0.06 + 0.08 * wob, 0.14], F32)
+            hnd = elb + np.array([side * (0.14 - 0.06 * wob), 0.10 - 0.10 * wob, 0.14 + 0.06 * wob], F32)
+            return sh, elb, hnd, np.array([side * 0.2, 0.15 * wob, 0.30], F32)
+        if s == "bat_paw":
+            ph = t * 7.8 + (0.0 if side < 0 else math.pi)
+            elb = sh + np.array([side * 0.14, -0.04, 0.17], F32)
+            hnd = elb + np.array([side * 0.05 + 0.10 * math.sin(ph), 0.06 - 0.06 * abs(math.sin(ph)), 0.18], F32)
+            return sh, elb, hnd, np.array([0.0, 0.0, 0.30], F32)
         # Default "bob" / "rest"
         bob = 0.07 * math.sin(t * 5.2 + side * 1.4)
         elb = sh + np.array([side * 0.14, -0.12 + bob * 0.5, 0.12], F32)
@@ -1461,6 +1554,7 @@ def draw_claude_3d(
     drumsticks: bool = False,
     sweat: float = 0.0,
     point_lights=(),
+    lod: int = 1,
 ) -> None:
     """Draw Claude's radiant 3D 11-ray terracotta starburst (`#ffe2d2` -> `#d97757` -> `#a5503a`),
     optionally with a charming articulated stick body, legs, drumsticks, and comic sweat drops!"""
@@ -1468,6 +1562,14 @@ def draw_claude_3d(
     sc = max(float(scale), 0.05)
     R = _rot_matrix(yaw, pitch, roll)
     ldir = normalize3(light_dir)
+    if point_lights:
+        point_lights = tuple(
+            (v3(pl[0]), v3(pl[1]), max(float(pl[2]) if len(pl) >= 3 else 12.0, 1e-3))
+            if not isinstance(pl, dict)
+            else (v3(pl["pos"]), v3(pl["color"]), max(float(pl.get("radius", 12.0)), 1e-3))
+            for pl in point_lights
+        )
+    fast = int(lod) <= 0
 
     if stick_body:
         head_y = 1.06 if seated else 1.38
@@ -1531,15 +1633,19 @@ def draw_claude_3d(
         else:
             for side in (-1.0, 1.0):
                 hip = _xform(base_pos, R, sc, side * 0.08, pelvis_y, 0.0)
-                knee = _xform(base_pos, R, sc, side * 0.10, 0.34, 0.03)
                 foot = _xform(base_pos, R, sc, side * 0.11, 0.05, 0.02)
-                draw_capsule_3d(fb, cam, hip, knee, 0.034 * sc, CLAUDE["stick"],
-                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
-                draw_capsule_3d(fb, cam, knee, foot, 0.030 * sc, CLAUDE["stick"],
-                                mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
-                draw_ellipsoid_3d(fb, cam, foot + F32(sc) * (R @ np.array([0.0, -0.01, 0.04], F32)),
-                                  (0.040 * sc, 0.028 * sc, 0.065 * sc), CLAUDE["edge"], rot=R,
-                                  mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.28)
+                if fast:
+                    draw_capsule_3d(fb, cam, hip, foot, 0.032 * sc, CLAUDE["stick"], color_b=CLAUDE["edge"],
+                                    mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+                else:
+                    knee = _xform(base_pos, R, sc, side * 0.10, 0.34, 0.03)
+                    draw_capsule_3d(fb, cam, hip, knee, 0.034 * sc, CLAUDE["stick"],
+                                    mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+                    draw_capsule_3d(fb, cam, knee, foot, 0.030 * sc, CLAUDE["stick"],
+                                    mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.20)
+                    draw_ellipsoid_3d(fb, cam, foot + F32(sc) * (R @ np.array([0.0, -0.01, 0.04], F32)),
+                                      (0.040 * sc, 0.028 * sc, 0.065 * sc), CLAUDE["edge"], rot=R,
+                                      mat_id=MAT_CHAR, light_dir=ldir, point_lights=point_lights, spec=0.28)
 
         # Articulated stick arms + optional wooden drumsticks!
         for side, spec in ((-1, arm_l), (1, arm_r)):
@@ -1581,7 +1687,7 @@ def draw_claude_3d(
 
     # --- 2. Central Glowing Core Orb (with optional expressive mascot face!) ---
     ex_k = (expr or "idle").strip().lower()
-    use_core_face = (not visor) and (stick_body or ex_k in ("focused", "sweat", "panic", "happy", "hype"))
+    use_core_face = (not visor) and (stick_body or ex_k in ("focused", "sweat", "panic", "happy", "hype", "awe"))
     core_r = (0.24 if use_core_face else 0.21) * head_sc * breathe
     draw_ellipsoid_3d(
         fb,
@@ -1629,7 +1735,7 @@ def draw_claude_3d(
         )
 
     view_z = abs(float(np.dot(cam.pos - cen, R[:, 2])) / max(float(np.linalg.norm(cam.pos - cen)), 1e-4))
-    if view_z < 0.72 and not visor:
+    if not fast and view_z < 0.72 and not visor:
         for sz in (-1.0, 1.0):
             p_out = cen + F32(0.38 * head_sc * breathe) * (R @ np.array([0.0, 0.0, sz], F32))
             draw_capsule_3d(
