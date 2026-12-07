@@ -1,15 +1,28 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec for building standalone JungleKit.exe on Windows.
 
+import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-hiddenimports = sorted(
-    set(collect_submodules("junglekit"))
-    | {"tomllib", "ctypes", "ctypes.wintypes"}
-)
+from PyInstaller.utils.hooks import collect_submodules
+
+pkg_modules = set(collect_submodules("junglekit"))
+pkg_root = ROOT / "junglekit"
+for py in pkg_root.rglob("*.py"):
+    rel = py.relative_to(ROOT).with_suffix("")
+    parts = list(rel.parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    if parts:
+        pkg_modules.add(".".join(parts))
+
+hiddenimports = sorted(pkg_modules | {"tomllib", "ctypes", "ctypes.wintypes"})
+assert "junglekit.scenes.christmas" in hiddenimports, f"missing scene modules: {hiddenimports}"
+assert "junglekit.audio.winmm" in hiddenimports, f"missing audio modules: {hiddenimports}"
 
 datas = [
     (str(ROOT / "junglekit" / "companions"), "junglekit/companions"),
