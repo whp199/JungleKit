@@ -1,0 +1,127 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish JungleKit.exe to a GitHub Release"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release tag (e.g. v2.0.0)"
+        type: string
+        default: "v2.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy pyinstaller
+
+      - name: Run Windows test suite
+        shell: pwsh
+        run: |
+          python -I tests/encoder_check.py
+          python -I tests/vterm_check.py
+          python -I tests/win_compat_check.py
+
+      - name: Build JungleKit.exe with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --clean --noconfirm tools/junglekit.spec
+          Get-Item dist\JungleKit.exe | Format-List Name, Length
+
+      - name: Smoke-test frozen JungleKit.exe on Windows
+        shell: pwsh
+        run: |
+          $ver = .\dist\JungleKit.exe --version
+          Write-Host "Version: $ver"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+          $listOut = .\dist\JungleKit.exe --list | Out-String
+          Write-Host $listOut
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($needle in @("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jets", "pacman", "band", "gemma", "neon", "claude")) {
+            if ($listOut -notmatch "\b$needle\b") {
+              Write-Error "Missing expected entry '$needle' in JungleKit.exe --list"
+              exit 1
+            }
+          }
+
+          .\dist\JungleKit.exe --export-audio smoke.wav --minutes 0.08 --seed 42
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $wav = Get-Item smoke.wav
+          Write-Host "Exported smoke.wav ($($wav.Length) bytes)"
+          if ($wav.Length -lt 100000) {
+            Write-Error "smoke.wav unexpectedly small: $($wav.Length) bytes"
+            exit 1
+          }
+          Remove-Item smoke.wav -Force
+
+      - name: Upload JungleKit.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JungleKit-windows-x64
+          path: dist/JungleKit.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
+          $notes = @"
+          ## JungleKit for Windows (`JungleKit.exe`)
+
+          Standalone Windows 10/11 executable — no Python, WSL, or external audio player required.
+
+          ### How to run
+          1. Download **`JungleKit.exe`** below and double-click it.
+          2. Because this is an unsigned indie build, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch — click **More info → Run anyway**.
+          3. Runs best in **Windows Terminal** (default on Windows 11) with full 24-bit TrueColor and native Windows audio (`winmm`).
+
+          ### Quick keys
+          - `1`–`9`, `0` — switch between all 10 procedural 3D scenes (`7` Christmas, `9` Chibi Pac-Party, `0` LLM-tan Live Jam)
+          - `v` — cycle scene variants
+          - `r` — toggle **ASCII** / **HI-RES blocks** mode
+          - `g` / `b` — switch music style / mood (`space` for a drop/fill)
+          - `m` — open live stem mixer · `?` — help · `q` — quit
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release upload $tag dist\JungleKit.exe --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "JungleKit $tag" --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag dist\JungleKit.exe --title "JungleKit $tag" --notes-file $notesFile --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

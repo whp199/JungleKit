@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing as mp
 import os
 import re
 import sys
@@ -321,6 +322,15 @@ def cmd_export(args) -> None:
 
 
 def main(argv=None) -> None:
+    mp.freeze_support()
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if reconf is not None:
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
     args = build_parser().parse_args(argv)
     if args.list:
         cmd_list()

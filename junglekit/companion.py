@@ -11,6 +11,7 @@ import math
 import os
 import random
 import re
+import sys
 import tomllib
 
 import numpy as np
@@ -23,7 +24,10 @@ errors = {}
 
 
 def user_dir():
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "junglekit", "companions")
 
 

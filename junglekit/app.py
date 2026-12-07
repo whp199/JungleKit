@@ -91,7 +91,11 @@ def _audio_log(msg: str) -> None:
     """A line in audio.log, the file the audio process writes its faults to, about one it cannot write
     itself: the audio engine that would write it did not load."""
     try:
-        d = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "junglekit")
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        else:
+            base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        d = os.path.join(base, "junglekit")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "audio.log"), "a", encoding="utf-8") as f:
             f.write(f"[{time.strftime('%H:%M:%S')}] {msg.rstrip()}\n")
@@ -779,7 +783,9 @@ class App:
     def _shutdown(self, term):
         old = {}
         if term is not None:
-            for sig in (signal.SIGTERM, signal.SIGHUP):
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                if sig is None:
+                    continue
                 try:
                     old[sig] = signal.signal(sig, signal.SIG_IGN)
                 except (ValueError, OSError):

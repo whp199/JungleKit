@@ -8,6 +8,7 @@ falls back to the default and out-of-range numbers are clamped.
 import json
 import math
 import os
+import sys
 import tomllib
 
 DEFAULTS = {
@@ -24,7 +25,7 @@ DEFAULTS = {
     "chattiness": 2,                # 0 silent .. 3 chatty
     "boot_sequence": True,
     "audio": True,
-    "audio_backend": "auto",        # auto, aaudio, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
+    "audio_backend": "auto",        # auto, aaudio, winmm, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
     "hud_seconds": 8.0,             # HUD auto-hides after this many idle seconds
     "brightness": 1.0,              # 0.1 .. 1.0
     "master_volume": 0.82,          # 0.0 .. 1.0
@@ -33,7 +34,7 @@ DEFAULTS = {
 
 STATE_VERSION = 2
 RENDER_MODES = ("ascii", "blocks")
-AUDIO_BACKENDS = ("auto", "aaudio", "paplay", "pw-cat", "pacat", "aplay", "sox", "ffplay", "mpv")
+AUDIO_BACKENDS = ("auto", "aaudio", "winmm", "paplay", "pw-cat", "pacat", "aplay", "sox", "ffplay", "mpv")
 GENRE_CHOICES = ("", "liquid", "jungle", "breakcore", "phonk", "atmospheric", "drill")
 LAYER_KEYS = ("breaks", "kick", "bass", "lead", "pad", "fx", "grit")
 
@@ -63,7 +64,10 @@ STATE_KEYS = {
 
 
 def config_dir():
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    if sys.platform == "win32":
+        base = os.environ.get("APPDATA") or os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "junglekit")
 
 
@@ -285,7 +289,7 @@ scene_cycle_minutes = 5       # 0 = never switch scenes automatically
 chattiness = 2                # 0 silent, 1 quiet, 2 normal, 3 chatty
 boot_sequence = true
 audio = true
-audio_backend = "auto"        # auto, aaudio, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
+audio_backend = "auto"        # auto, aaudio, winmm, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
 master_volume = 0.82
 bpm = 0                       # 0 = follow the set, or a tempo to hold, 120 .. 200 (< > nudge, / releases)
 hud_seconds = 8

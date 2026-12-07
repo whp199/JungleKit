@@ -55,6 +55,7 @@ from .render import NSTEMS, STEMS, BarPlan, Desk, Dither, Feed, Marks, Meter, Pa
 
 BACKENDS = [
     ("aaudio", None),
+    ("winmm", None),
     ("paplay", [
         "paplay", "--raw", "--format=s16le", f"--rate={SR}", "--channels=2",
         "--latency-msec=70", "--client-name=JungleKit", "--stream-name=JungleKit",
@@ -760,6 +761,16 @@ def _open_aaudio():
     return open_stream(sr=SR, channels=2, block=BLOCK)
 
 
+def _is_windows() -> bool:
+    from .winmm import is_windows
+    return is_windows()
+
+
+def _open_winmm():
+    from .winmm import open_stream
+    return open_stream(sr=SR, channels=2, block=BLOCK)
+
+
 _strikes: dict[str, int] = {}       # in the audio process: how often each player has let us down
 _why: dict[str, str] = {}           # ... and why each player that the last try passed over did not play
 NOT_FOUND = "not on PATH"
@@ -796,12 +807,21 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
                 return sink, name
             _why[name] = "could not be opened"
             continue
+        if name == "winmm":
+            if preferred != "winmm" and not _is_windows():
+                continue
+            sink = _open_winmm()
+            if sink is not None:
+                return sink, name
+            _why[name] = "could not be opened"
+            continue
         if not shutil.which(cmd[0]):
             _why[name] = NOT_FOUND
             continue
         try:
+            popen_kw = {"start_new_session": True} if sys.platform != "win32" else {}
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
+                                    stderr=subprocess.DEVNULL, **popen_kw)
         except OSError as exc:
             _why[name] = f"could not be started ({exc.strerror or exc})"
             continue
@@ -815,7 +835,11 @@ def _open_backend(preferred: Optional[str] = None, every: bool = False):
                 blocks = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ) // (BLOCK * 4)
         except (OSError, AttributeError, ImportError):
             pass
-        os.set_blocking(fd, False)
+        if hasattr(os, "set_blocking"):
+            try:
+                os.set_blocking(fd, False)
+            except OSError:
+                pass
         try:
             # half of the pipe starts as silence, which a player that takes a burst of audio at its start takes first
             # rather than as much of the audio the render thread holds in hand. The cost: a player that starts reading
@@ -857,8 +881,10 @@ def _refused() -> bool:
 
 
 def _installed(preferred: Optional[str] = None) -> bool:
-    """Is there anything to play through: AAudio on Android, or a player on PATH?"""
+    """Is there anything to play through: AAudio on Android, WinMM on Windows, or a player on PATH?"""
     if preferred == "aaudio" or _is_android():
+        return True
+    if preferred == "winmm" or _is_windows():
         return True
     return any(cmd is not None and shutil.which(cmd[0]) for _, cmd in BACKENDS)
 
@@ -871,6 +897,9 @@ def _no_player() -> tuple[str, str]:
         return ("no AAudio and no audio player (see audio.log)",
                 f"no audio player: AAudio could not be opened and none of {names} is on PATH"
                 " (try: pkg install pulseaudio or mpv)")
+    if _is_windows():
+        return ("no Windows audio device (see audio.log)",
+                "no audio player: Windows waveOut (winmm) could not be opened — check your audio output device")
     return ("no audio player found (see audio.log)",
             f"no audio player: none of {names} is on PATH (install one: pulseaudio-utils or pipewire,"
             " alsa-utils, sox, ffmpeg or mpv)")
@@ -879,6 +908,8 @@ def _no_player() -> tuple[str, str]:
 def _server_mark() -> tuple:
     """The sockets of the sound servers (PipeWire, PulseAudio) as they are now. A server that comes
     back makes its socket anew, so a change here is the moment to try the players again."""
+    if sys.platform == "win32" or not hasattr(os, "getuid"):
+        return ()
     run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     mark = []
     for sock in ("pipewire-0", os.path.join("pulse", "native")):
@@ -891,7 +922,10 @@ def _server_mark() -> tuple:
 
 
 def _log_path() -> str:
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     d = os.path.join(base, "junglekit")
     os.makedirs(d, exist_ok=True)
     return os.path.join(d, "audio.log")
@@ -910,6 +944,9 @@ def _tell(conn, msg: tuple, wait: float = 0.0) -> bool:
     """Send to the UI without holding up the audio: False if the pipe has no room within ``wait``
     seconds (the caller offers a word that matters again; telemetry is simply dropped)."""
     try:
+        if sys.platform == "win32":
+            conn.send(msg)
+            return True
         if select.select([], [conn], [], wait)[1]:
             conn.send(msg)
             return True
@@ -929,6 +966,7 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
     if ui_conn is not None:
         ui_conn.close()
     ppid0 = init.get("ppid") or os.getppid()
+    log_file = None
     try:
         path = _log_path()
         try:
@@ -936,15 +974,23 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 os.replace(path, path + ".1")
         except OSError:
             pass
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        os.dup2(fd, 1)
-        os.dup2(fd, 2)
-        devnull = os.open(os.devnull, os.O_RDONLY)
-        os.dup2(devnull, 0)
+        if sys.platform == "win32":
+            log_file = open(path, "a", encoding="utf-8", buffering=1)
+            sys.stdout = log_file
+            sys.stderr = log_file
+        else:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(devnull, 0)
     except OSError:
         pass
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    except (ValueError, OSError):
+        pass
 
     if not _installed(backend):
         # nothing to play through: said before an engine and its workers are started for nothing
@@ -1030,7 +1076,10 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
                 seen = _server_mark()
                 if now < retry_at and seen == mark:
                     try:
-                        select.select([conn], [], [], min(0.1, retry_at - now))
+                        if sys.platform == "win32":
+                            conn.poll(min(0.1, retry_at - now))
+                        else:
+                            select.select([conn], [], [], min(0.1, retry_at - now))
                     except (OSError, ValueError):
                         time.sleep(0.05)
                     continue
@@ -1141,6 +1190,11 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
             sink.close()
         if engine is not None:
             engine.close()
+        if log_file is not None:
+            try:
+                log_file.close()
+            except OSError:
+                pass
 
 
 # ----------------------------------------------------------------------------- UI-side handle
@@ -1212,7 +1266,8 @@ class AudioClient:
             # a set that has been heard begins anew from its opening: there is no picking it up mid-way
             _ui_log("the audio process is started again" + (": the set begins anew from its opening"
                                                             if self.last_telemetry is not None else ""))
-        ctx = mp.get_context("fork")
+        use_spawn = sys.platform == "win32" or "fork" not in mp.get_all_start_methods()
+        ctx = mp.get_context("spawn" if use_spawn else "fork")
         parent, child = ctx.Pipe()
         init = {
             "genre": self.genre, "variant": self.variant, "bpm": self.bpm,
@@ -1226,7 +1281,7 @@ class AudioClient:
         self._backend_name = None
         self.status = "error: " + self._error if self._stale else "starting"
         self._unsent.clear()
-        proc = ctx.Process(target=audio_main, args=(child, init, self.backend, parent),
+        proc = ctx.Process(target=audio_main, args=(child, init, self.backend, None if use_spawn else parent),
                            daemon=True, name="junglekit-audio")
         try:
             proc.start()
@@ -1341,7 +1396,8 @@ class AudioClient:
                 name = signal.Signals(-code).name
             except ValueError:
                 name = "an unknown signal"
-            oom = ", as the system does when it runs out of memory" if -code == signal.SIGKILL else ""
+            sigkill = getattr(signal, "SIGKILL", None)
+            oom = ", as the system does when it runs out of memory" if sigkill is not None and -code == sigkill else ""
             _ui_log(f"the audio process was killed by signal {-code} ({name}{oom})")
             word = f"audio process killed (signal {-code}, see audio.log)"
         elif code:
@@ -1370,6 +1426,8 @@ class AudioClient:
             return
 
         def room() -> bool:
+            if sys.platform == "win32":
+                return True
             return bool(select.select([], [self.conn], [], 0)[1])
 
         try:

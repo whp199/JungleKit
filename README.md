@@ -34,6 +34,15 @@ Each 33-second excerpt below was exported straight from the procedural engine wi
 
 ## Quick start
 
+### Windows (standalone `.exe`)
+
+Download **`JungleKit.exe`** from the **[latest GitHub Release](https://github.com/whp199/JungleKit/releases/latest)** and double-click it — no Python, WSL, or extra audio player needed.
+
+* Because this is an unsigned indie build, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch (click **More info → Run anyway**).
+* Looks sharpest in **Windows Terminal** (the default on Windows 11), with native 24-bit TrueColor and built-in Windows audio (`winmm`).
+
+### Linux / Android (from source)
+
 ```bash
 ./bin/junglekit
 ```
@@ -54,7 +63,8 @@ Requirements:
 
 * Python 3.11 or newer and NumPy. Nothing else is needed to play.
 * A sound player on Linux, any one of `paplay`, `pw-cat`, `pacat`, `aplay`, `play` (SoX), `ffplay`
-  or `mpv`. On Android (Termux, Android 8 or newer) the native audio API is used directly.
+  or `mpv`. On Windows (`winmm`) and Android (Termux, Android 8 or newer, `aaudio`), the native OS
+  audio API is used directly.
 * A terminal with 24-bit colour and a monospace font that has the block and box-drawing glyphs.
 * Optional: Pillow, only for `--snapshot`.
 

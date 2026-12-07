@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .attic/
 *.tmp-*
+build/
+dist/
+docs/promo/

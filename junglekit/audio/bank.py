@@ -323,7 +323,12 @@ def _code(modname: str) -> tuple[str, tuple]:
             h.update(name.encode() + b"\0" + seen[name][2])
         out = (h.hexdigest(), tuple((seen[name][0], seen[name][1]) for name in sorted(seen)))
     else:
-        out = ("v" + str(int(getattr(_module(modname), "VERSION", 0))), ())
+        ver = int(getattr(_module(modname), "VERSION", 0))
+        if getattr(sys, "frozen", False):
+            from .. import __version__
+            out = (f"frozen-{__version__}-v{ver}", ())
+        else:
+            out = ("v" + str(ver), ())
     _CODE[modname] = out
     return out
 
@@ -430,7 +435,8 @@ def fetch(s: Spec) -> Any:
     process's bank first, then the disk cache for persistent specs, else build it here."""
     b = _ACTIVE
     if b is not None and b._pid == os.getpid():
-        v = b.mem.get(s.key)
+        with b._mem_lock:
+            v = b.mem.get(s.key)
         if v is not None:
             return v
     return _obtain(s, _ACTIVE_DIR)[0]
@@ -442,7 +448,10 @@ def cache_dir() -> str:
     base = os.environ.get("JUNGLEKIT_BANK_DIR")
     if base:
         return base
-    root = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    else:
+        root = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.join(root, "junglekit", "bank")
 
 
@@ -484,7 +493,7 @@ def _touch(path: str) -> None:
 
 
 def _disk_save(directory: str, key: str, value: Any) -> None:
-    tmp = os.path.join(directory, f".{key}.{os.getpid()}.tmp")
+    tmp = os.path.join(directory, f".{key}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         os.makedirs(directory, exist_ok=True)
         if isinstance(value, np.ndarray):
@@ -764,13 +773,20 @@ class Bank:
     """Memory + disk cache of rendered sounds with optional background workers (see module doc)."""
 
     def __init__(self, workers: int = 0, directory: str | None = None, mem_limit_mb: float = 900.0,
-                 disk_limit_mb: float = 1024.0, log=None):
+                 disk_limit_mb: float = 1024.0, log=None, _threads: bool | None = None):
         self.directory = directory or cache_dir()
         self.n_workers = max(0, int(workers))
         self.mem_limit = int(mem_limit_mb * 1e6)
         self.disk_limit_mb = float(disk_limit_mb)
         self.mem: OrderedDict[str, Any] = OrderedDict()
         self.mem_bytes = 0
+        self._mem_lock = threading.RLock()
+        self._use_threads = (not hasattr(os, "fork")) if _threads is None else bool(_threads)
+        self._t_lock = threading.Lock()
+        self._t_cv = threading.Condition(self._t_lock)
+        self._t_done: deque[tuple[str, bool, Any, bool]] = deque()
+        self._t_threads: list[threading.Thread] = []
+        self._t_stop = False
         self.failed: dict[str, str] = {}
         self.errors: list[str] = []
         self.built = 0                       # sounds built (not counting cache hits)
@@ -817,6 +833,19 @@ class Bank:
         if not self._pruned:
             self._pruned = True
             self._prune()
+        if self._use_threads:
+            if self._t_threads or self.n_workers <= 0:
+                return self
+            self._closed = False
+            self._t_stop = False
+            count = max(1, min(4, self.n_workers))
+            for i in range(count):
+                th = threading.Thread(target=self._thread_worker, name=f"junglekit-bank-{i}", daemon=True)
+                th.start()
+                self._t_threads.append(th)
+            self.n_workers = self._size = len(self._t_threads)
+            self._started = bool(self._t_threads)
+            return self
         if self._workers or self.n_workers <= 0:
             return self
         self._closed = False
@@ -827,6 +856,27 @@ class Bank:
         self._started = bool(self._workers)
         self._watched, self._cpu = time.monotonic(), time.process_time()
         return self
+
+    def _thread_worker(self) -> None:
+        while True:
+            with self._t_cv:
+                while not self._t_stop and not (self._queue or self._later):
+                    self._t_cv.wait(0.2)
+                if self._t_stop:
+                    return
+                s = self._next()
+                if s is None:
+                    continue
+                self._running[s.key] = True  # type: ignore[assignment]
+            try:
+                value, built = _obtain(s, self.directory)
+                ok, payload = True, value
+            except Exception:
+                ok, built, payload = False, False, f"{s.fn} {s.args[:200]}\n{traceback.format_exc()}"
+            with self._t_cv:
+                self._running.pop(s.key, None)
+                self._t_done.append((s.key, ok, payload, built))
+                self._t_cv.notify_all()
 
     def _prune(self) -> None:
         try:
@@ -890,6 +940,20 @@ class Bank:
 
     def close(self) -> None:
         self._closed = True
+        if self._use_threads:
+            with self._t_cv:
+                self._t_stop = True
+                self._t_cv.notify_all()
+            threads, self._t_threads = self._t_threads, []
+            deadline = time.monotonic() + 0.5
+            for th in threads:
+                left = max(0.0, deadline - time.monotonic())
+                th.join(timeout=left)
+            with self._t_cv:
+                self._t_done.clear()
+                self._forget_requests()
+            self._prune()
+            return
         workers, self._workers = self._workers, []
         bye = _frame(None)
         for w in workers:
@@ -938,32 +1002,38 @@ class Bank:
 
     def _staffed(self) -> bool:
         """Are there workers to build sounds (or replacements for them on their way)?"""
+        if self._use_threads:
+            return self._started and not self._closed and bool(self._t_threads)
         return self._started and not self._closed and (bool(self._workers) or self.n_workers > 0)
 
     # -- cache
     def _store(self, key: str, value: Any) -> None:
-        if key in self.mem:
-            self.mem.move_to_end(key)
-            return
-        self.mem[key] = value
-        self.mem_bytes += nbytes(value)
-        self._evict()
+        with self._mem_lock:
+            if key in self.mem:
+                self.mem.move_to_end(key)
+                return
+            self.mem[key] = value
+            self.mem_bytes += nbytes(value)
+            self._evict()
 
     def _evict(self) -> None:
-        while self.mem_bytes > self.mem_limit and len(self.mem) > 1:
-            _, old = self.mem.popitem(last=False)
-            self.mem_bytes -= nbytes(old)
+        with self._mem_lock:
+            while self.mem_bytes > self.mem_limit and len(self.mem) > 1:
+                _, old = self.mem.popitem(last=False)
+                self.mem_bytes -= nbytes(old)
 
     def limit_memory(self, megabytes: float) -> None:
         """Set the budget of the memory cache; the sounds unused for longest go first."""
-        self.mem_limit = int(megabytes * 1e6)
-        self._evict()
+        with self._mem_lock:
+            self.mem_limit = int(megabytes * 1e6)
+            self._evict()
 
     def _hit(self, key: str) -> Any:
-        v = self.mem.get(key)
-        if v is not None:
-            self.mem.move_to_end(key)
-        return v
+        with self._mem_lock:
+            v = self.mem.get(key)
+            if v is not None:
+                self.mem.move_to_end(key)
+            return v
 
     def _fail(self, key: str, text: str) -> None:
         self.failed[key] = text
@@ -996,6 +1066,46 @@ class Bank:
         from the lower level. ``front`` puts sounds before everything else: a bar is waiting.
         """
         staffed = self._staffed()
+        if self._use_threads:
+            with self._t_cv:
+                first = []
+                for s in specs:
+                    key = s.key
+                    with self._mem_lock:
+                        in_mem = key in self.mem
+                        if in_mem:
+                            self.mem.move_to_end(key)
+                    if in_mem:
+                        continue
+                    if not staffed or key in self.failed or key in self._running:
+                        continue
+                    mine = self._pending.get(key)
+                    if mine is None:
+                        mine = self._pending[key] = s
+                        if not (front or soon):
+                            self._later.append(mine)
+                            self._low.add(key)
+                            continue
+                    elif key in self._low:
+                        if not (front or soon):
+                            continue
+                        self._low.discard(key)
+                        self._drop(self._later, mine)
+                    elif front:
+                        self._drop(self._queue, mine)
+                    else:
+                        continue
+                    first.append(mine)
+                if not staffed:
+                    return
+                if front:
+                    self._queue.extendleft(reversed(first))
+                else:
+                    self._queue.extend(first)
+                if self._queue or self._later:
+                    self._t_cv.notify_all()
+            self.pump()
+            return
         first = []
         for s in specs:
             key = s.key
@@ -1032,6 +1142,12 @@ class Bank:
     def cancel(self, specs: Iterable[Spec]) -> None:
         """Take back requests that no worker has started on. Sounds that are ready, being built or
         were never asked for are left alone."""
+        if self._use_threads:
+            with self._t_lock:
+                for s in specs:
+                    if s.key in self._pending and s.key not in self._running:
+                        self._unqueue(s.key)
+            return
         for s in specs:
             if s.key in self._pending and s.key not in self._running:
                 self._unqueue(s.key)
@@ -1078,6 +1194,24 @@ class Bank:
     def pump(self, timeout: float = 0.0) -> None:
         """Collect finished renders, hand queued jobs to idle workers and look after the workers.
         Waits up to ``timeout`` seconds for a render while any is expected."""
+        if self._use_threads:
+            if not self._staffed():
+                return
+            done: list[tuple[str, bool, Any, bool]] = []
+            with self._t_cv:
+                if not self._t_done and timeout > 0.0 and self._pending:
+                    self._t_cv.wait(timeout)
+                while self._t_done:
+                    done.append(self._t_done.popleft())
+                for key, _, _, _ in done:
+                    self._pending.pop(key, None)
+            for key, ok, value, built in done:
+                if ok:
+                    self.built += 1 if built else 0
+                    self._store(key, value)
+                else:
+                    self._fail(key, value)
+            return
         if not self._staffed():
             if self._zombies:
                 self._reap()                # workers that were given up
@@ -1346,9 +1480,8 @@ class Bank:
         and ``None`` is returned. Only a bank without any workers builds here in that case.
         """
         key = s.key
-        v = self.mem.get(key)
+        v = self._hit(key)
         if v is not None:
-            self.mem.move_to_end(key)
             return v
         if key in self.failed:
             return None
@@ -1380,7 +1513,11 @@ class Bank:
         elif self._closed and self.deadline is not None:
             return None                                 # the engine is shutting down
         # no worker has it (offline: every worker is busy with something else): do it here
-        self._unqueue(key)
+        if self._use_threads:
+            with self._t_lock:
+                self._unqueue(key)
+        else:
+            self._unqueue(key)
         t0 = time.perf_counter()
         try:
             v, built = _obtain(s, self.directory)
