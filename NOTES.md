@@ -3,6 +3,258 @@
 Where the audio stands after the rebuild and eight rounds of fixes, what is still open, and what
 to listen for. Delete this file whenever it has served its purpose.
 
+## Tracks that write their own chord loops and song forms (10 December 2026)
+
+Nobody has listened to this. It was measured on plans and on silent exports, and the way to
+judge it is the same set number with `"chords"` and `"form"` in `GENERATIVE` and with one or
+both names taken out.
+
+**What is new**
+
+- **Before:** every track played one of the 86 chord loops of the song book in one of the 12
+  arrangements of the style book. In 200 tracks a listener met 41 to 58 different root
+  movements and 8 to 12 forms; a root movement came back after 20 to 28 tracks, a form after 5
+  to 7, and the first drop fell on 4 to 6 different bars.
+- **Three tracks in four write their chord loop.** A track draws a written loop exactly as
+  before, and that loop fixes what the rest of the track was drawn for: mode, moods, length
+  (4, 8 or 16 bars), key, and whether the chords are one planed shape or have no thirds. Then
+  `chords` in `junglekit/audio/motif.py` writes a new loop of that kind in its place.
+- **Where the chords come from.** From counts of the song book's own loops of the track's
+  mode: which chord opens a loop, which chord follows which, where each root goes next, and
+  which qualities each root takes. Loops of the track's harmonic mood count three times
+  (`LOOP_MOOD`). A new loop may join two chords that no written loop joins, as long as the
+  roots move as some written loop of the mode moves (`LOOP_NEW`), and one root move in about
+  thirty is one the mode's loops do not make (`LOOP_STRAY`). A chord with a note from outside
+  the mode (a dominant, a borrowed subdominant, a passing diminished chord) only goes where a
+  written loop takes it. The last chord must lead back to the first, because the loop repeats.
+  How long the chords last is taken from the written loops of the same length; liquid leans to
+  chords of one or two bars (`LOOP_PACE`).
+- **What a new loop always has:** the tonic's root, two roots or more, the tone that gives its
+  mode its colour (the major sixth in dorian, the raised fourth in lydian, and so on), no chord
+  twice running (the last chord and the first count, because the loop repeats), no half played
+  twice, and other roots than the track before. A chord that only leads on (a diminished or
+  half-diminished chord, or a chord off the tonic with a note from outside the mode) lasts two
+  bars at most, as in every written loop of the kinds written here. Its device tags
+  (`dev`) are given by what it really does, so the pads, the themes and the B section treat it
+  as they treat a written loop. The B section is still a written loop, chosen for the new one.
+- **Which loops stay written.** 18 of the 86 loops hang on something the counts cannot carry: a
+  line cliche, a pedal or another written bass line, one held chord, or a chromatic mediant
+  between chords that are not planed. A track that draws one of them keeps it (one track in
+  five). Of the others one in twenty keeps its written loop (`P_WRITTEN_LOOP`).
+- **Four tracks in five play a form of their own** (`junglekit/audio/forms.py`); one in five
+  keeps the written arrangement it drew, bar for bar (`P_WRITTEN_FORM`). The track draws its
+  written arrangement as it always did. The new form is walked from the rows of the four
+  arrangements of the same mood letter: it starts on the first row of one of them, and after a
+  row comes any written row that has the type and the place (intro, first run of bass, bridge,
+  later run, outro) of the row that follows it in its own arrangement. A row is taken whole,
+  with its stems, filters, chops and what happens at its end, so a riser still leads into a
+  drop and a drop-out into a breakdown. Half the sections take their length anew from the
+  lengths the written rows have in the same place (`P_LENGTH`), and a section's energy moves
+  by up to 0.04 (`E_WANDER`). No row comes twice.
+- **The rules of a form.** A walk that breaks one is thrown away and walked again (16 walks a
+  form on average for the focus letter, 23 for cruise, 2 to 3 for rave; of 10,000 forms a
+  letter 8, 44 and 0 find none in 120 walks and keep the written arrangement). They are what
+  the written arrangements of a letter have in common: every boundary on 8 bars, sections with
+  bass 16 or 32 bars; drums before the first bass; two or three runs of bass with a breakdown
+  between; a section without drums somewhere; an outro with drums; every part as long as it is
+  in one of the written ones, the whole within 16 bars of
+  them; the energy rises into every run of bass and falls out of it, by no more than the
+  mood's largest step; a later run comes up to the first; the mean energy stays in the mood's
+  range; the lead has as many bars of full sections with the keys on as in the written
+  arrangement that gives it the fewest; one tape stop at most.
+- **Cue points** follow the style book's rule (`forms.cues`), which gives exactly the written
+  cue points for all 12 arrangements. Two more rules keep the DJ's windows: from its first drop
+  a form has as many bars left as the shortest written one of its letter, and its first run of
+  bass ends no later than in the latest.
+- **On screen** nothing names the arrangement; the status line shows section names as before.
+  A walked form has the id `Cg11.3` (letter, set, track), which only `Composer.describe()`
+  reports, and its sections are named by a rule (`intro`, `build`, `groove`, `drop`, `peak`,
+  `switch`, `halftime`, `rollout`, `breakdown`, `rebuild`, `outro`, `outro_tail`,
+  `outro_atmos`; further ones of a kind are numbered `_2`, `_3` and so on).
+- **The two together.** The loop and the form are drawn on streams of their own and neither
+  reads the other: a track has the same loop whatever its form and the same form whatever its
+  loop. Of 3,600 planned tracks (six styles, three moods, two sets of 100 each) 60 % have both
+  new, 21 % a new form over a written loop, 14 % a new loop in a written arrangement and 6 %
+  both written. A section still plays its loop from the first chord: 16 % of the sections are
+  shorter than the loop they play (an 8-bar section under a 16-bar loop) with the new parts
+  and 15 % without, and no pairing of loop length and section length is new.
+- **Three rules were added after two reviews of this pass** (10 December), each with a check
+  that fails without it. Five new loops in 4,078 ended on the chord they began with: forbidden.
+  3 % held a chord that only leads on (a V7b9, a ii7b5, a borrowed chord) for longer than two
+  bars, which no written loop of these kinds does: such a loop is drawn again, none is lost,
+  3.8 % of the loops changed. 17 % of the walked forms of the cruise letter (and so 4 to 9 %
+  of all tracks, by mood) had drums in every bar, which no written arrangement has: such a walk
+  is thrown away. The share of tracks with no bar without drums between their runs of bass is
+  now the written one (cruise 16 %, focus 6 %, rave 8 to 9 %).
+- **Not changed:** every draw a track made before (title, key, mode, tempo, break, kick,
+  percussion, instruments), the memory that keeps the song book's loops and arrangements from
+  repeating (it still holds the written ones a track drew), the DJ and the hand-over recipes,
+  the desk and master, every gain. Compared on nine sets of 300 bars (six again after the
+  three rules), every event of every stem and every bus: with both names taken out the plan is
+  the one before this change; with
+  `"chords"` alone the breaks, the kick, the top break and the effects are the same and the
+  pads, the lead and the bass play other notes (the low-pass of the bass bus under the drone
+  follows the chord's root, as it always did); with `"form"` alone a track keeps its title,
+  key, chords, sounds, themes and bass lines, and its sections, cue points and hand-overs move.
+
+**Switches**
+
+| Switch | What it holds | Off |
+|---|---|---|
+| `"chords"` in `GENERATIVE` (`tracks.py`) | the chord loops the tracks write | take the name out |
+| `"form"` in `GENERATIVE` (`tracks.py`) | the forms the tracks walk | take the name out |
+| `P_WRITTEN_LOOP` in `tracks.py` | share of the tracks that could write a loop and keep the written one (0.05) | `1.0`: every loop is a written one |
+| `P_WRITTEN_FORM` in `tracks.py` | share of tracks that keep the written arrangement (0.2) | `1.0` |
+| `LOOP_NEW`, `LOOP_STRAY` in `motif.py` | how far a loop may leave what the written loops do (0.5, 0.05) | `0`: only joins and moves the song book has |
+| `LOOP_PACE` in `motif.py` | liquid's lean to chords of one or two bars (3.0) | `{}` |
+| `P_LENGTH` in `forms.py` | share of sections whose length is drawn anew (0.5) | `0`: written rows in a new order, every length as written |
+| `E_WANDER` in `forms.py` | how far a section's energy moves (0.04) | `0` |
+| `TRIES` in `forms.py` | walks before a track keeps its written arrangement (120) | |
+
+`JUNGLEKIT_WRITTEN=1` empties `GENERATIVE` and so plays the written loops and arrangements as
+well.
+
+**Measured**
+
+- **Repetition**, sets left alone until 200 tracks had been in front, two sets each, without
+  both names -> with both:
+
+| | liquid cruise | atmospheric focus | jungle rave |
+|---|---|---|---|
+| different root movements in 200 tracks | 56, 58 -> 116, 116 | 55, 55 -> 108, 122 | 45, 41 -> 107, 103 |
+| tracks until a root movement returns (median) | 28, 28 -> 38, 36 | 22, 26 -> 28, 30 | 20, 21 -> 25, 34 |
+| different forms in 200 tracks | 12, 12 -> 158, 170 | 8, 8 -> 154, 158 | 8, 8 -> 148, 155 |
+| tracks until a form returns (median) | 7, 7 -> 25, 28 | 6, 5 -> 16, 26 | 5, 6 -> 23, 15 |
+| bars the first drop falls on | 6 -> 6 | 5 -> 6 | 4 -> 6 |
+| track length in bars (different lengths) | 160-200 (6) -> 152-216 (9) | 160-200 (5) -> 152-216 (9) | 160-200 (6) -> 152-216 (9), 152-208 (8) |
+| bars a track is in front (mean) | 99, 101 -> 100, 101 | 148, 149 -> 149, 148 | 89, 88 -> 89, 88 |
+
+  The shortest and the longest time in front stay inside the DJ's windows both ways: 64 to 144
+  bars in liquid cruise (one of the two sets with the new parts has a track of 56, as other
+  cruise sets have on the written arrangements), 112 to 192 in atmospheric focus (200 once with
+  the new parts, the end of the window), 40 to 128 in jungle rave.
+- **Lead** (the check's own count, a lead bar equal to the bar eight earlier): liquid 0.51 ->
+  0.51, atmospheric 0.69 -> 0.71, jungle 0.48 -> 0.44 on the two hours a style the check plays;
+  over six hours a style 0.49 -> 0.49, 0.69 -> 0.68, 0.42 -> 0.41. The atmospheric number on
+  the check's two hours (0.7085) is close to its bound of 0.72; single hours run from 0.53 to
+  0.82 with the new parts and from 0.62 to 0.76 without, so the next change that moves those
+  36 tracks may fail that check without the lead repeating more. The forms move it, the chord
+  loops do not (0.689 with `"chords"` alone, 0.713 with `"form"` alone). Heard bars with a lead
+  line in liquid: 0.305 -> 0.281 on the check's two hours (the check asks for 0.27; this is
+  the second number close to its bound, and the forms move it), 0.311 -> 0.296 over six hours.
+- **Chord loops** (3,600 tracks, the loops alone): a new loop has the root movement of some
+  written loop in 31 % of the cases (two-chord loops mostly) and is a written loop chord for
+  chord in 9 to 10 %. Against the written loops they replace, chords per loop, number of roots,
+  chord length, root movement and chord family are within 0.09 total variation (0.08 before the
+  rule on chords that lead on); mode by mode the largest differences are in dorian (four-chord
+  loops 32 % against 12 %) and lydian. The voice leading of the pads costs 20.7 on average with
+  new loops and 20.6 without (`harmony.vl_cost`); the pad's top note moves 1.49 semitones on
+  average (1.43), never more than 8. Long notes of themes lie on an avoid note of their chord
+  for 0 sixteenths in 351,000 with the new loops and for 8 with the written ones (720 tracks).
+  Lowest bass note 24, highest 51, as before.
+- **Forms** (18 sets of 200 tracks, the forms alone): energy by bars focus 0.407 -> 0.403,
+  cruise 0.577 -> 0.579, rave 0.679 -> 0.684; bars with bass 64.8 -> 64.7 %, 63.5 -> 64.5 %,
+  62.1 -> 63.3 %; bars without drums 6.6 -> 6.3 %; ways out per track 3 at least, 3.26 -> 3.24
+  on average. No hand-over left a hole.
+- **Both together** (3,600 tracks): every harmony a section can ask for came at the first try
+  (201,600); the checks of themes, figures, bass lines and block plans found nothing on 6,480
+  tracks; 72 sets of 300 bars planned the same twice and with the look-ahead.
+- **Cost.** Designing a track takes 2.5 ms instead of 1.8 (mean of 900, the quickest of three
+  passes), 6.8 ms at worst instead of 2.3. A form of the cruise letter that finds none in 120
+  walks takes 5 ms.
+- **Exports** (6 minutes, without both names / with both; the last seven columns are with
+  minus without in the tracks' fullest sections, the stems as they reach the desk):
+
+| Set | LUFS | LUFS, fullest sections | True peak | kick | bass | breaks | pad | lead | 31.5 Hz | 63 Hz |
+|---|---|---|---|---|---|---|---|---|---|---|
+| liquid cruise 11 | -13.75 / -13.77 | -13.35 / -13.28 | -1.54 / -1.55 dBTP | -0.42 | -0.24 | +0.17 | +0.49 | +2.71 | -5.1 dB | +0.3 dB |
+| atmospheric focus 12 | -14.05 / -14.26 | -13.46 / -13.56 | -1.48 / -1.54 | -0.98 | -0.19 | +0.08 | +0.47 | -0.61 | -0.3 | -0.3 |
+| jungle rave 13 | -13.68 / -13.74 | -13.39 / -13.40 | -1.53 / -1.21 | +0.12 | -0.01 | +0.08 | -0.24 | +0.42 | -0.3 | 0.0 |
+
+  No clipped sample, no sound late for its bar, none that failed to build, in any of them.
+  Each set was also exported with one name alone, to see which of the two moves a number:
+  - *The chord loops* move no drum: breaks and kick 0.00 dB in all three sets, bass +0.02,
+    lead within 0.1, pad -0.15 to +0.40. They move the 31.5 Hz octave of liquid cruise 11 by
+    -3.3 dB with the bass bus at the same level: in its fullest sections the written loops put
+    the sub's root on F1 or F sharp 1 (43.7 and 46.2 Hz) in 55 of 131 bars, the new ones in 12.
+    (The one-name exports of atmospheric focus 12 and jungle rave 13 were made before the
+    three rules; their plans of 300 bars are the same event for event after them. Liquid
+    cruise 11 changed, its second track had drums in every bar, and was exported again.)
+  - *The forms* decide which sections are the fullest and what plays in them. In liquid
+    cruise 11 the written arrangements have the keys at half or off in 80 of their 131 fullest
+    bars, the walked forms in 32 of 112: lead +2.7 dB. The layer kick is at half in 32 of the
+    112 bars instead of 16 of 131: -0.4 dB. In atmospheric
+    focus 12 the fullest sections sit at energy 0.43 to 0.56 instead of 0.50 to 0.58. The
+    layer kick is written from the section's energy, 2.0 hits a bar instead of 2.4 and a
+    lower trim: -1.0 dB. The second break above the drums plays from energy 0.55 in focus, in
+    16 of 116 fullest bars instead of 60 of 124: its stem (top break and percussion) -3.7 dB.
+    No gain was touched.
+  - *Loudness over a whole export* moves with the forms (-0.2 LU in atmospheric focus 12),
+    because other sections fill the minutes; the fullest sections moved by 0.10 LU at most.
+    Jungle rave 13
+    reaches -1.2 dBTP between samples with a walked form (the samples stay at -1.54 dBFS, and
+    the limit of -1 dBTP holds); of ten earlier exports of the forms alone three reached -1.1
+    to -1.2 dBTP, two of them on the written arrangements.
+
+**What to listen for**
+
+- **Does a new loop hold together?** Set 12 in atmospheric focus opens with three tracks on
+  new loops and new forms, set 11 in liquid cruise with two. A loop that wanders, that never
+  feels at home on its first chord, or whose last chord does not want to go back to the first
+  is what to listen for. `LOOP_NEW = 0` and `LOOP_STRAY = 0` keep the loops closest to the
+  song book.
+- **Borrowed chords and long loops.** 37 % of the new loops have a chord from outside the mode
+  (a major IV in minor, a bVII in major, a V7b9), placed as the song book places them but in
+  loops it does not have. One loop in five is 16 bars long with five to seven chords; these
+  have the most room to go wrong.
+- **Does a track still have a shape?** A build should lead somewhere, the breakdown should feel
+  like a rest and the second drop like an arrival. If tracks seem to wander, try
+  `P_LENGTH = 0` first (the written lengths in a new order), then a higher `P_WRITTEN_FORM`.
+- **Joins.** Every row is followed by a section of the type it was written to lead into, but
+  not by the same one: a riser may now land on a peak that was written after a breakdown, a
+  drop-out on a groove at half keys. Listen at the boundaries for fills and risers that promise
+  more than comes, and for drops that arrive without one.
+- **The melody in the drops.** A walked form must give the lead as many full bars as the
+  written arrangement with the fewest, and in liquid cruise 11 the first drop now has the
+  keys full on where the written arrangement had them at half: the lead is 2.7 dB up in the
+  fullest sections. Whether that is too much melody over the drop is for the ear.
+- **Three runs of bass** (about one track in four, as before): two breakdowns in one track,
+  now in orders nobody wrote. Tracks of 152 bars and of 208 to 216 bars are new.
+- **The low end of liquid cruise 11** in its first two tracks, where the 31.5 Hz octave
+  measured 5.1 dB lower (the roots fall higher). It goes the other way as well: in the review's
+  exports of five minutes (made before the three rules) that octave measured 10.9 dB higher in
+  liquid cruise 24 and 7.4 dB higher in atmospheric focus 20 with both names in, the bass
+  stem's share of it 12 and 8 dB up. The level of the deepest octave follows where the roots
+  fall, set by set; no gain was touched.
+- **The longest chord is not always home.** Where the chords of a loop last differently (44 %
+  of the new loops, 49 % of the written ones they replace), the tonic is among the longest in
+  every written loop and in 60 % of the new ones; 4 % of the new loops neither open on the
+  tonic nor rest on it, and in 1.6 % the tonic passes in an eighth of the loop or less. Such a
+  loop may seem to be in another key. The rule that would force it (draw again unless the
+  tonic is among the longest chords; one line in `motif.chords`) was tried and left out: it
+  took the uneven rhythms from 44 % to 35 % of the loops and moved the chord rhythm twice as
+  far from the written loops (0.11 to 0.20 total variation).
+- **Other things a new loop does more often than the written one it replaces**, each in 2 to
+  4 % of the new loops: the same roots twice over in a loop of four or six chords (other
+  chords on them; 2.6 % against none), the same root twice running under two chords (2.7 %
+  against 1.4 %), and a last chord that goes back to the first by a step no written loop of
+  the mode ends with (3.5 % against none). A dominant that does not resolve is as common as in
+  the written loops (5.5 % against 5.0 %).
+- **Energy that sags inside a drop.** A run of bass now and then steps down by 0.10 or more
+  and up again: cruise 23 % of the tracks (8 % on the written arrangements), rave 12 % (4 %),
+  focus 11 % (9 %). Part of it is `E_WANDER` pushing a written step of just under 0.10 over
+  the line. `E_WANDER = 0` is the switch.
+- **Smaller things in walked forms**, each in under one track in ten: the same section type
+  and length three times running (focus 7 %), a later run of bass that stays under the first
+  (cruise 7 %, rave 4 %; written 4 % and 0), fewer than 16 bars of drums before the bass
+  after a long opening (cruise 7 %, rave 5 %), a build into a section that is less than 0.10
+  above it (focus 2 %).
+- **True peak.** Jungle rave 13 reaches -1.21 dBTP between samples with both names in, -1.53
+  without; the limit of -1 dBTP held in every export made, with 0.1 to 0.2 dB to spare in the
+  worst of them.
+- **Pedals and line cliches** are as they were; if the new loops are liked, these would be the
+  next kinds to write (they need a bass line and an inner line, not only chords).
+
 ## A recorded drum kit and a Wurlitzer (10 December 2026)
 
 Nobody has listened to this. It was measured on plans and on silent exports, and the way to
@@ -82,7 +334,7 @@ Two reviews of the first version were acted on the same day; this section descri
 |---|---|
 | `JUNGLEKIT_SAMPLES=0` | no recordings at all: modelled percussion, kit and piano on every track |
 | `JUNGLEKIT_SAMPLES=1` | a recording wherever a pack has one, on every track |
-| `JUNGLEKIT_WRITTEN=1` | the song book's melodies, figures and bass lines (`GENERATIVE` empty) |
+| `JUNGLEKIT_WRITTEN=1` | the song book's melodies, figures, bass lines, chord loops and arrangements (`GENERATIVE` empty) |
 | `P_KIT`, `P_SAMPLED_KEYS` in `tracks.py` | the shares per style; take a style out or set it to 0 |
 
 The first three are environment variables, read once when the program starts. A set number
@@ -245,7 +497,7 @@ reviews of the first version were acted on; this section describes the result.
 
 | Switch | What it holds | Off |
 |---|---|---|
-| `GENERATIVE` | the parts a track writes: `"lead"`, `"blocks"`, `"figures"`, `"bass"` | take a name out; `frozenset()` is the engine as it was |
+| `GENERATIVE` | the parts a track writes: `"lead"`, `"blocks"`, `"figures"`, `"bass"`, and since 10 December `"chords"` and `"form"` (see the top of this file) | take a name out; `frozenset()` is the engine as it was |
 | `P_WRITTEN` | share of tracks that keep a hook from the song book (0.15) | `1.0`: every hook is a written one |
 | `P_SAMPLED` | share of tracks that play the recorded percussion (0.5) | `0` |
 

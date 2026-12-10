@@ -8,6 +8,7 @@ the song book, so the part writers read them exactly as they read the written on
     compose       hook, answer, fill, slow top line and a second theme; one octave per voice
     figures       a sparse and a dense arpeggio, two comping rhythms
     bass_lines    the track's written bass lines, each with the second bar of another line of its kind
+    chords        a chord loop drawn from what the song book's loops of the track's mode do
     plan, block   what every 8-bar block of a main section with a lead does with the themes
                   (A theme, A' theme with one variation, B second theme, B', R the lead rests)
     vary          one variation of a cell
@@ -15,7 +16,7 @@ the song book, so the part writers read them exactly as they read the written on
     voice_shift   the one octave a voice keeps for the whole track
 
 Every function is pure: it draws from generators named after the track (``rng_for("motif", ...)``,
-``"motif.fig"``, ``"motif.bass"``, ``"motif.plan"``, ``"motif.vary"``), never from the track's own
+``"motif.fig"``, ``"motif.bass"``, ``"motif.chords"``, ``"motif.plan"``, ``"motif.vary"``), never from the track's own
 stream, so the same track always gets the same material and nothing the track drew before moves.
 Nothing here makes sound, and the module reads only the song book: no instrument imports it and it
 imports none.
@@ -29,12 +30,15 @@ Shapes (those of ``harmony``, with a few keys that older readers ignore)
     comp   {"id", "name", "bars": 1 | 2, "mood", "hits": [(step16, dur_steps, part, vel)]}
     bass   {"id", "name", "tags", "notes": [(step16, len_steps, pitch_ref, slide_steps, vel)],
             "like": id of the written line it was made from}
+    loop   {"id", "mode", "bars", "prog": [(root, quality, bars)], "mood", "dev", "rn"}: a row of
+           ``harmony.PROGRESSIONS``, key for key
 
 A subset index counts the notes of a cell's scale subset upwards through the octaves:
 index = degree + size * octave.
 """
 from __future__ import annotations
 
+import functools
 import math
 
 from . import harmony as H
@@ -85,6 +89,14 @@ COMP_PART = {"all": .35, "hi3": .40, "top": .10, "lo2": .10, "inner": .05}     #
 
 BASS_TURN = {"b7_": .30, "5_": .25, "2": .15, "R": .10, "8": .10, "b3": .10}   # last note of a line
 BASS_SAFE = ("R", "8", "5", "5_", "b7_", "b3", "2", "4")                       # tokens a passing note may take
+
+# chord loops (``chords``): the grammar is counted from the song book's loops; these weigh the count
+LOOP_KEPT = ("line_cliche", "pedal")   # devices that are a formula or a written bass line: such a loop stays the written one
+LOOP_MOOD = 3.0            # a written loop of the track's harmonic mood counts this many times
+LOOP_NEW = 0.5             # a pair of chords no written loop has, against one a loop has, where the roots move as written
+LOOP_STRAY = 0.05          # share of root moves the mode's loops do not make (drawn by how common the interval is in the book)
+LOOP_PACE = {"liquid": 3.0}            # a rhythm whose chords last 2.5 bars or less on average counts this many times
+PLANED = {"planing_m9": "minor", "planing_maj7": "major"}       # tag of a loop of one planed chord -> its chord family
 
 
 def grammar(style_key: str) -> str:
@@ -786,3 +798,249 @@ def block(t, sec_index: int, k: int) -> tuple:
     hook, ans = (t.theme_b["hook"], t.theme_b["answer"]) if lab[0] == "B" and t.theme_b else (t.hook, t.answer or t.hook)
     later = vary(hook, rng_for("motif.vary", t.seed, t.index, sec_index, k)) if lab.endswith("'") else hook
     return lab, tuple(slots), hook, later, ans
+
+
+# ----------------------------------------------------------------------------- chord loops
+
+_NUMERAL = ("I", "bII", "II", "bIII", "III", "IV", "#IV", "V", "bVI", "VI", "bVII", "VII")
+_VAMP = {"dorian": "dorian_vamp", "lydian": "lydian_vamp", "phrygian": "phrygian_vamp", "mixolydian": "mixolydian"}
+_BARE = ("5", "sus2", "sus4")          # chords without a third
+
+
+def _planed(row: dict) -> str:
+    """The planing tag of a progression ("" where its chords are not one planed shape)."""
+    return next((d for d in row["dev"] if d in PLANED), "")
+
+
+def writes(row: dict) -> bool:
+    """Is this written progression of a kind the grammar writes? Not one that hangs on a device it has no rule
+    for: a line cliche, a pedal or another written bass line, a single held chord (all tagged "pedal"), or a
+    chromatic mediant between chords that are not planed."""
+    dev = set(row["dev"])
+    return not (dev & set(LOOP_KEPT) or "bass" in row or ("chromatic_mediant" in dev and not _planed(row)))
+
+
+def _around(seq) -> list:
+    """Every chord of a loop with the one after it; the last is followed by the first, because the loop repeats."""
+    seq = list(seq)
+    return list(zip(seq, seq[1:] + seq[:1]))
+
+
+def _mediant(prog) -> bool:
+    """Two chords of one family, minor or major, in a row and a third apart: in a scale a third changes the family."""
+    return any(H.FAMILY[q1] == H.FAMILY[q2] and H.FAMILY[q1] in ("minor", "major") and (r2 - r1) % 12 in (3, 4, 8, 9)
+               for (r1, q1, _b1), (r2, q2, _b2) in _around(prog)[:len(prog) if len(prog) > 2 else 1])
+
+
+def devices(mode: str, prog: list, planed: str = "") -> list:
+    """The device tags a loop has earned, each by a property it really has (the tags of ``harmony.PROGRESSIONS``;
+    the first one is what a B section must differ in). ``planed``: the planing tag the loop was written for; it
+    carries the tag when it is one quality of that tag's family on two roots or more."""
+    roots = [r for r, _q, _b in prog]
+    fam = [H.FAMILY[q] for _r, q, _b in prog]
+    pcs = {(r + x) % 12 for r, q, _b in prog for x in H.QUALITIES[q]}
+    dev = [planed] if planed and len({q for _r, q, _b in prog}) == 1 and fam[0] == PLANED[planed] \
+        and len(set(roots)) > 1 else []
+    if _mediant(prog):
+        dev.append("chromatic_mediant")
+    if mode in _VAMP and H.MODE_COLOUR[mode]["char"] in pcs:
+        dev.append(_VAMP[mode])
+    if any(f1 in ("minor", "halfdim") and f2 in ("dominant", "sus") and (b - a) % 12 == 5
+           for (a, f1), (b, f2) in _around(zip(roots, fam))):
+        dev.append("jazz_ii_V")
+    if any((a, b, c) == (8, 10, 0) for (a, b), (_b, c) in _around(_around(roots))):
+        dev.append("bVI_bVII_i")
+    if len(prog) == 2:
+        dev.append("two_chord")
+    if "sus" in fam:
+        dev.append("sus")
+    dev.append("diatonic_loop" if pcs <= set(H.MODES[mode]) else "modal_interchange")
+    return dev
+
+
+def _rn(prog: list) -> str:
+    """A loop in Roman numerals, as the song book notes its own (lower case for a chord with a minor third)."""
+    out = []
+    for r, q, b in prog:
+        small = 3 in H.QUALITIES[q]
+        num = _NUMERAL[r % 12].lower() if small else _NUMERAL[r % 12]
+        tail = q[1:] if small and q.startswith("m") and not q.startswith("maj") else q
+        out.append(num + tail + (f" ({b})" if b > 2 else ""))
+    return " | ".join(out)
+
+
+@functools.lru_cache(maxsize=None)
+def _moves() -> dict:
+    """How far a root moves to the next one, over every written loop: semitones upwards -> share."""
+    n = {}
+    for p in H.PROGRESSIONS:
+        for (a, _q, _b), (b, _q2, _b2) in _around(p["prog"]):
+            if a != b:
+                n[(b - a) % 12] = n.get((b - a) % 12, 0.0) + 1.0
+    tot = sum(n.values())
+    return {k: v / tot for k, v in n.items()}
+
+
+@functools.lru_cache(maxsize=None)
+def _rhythms(bars: int) -> dict:
+    """How long the chords of the written loops of ``bars`` bars last, one after another: (bars, ...) -> count."""
+    n = {}
+    for p in H.PROGRESSIONS:
+        if p["bars"] == bars and len(p["prog"]) > 1 and writes(p):
+            pat = tuple(b for _r, _q, b in p["prog"])
+            n[pat] = n.get(pat, 0.0) + 1.0
+    return n
+
+
+@functools.lru_cache(maxsize=None)
+def _grammar(mode: str, hmood: str, flavour: str, planed: str) -> tuple:
+    """What the written loops of one kind do, counted -> (first, hop, cols, turn): how often a chord opens a loop,
+    a root follows another, a root takes a quality, and a chord follows another. The kind: the loops of ``mode``
+    that ``writes`` passes (not the two written without thirds: their bare chords are no model for a full one),
+    or, with a planing tag, every loop that planes that chord, whatever its mode; of those only the roots count.
+    A loop of the track's harmonic mood counts ``LOOP_MOOD`` times and one with a device its flavour leans on
+    ``harmony.PROG_SAMPLING["device_boost"]`` times, as when a written loop is picked. The qualities
+    ``harmony.MODE_COLOUR`` names for the tonic chord count once each."""
+    boost = set(H.FLAVOURS[flavour]["device_boost"])
+    first, hop, cols, turn = {}, {}, {}, {}
+    for p in H.PROGRESSIONS:
+        if _planed(p) != planed or (not planed and (p["mode"] != mode or not writes(p) or
+                                                    all(q in _BARE for _r, q, _b in p["prog"]))):
+            continue
+        w = (LOOP_MOOD if hmood in p["mood"] else 1.0) * (H.PROG_SAMPLING["device_boost"] if boost & set(p["dev"]) else 1.0)
+        ch = [(r, "" if planed else q) for r, q, _b in p["prog"]]
+        first[ch[0]] = first.get(ch[0], 0.0) + w
+        for a, b in _around(ch):
+            cols.setdefault(a[0], {})
+            cols[a[0]][a[1]] = cols[a[0]].get(a[1], 0.0) + w
+            hop.setdefault(a[0], {})
+            hop[a[0]][b[0]] = hop[a[0]].get(b[0], 0.0) + w
+            turn.setdefault(a, {})
+            turn[a][b] = turn[a].get(b, 0.0) + w
+    if not planed and 0 in cols:
+        for q in H.MODE_COLOUR[mode]["tonic_q"]:
+            if q not in _BARE:
+                cols[0][q] = cols[0].get(q, 0.0) + 1.0
+    return first, hop, cols, turn
+
+
+def _chain(rng, n: int, mode: str, tabs: tuple, planed: str) -> list | None:
+    """``n`` chords (root, quality) that go round: the first as the written loops open, each next one as they
+    move on from the chord before, the last one only where a written loop leads from it back to the first root,
+    because the loop repeats. A chord made of the mode's own notes may go wherever its root goes in any written
+    loop, to any chord that stands there (``LOOP_NEW``), and now and then by a move the mode's loops do not make
+    (``LOOP_STRAY``, the likelier the more common its interval). A chord with a note from outside the mode is
+    there to lead somewhere (a dominant, a borrowed subdominant, a passing diminished chord): it goes only
+    where a written loop takes it. None: the chain met a chord with no way on."""
+    first, hop, cols, turn = tabs
+    scale, moves = set(H.MODES[mode]), _moves()
+    every = [(r, q) for r in cols for q in cols[r]]
+
+    def share(c):
+        return cols[c[0]][c[1]] / sum(cols[c[0]].values())
+
+    def free(c):
+        return bool(planed) or {(c[0] + x) % 12 for x in H.QUALITIES[c[1]]} <= scale
+
+    def back(c, home):          # the share of a chord's ways on that lead to the root ``home``
+        if free(c):
+            ways = hop.get(c[0], {})
+        else:
+            ways = {}
+            for (r, _q), x in turn.get(c, {}).items():
+                ways[r] = ways.get(r, 0.0) + x
+        return ways.get(home, 0.0) / (sum(ways.values()) or 1.0)
+
+    opens = {}
+    for (r, _q), x in first.items():
+        opens[r] = opens.get(r, 0.0) + x
+    out = [pick(rng, {c: first.get(c, 0.0) + LOOP_NEW * opens.get(c[0], 0.0) * share(c) for c in every})]
+    for k in range(1, n):
+        a = out[-1]
+        seen, roots = turn.get(a, {}), hop.get(a[0], {})
+        tot = sum(roots.values())
+        w = {}
+        for c in every:
+            x = seen.get(c, 0.0)
+            if free(a):
+                x += (LOOP_NEW * roots.get(c[0], 0.0) + LOOP_STRAY * tot * moves.get((c[0] - a[0]) % 12, 0.0)) * share(c)
+            if k == n - 1:
+                x *= back(c, out[0][0])
+            if x > 0.0 and c != a:
+                w[c] = x
+        if not w:
+            return None
+        out.append(pick(rng, w))
+    return out
+
+
+def chords(t, avoid: tuple = ()) -> tuple | None:
+    """A chord loop for the track in place of the written one it drew -> (loop, B section) or None (the track
+    keeps what it drew: nothing fit in twelve draws). The written loop stays the measure of the new one: its
+    mode, moods and length, and whether its chords are one planed shape (planed chords carry chord-relative
+    themes, and the track's instruments were drawn for them) or have no thirds. What is drawn: how long each
+    chord lasts, from the written loops of that length (``LOOP_PACE``), and the chords, from the grammar of
+    the mode (``_grammar``, ``_chain``). A loop is turned down and drawn again when it is the same thing
+    twice (a shorter loop under a longer name) or a chord twice running (the last and the first count: the loop
+    repeats), when a chord that only leads on is held for more than two bars, when it never comes to the tonic's
+    root (the sub drops and the themes rest there), when no chord sounds the mode's characteristic tone
+    (``harmony.MODE_COLOUR``), when chords that are not planed step a chromatic mediant (themes in the key
+    would not follow it), or when its roots are ``avoid`` (those of the track before). B section: a written
+    loop that ``harmony.b_section_candidates`` finds for the new one, or None. ``loop`` has the keys of a row
+    of ``harmony.PROGRESSIONS`` and an id no row has."""
+    seed = t.prog
+    mode, bars, planed = seed["mode"], int(seed["bars"]), _planed(seed)
+    bare = all(q in _BARE for _r, q, _b in seed["prog"])
+    rng = rng_for("motif.chords", t.seed, t.index, t.style.key)
+    tabs = _grammar(mode, t.hmood, t.flavour, planed)
+    pace = LOOP_PACE.get(grammar(t.style.key), 1.0)
+    pats = {pat: w * (pace if bars / len(pat) <= 2.5 else 1.0) for pat, w in _rhythms(bars).items()}
+    if not pats or not tabs[0]:
+        return None
+    scale = set(H.MODES[mode])
+    for _ in range(12):
+        durs = pick(rng, pats)
+        n = len(durs)
+        chain = _chain(rng, n, mode, tabs, planed)
+        if chain is None:
+            continue
+        roots, quals = [r for r, _q in chain], [q for _r, q in chain]
+        if tuple(roots) == tuple(avoid) or len(set(roots)) < 2 or 0 not in roots:
+            continue
+        if planed:
+            quals = [seed["prog"][0][1]] * n
+            # the shape moves by the nearest way from root to root (harmony.plane), and the repeat takes it back to
+            # where it began in one move: no further than the written loops go there, a fifth
+            if abs(sum((b - a + 6) % 12 - 6 for a, b in zip(roots, roots[1:]))) > 7:
+                continue
+        elif bare:          # a loop without thirds: every chord thinned as the pads thin it for a blend
+            level = 0 if all(q == "5" for _r, q, _b in seed["prog"]) else 1
+            quals = [H.colour_at(r, q, mode, level) for r, q in zip(roots, quals)]
+            if any(q not in _BARE for q in quals):
+                continue
+        prog = [(r, q, b) for r, q, b in zip(roots, quals, durs)]
+        if (n % 2 == 0 and prog[:n // 2] == prog[n // 2:]) or any(a[:2] == b[:2] for a, b in _around(prog)):
+            continue
+        # the chords and their lengths are drawn apart, so a chord that is there to lead somewhere (a diminished
+        # one, or one with a note from outside the mode that is not the tonic's chord) can land on a long bar of
+        # the rhythm: no written loop of the kinds written here holds one for more than two bars
+        if not planed and any(b > 2 and (H.FAMILY[q] in ("halfdim", "dim") or
+                                         (r and not {(r + x) % 12 for x in H.QUALITIES[q]} <= scale))
+                              for r, q, b in prog):
+            continue
+        dev = devices(mode, prog, planed)
+        if planed:
+            if planed not in dev:
+                continue
+        elif "chromatic_mediant" in dev or not bare and \
+                H.MODE_COLOUR[mode]["char"] not in {(r + x) % 12 for r, q, _b in prog for x in H.QUALITIES[q]}:
+            continue
+        loop = {"id": f"g{t.seed}.{t.index}c", "mode": mode, "bars": bars, "prog": prog, "mood": list(seed["mood"]),
+                "dev": dev, "rn": _rn(prog)}
+        bc = H.b_section_candidates(loop)
+        b = None
+        if bc:
+            pid, shift = bc[int(rng.integers(len(bc)))]
+            b = (next(p for p in H.PROGRESSIONS if p["id"] == pid), int(shift))
+        return loop, b
+    return None

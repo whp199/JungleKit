@@ -827,7 +827,8 @@ def test_code_keys() -> None:
     assert changed("keys.py") == {"keys", "sampled keys"}, f"keys.py moves the keys of {changed('keys.py')}"
     assert changed("sampler.py") == {"sampled keys", "sampled hit", "break", "treated break"}, \
         f"sampler.py moves the keys of {changed('sampler.py')}"
-    planners = ("composer.py", "parts.py", "tracks.py", "motif.py", "render.py", "engine.py", "bank.py", "stylebook.py")
+    planners = ("composer.py", "parts.py", "tracks.py", "motif.py", "forms.py", "render.py", "engine.py", "bank.py",
+                "stylebook.py")
     for name in planners:
         assert not changed(name), f"an edit to {name} gives sounds new keys: {changed(name)}"
 
@@ -896,7 +897,8 @@ def test_code_keys() -> None:
 
     # Only the bank itself stays out of the fingerprints: with nothing left out, no module that makes or
     # treats sounds reaches one that plans, mixes or schedules, but the bank (``post`` fetches through it).
-    planning = {"bank", "render", "engine", "composer", "parts", "tracks", "motif", "harmony", "stylebook", "styles"}
+    planning = {"bank", "render", "engine", "composer", "parts", "tracks", "motif", "forms", "harmony", "stylebook",
+                "styles"}
     assert bank_mod._NOT_SOUND == {"bank"}, f"the fingerprints leave out {sorted(bank_mod._NOT_SOUND)}"
     left_out, bank_mod._NOT_SOUND = bank_mod._NOT_SOUND, frozenset()
     try:
@@ -1563,9 +1565,12 @@ def _job_mix_marks(sheets: dict) -> dict:
     # focus sets with washes a note apart; a rave and a cruise set whose hand-overs hold the front deck's drums
     # out while the new track's play (a quick blend's last bar before the swap, a breakdown swap's build); a focus
     # set whose breakdown swap builds the new track's drums under a breakdown of the old track's own; a cruise set
-    # whose breakdown swap a note apart brings the new track in only at its ninth bar
+    # whose breakdown swap a note apart brings the new track in only at its ninth bar. The focus set of the
+    # breakdown swap is 1037 while every track plays a written arrangement and 1052 where tracks walk a form of
+    # their own ("form" in tracks.GENERATIVE): both are played, so the case is met either way
     sets = [(genre, 0, seed, 320) for genre in STYLE_ORDER for seed in (6, 26)] \
-        + [("jungle", 2, 4, 121), ("atmospheric", 1, 3, 185), ("atmospheric", 0, 1037, 330), ("liquid", 1, 44, 105)]
+        + [("jungle", 2, 4, 121), ("atmospheric", 1, 3, 185), ("atmospheric", 0, 1037, 330),
+           ("atmospheric", 0, 1052, 330), ("liquid", 1, 44, 105)]
     for genre, variant, seed, bars in sets:
         comp = Composer(seed=seed, genre=genre, variant=variant, start=None, bank=_StubBank(sheets))
         done = False
@@ -1916,11 +1921,11 @@ def test_hand_over_shots() -> None:
         f"drop cue in); the tone riser {gap:+.1f} dB against the riser")
 
 
-def _job_double_drop_balance(sheets: dict) -> dict:
+def _job_double_drop_balance(sheets: dict, seed: int) -> dict:
     """A rave set left alone through a double drop: the old track's part of the overlap (its break's level and
     high-pass as the recipe sets its bus), its drum hits on the drop's first bar, and whether the new track crashes on
     the bar after the overlap, where the old track is cut (this set's new track has no crash of its own there)."""
-    comp = Composer(seed=79, genre="drill", variant=2, start=None, bank=_StubBank(sheets))
+    comp = Composer(seed=seed, genre="drill", variant=2, start=None, bank=_StubBank(sheets))
     irs = {"wash": None, "freeze": None, "long": None}
     got = {"overlap": [], "first": None, "end": []}
 
@@ -1972,8 +1977,14 @@ def _job_build_lines(sheets: dict) -> dict:
 
 
 def test_double_drop_and_builds() -> None:
+    from junglekit.audio import tracks as tracks_mod
     sheets = _farm([("break sheets", _job_break_sheets, ())], 1, 240.0)[0]
-    jobs = [("double drop balance", _job_double_drop_balance, (sheets,)), ("build lines", _job_build_lines, (sheets,))]
+    # The set with one whole double drop in its first 200 bars, into the middle of a section of the new track: 79
+    # while every track plays a written arrangement, 66 where tracks walk a form of their own (set 79 then has its
+    # double drop across bar 200)
+    seed = 66 if "form" in getattr(tracks_mod, "GENERATIVE", ()) else 79
+    jobs = [("double drop balance", _job_double_drop_balance, (sheets, seed)),
+            ("build lines", _job_build_lines, (sheets,))]
     dd, builds = _farm(jobs, 2, 240.0)
     # Over the overlap the old track's break rides 1.5 dB under the new one, high-passed at 300 Hz: its snap and
     # ghosts over the new drop, not a second body under it, which stacked two snares into the limiter on every
@@ -4060,7 +4071,10 @@ def _ridden(desk: Desk, blocks, **marks) -> tuple[float, np.ndarray]:
 
 def _job_marks() -> dict:
     """What the desk is told about every block of a set from its first drop, next to the bar's marks."""
-    engine = _engine("jungle", 1)
+    # Set 53, not the suite's own: its first track goes into one of its fullest sections on its first drop whether
+    # it plays its written arrangement or a form of its own. (The first track of set 42 walks a form that opens on
+    # a lighter groove, where the ride does not listen; three cruise tracks in four open on a full section.)
+    engine = JungleEngine(genre="jungle", variant=1, seed=53, start="drop", master=1.0, workers=default_workers())
     told, packs = [], []
     process, block = engine.desk.process, engine._block
 

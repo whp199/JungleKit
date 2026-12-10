@@ -204,10 +204,12 @@ you left, and the very first start plays Atmospheric.
   the modelled instrument, and with a pack missing or damaged it plays the modelled one.
 
 **The composer** (`composer.py`, `tracks.py`, `parts.py`, `motif.py`, with its song book in
-`stylebook.py` and `harmony.py`). A track is drawn from 12 arrangements, 86 chord progressions and
-81 ways of chopping a break, in a key that fits the track before it, never on that track's chord
-progression (nor on one of the last four tracks' while another is free) and, wherever another fits,
-not on its bass lines. Most tracks then write their own melody from their key, scale and chords: a
+`stylebook.py` and `harmony.py`). A track draws one of 12 arrangements, one of 86 chord progressions and
+some of 81 ways of chopping a break, in a key that fits the track before it, never on that track's
+chord progression (nor on one of the last four tracks' while another is free) and, wherever another
+fits, not on its bass lines. About three tracks in four then write a chord loop of their own in the
+manner of the one they drew, and about four in five put their sections together anew from the rows
+of the written arrangements, so the drop, the breakdown and the length differ from track to track. Most tracks then write their own melody from their key, scale and chords: a
 theme with its answer, a second theme, a fill and a slow top line (about one track in seven keeps
 a theme from the song book). Through its main sections a track develops the melody in 8-bar
 blocks (theme, variation, second theme, now and then eight bars without the lead) and brings the
@@ -314,8 +316,8 @@ measures loudness, spectrum and stereo width of a WAV file and draws spectrogram
 Two environment variables are there for listening to a change with and without it, on the same
 set number. `JUNGLEKIT_SAMPLES=0` plays no recording at all (modelled percussion, kit and piano),
 `JUNGLEKIT_SAMPLES=1` plays a recording wherever a pack has one, and without the variable each
-track draws its own. `JUNGLEKIT_WRITTEN=1` plays the hand-written melodies, figures and bass
-lines of the song book instead of the ones a track writes for itself. Both are read once, when
+track draws its own. `JUNGLEKIT_WRITTEN=1` plays the hand-written chord loops, arrangements,
+melodies, figures and bass lines of the song book instead of the ones a track writes for itself. Both are read once, when
 the program starts:
 
 ```bash

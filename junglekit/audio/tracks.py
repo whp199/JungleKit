@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Track design: everything that is decided once per track.
 
-A track is an arrangement template from the style book (sections with an energy value and a
-seven-stem on/off code), a key, a chord progression from the song book with its B section, a
-sound for every role (pad, keys, bells, lead, bass, break, layer kick, percussion, atmosphere),
-one hook with its answer, and a handful of patterns. ``design`` draws all of that from a seed, and
-the track then writes the parts named in ``GENERATIVE`` for itself (its themes, their plan, its
-figures, its bass lines: ``motif``); the ``Track`` then answers questions like "which section is
-bar 57 in" and "which chord, voiced how, sounds there". Nothing here makes sound and nothing
-depends on the clock, so the composer can ask the same question twice and get the same answer.
+A track is an arrangement (sections with an energy value and a seven-stem on/off code: a template of
+the style book, or a form of its own walked from the rows of the templates, ``forms``), a key, a
+chord progression from the song book with its B section, a sound for every role (pad, keys, bells,
+lead, bass, break, layer kick, percussion, atmosphere), one hook with its answer, and a handful of
+patterns. ``design`` draws all of that from a seed, and the track then writes the parts named in
+``GENERATIVE`` for itself (its chord loop, its themes, their plan, its figures, its bass lines:
+``motif``); the ``Track`` then answers questions like "which section is bar 57 in" and "which chord,
+voiced how, sounds there". Nothing here makes sound and nothing depends on the clock, so the composer
+can ask the same question twice and get the same answer.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import math
 import os
 from dataclasses import dataclass, field
 
+from . import forms as FM
 from . import harmony as H
 from . import motif as M
 from . import sampler
@@ -33,9 +35,14 @@ _CODE = {"0": 0.0, "h": 0.5, "1": 1.0}
 #   "blocks"   the plan that develops the themes in 8-bar blocks (theme, variation, second theme, lead rests)
 #   "figures"  the rhythms and shapes of the arpeggio and of the chords
 #   "bass"     written bass bars, paired anew
+#   "chords"   the chord loop, drawn from what the song book's loops of its mode do (a loop that hangs on a
+#              line cliche, a pedal or a chromatic mediant stays the written one)
+#   "form"     the arrangement: an order of sections of its own, walked from the rows of the written ones (``forms``)
 # Take a name out and that part is the table's again; frozenset() is the engine as it was, on the same seed.
-GENERATIVE = frozenset({"lead", "blocks", "figures", "bass"})
+GENERATIVE = frozenset({"lead", "blocks", "figures", "bass", "chords", "form"})
 P_WRITTEN = 0.15      # share of tracks that keep their hand-written hook as their first theme
+P_WRITTEN_LOOP = 0.05     # share of the tracks whose chord loop could be written anew that keep the written one
+P_WRITTEN_FORM = 0.2  # share of tracks that keep the written arrangement they drew, bar for bar
 P_SAMPLED = 0.5       # share of tracks that play sampled percussion where a pack has the piece
 PACK_KINDS = ("shaker", "tambourine", "clap", "maracas")     # the pieces parts.py asks a pack for (new ones last)
 # the recorded drum kit the break drummer can play instead of the modelled one (breakbeat.render(kit=...)), and the
@@ -697,11 +704,17 @@ def _patch_range(inst: tuple) -> tuple:
     return (int(r[0]), int(r[1])) if r else (0, 127)
 
 
-def _generate(t: Track) -> None:
+def _generate(t: Track, prev: Track | None = None) -> None:
     """What the track writes for itself, after every draw of ``design``: the table picks stay as drawn (they give
     the bass its kind and sound, and one track in seven keeps its written hook), and each part named in
     ``GENERATIVE`` replaces its pick. All of it comes from streams of its own, so the track's other draws, the
-    drums and the hand-overs are the same with any part switched off."""
+    drums and the hand-overs are the same with any part switched off. The chord loop comes first: the themes and
+    the bass are written over it. ``prev``: the track before, whose roots the new loop does not take up."""
+    if "chords" in GENERATIVE and M.writes(t.prog) and \
+            float(rng_for("motif.written", t.seed, t.index, "chords").random()) >= P_WRITTEN_LOOP:
+        got = M.chords(t, tuple(r for r, _q, _b in prev.prog["prog"]) if prev is not None else ())
+        if got is not None:
+            t.prog, t.prog_b = got
     if "lead" in GENERATIVE and t.hook is not None and \
             float(rng_for("motif.written", t.seed, t.index).random()) >= P_WRITTEN:
         got = M.compose(t, {"hook": _patch_range(t.hook_inst), "answer": _patch_range(t.answer_inst),
@@ -751,11 +764,18 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
 
     # arrangement
     tpl = SB.TEMPLATES.get(template or "") or _pick_template(rng, mk, list(hist.get("templates", [])))
+    # The written arrangement is drawn as it always was, and it is the one the variety rules remember. Most
+    # tracks then play a form of their own in its place, walked from the rows of its letter on a stream of its
+    # own; a track that was asked for by its arrangement keeps it, and so does one for which no walk came out.
+    form = tpl
+    if "form" in GENERATIVE and (template or "") not in SB.TEMPLATES and \
+            float(rng_for("form.written", seed, index).random()) >= P_WRITTEN_FORM:
+        form = FM.generate(tpl["id"][0], seed, index) or tpl
     em = SB.ENERGY_MODEL["moods"][mk]
     scale = 1.0 + 0.10 * math.sin(2.0 * math.pi * index / 5.0)
-    roles = _section_roles(tpl["sections"])
+    roles = _section_roles(form["sections"])
     secs, at = [], 0
-    for i, (name, bars, e, code, auto, meta) in enumerate(tpl["sections"]):
+    for i, (name, bars, e, code, auto, meta) in enumerate(form["sections"]):
         ee = float(min(em["e_max"], max(em["e_min"], e * scale)))
         on = {st: _CODE.get(ch, 0.0) for st, ch in zip(CODE_STEMS, code)}
         chops = tuple(meta.get("chops", ()))
@@ -803,8 +823,8 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
         pid, sh = bc[int(rng.integers(len(bc)))]
         prog_b = (next(p for p in H.PROGRESSIONS if p["id"] == pid), int(sh))
 
-    t = Track(index=index, seed=int(seed), style=style, mood=mood, tpl_id=tpl["id"], secs=secs, bars=at,
-              cue_in=[(int(b) - 1, k) for b, k in tpl["cue_in"]], cue_out=[(int(b) - 1, k) for b, k in tpl["cue_out"]],
+    t = Track(index=index, seed=int(seed), style=style, mood=mood, tpl_id=form["id"], secs=secs, bars=at,
+              cue_in=[(int(b) - 1, k) for b, k in form["cue_in"]], cue_out=[(int(b) - 1, k) for b, k in form["cue_out"]],
               bpm=tempo, tonic=tonic, mode=mode, flavour=flavour, hmood=hmood, prog=prog, prog_b=prog_b)
 
     r_open = float(rng_for("open", seed, index).random())
@@ -962,5 +982,5 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     t.title = "%s %s" % next((x for x in new if not set(x) & words), (new or picks)[0])
     hist.setdefault("titles", []).append(t.title)
     del hist["titles"][:-24]
-    _generate(t)
+    _generate(t, prev)
     return t

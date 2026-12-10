@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import importlib
@@ -82,6 +83,8 @@ JOB_SECONDS = 600.0                                     # a batch of jobs that t
 # switch itself is not there yet).  Every check gates what is on and skips what is off.
 SHIPPED = getattr(T, "GENERATIVE", None)
 TODAY = frozenset()                     # the written tables only: the engine the new one is held against
+# the parts that change what the drums play and where a track starts: test_isolation holds them on both sides
+WHOLE = frozenset({"form"})
 
 STYLES = ("liquid", "atmospheric", "jungle", "drill", "phonk", "breakcore")
 MAIN = ("main_a", "main_b", "main_c")
@@ -99,6 +102,7 @@ THEME_SEEDS = (5004, 31337)
 SAME = (("liquid", 1, 7), ("jungle", 2, 9), ("atmospheric", 0, 11))     # style, mood, seed
 SAME_BARS = 600
 UNTOUCHED = ("breaks", "kick", "grit", "pad", "fx")     # stems the new planner leaves exactly as they are
+DRUMS = ("breaks", "kick", "grit", "fx")                # of those, the ones no chord reaches
 DROPS = tuple((genre, 2, first + i) for first in (42, 1042) for i, genre in enumerate(("jungle", "drill", "liquid")))
 DROP_BARS = 2000
 BUDGET = (("liquid", 1, 3), ("jungle", 2, 4), ("atmospheric", 0, 5))
@@ -731,7 +735,7 @@ def _job_digest(style: str, variant: int, seed: int, flags, ahead: bool) -> dict
     and the lead stem, and what each track was given that the new planner must not move."""
     with _generative(flags):
         comp = _composer(style, variant, seed)
-        marks = {name: hashlib.blake2b(digest_size=8) for name in ("all", "untouched", "bass", "lead")}
+        marks = {name: hashlib.blake2b(digest_size=8) for name in ("all", "untouched", "drums", "bass", "lead")}
         rows: dict = {}
         for _ in range(SAME_BARS):
             if ahead:
@@ -744,8 +748,8 @@ def _job_digest(style: str, variant: int, seed: int, flags, ahead: bool) -> dict
                 for (deck, stem), bus in sorted(plan.buses.items())]
             for stem, line in lines:
                 marks["all"].update(line.encode())
-                for name in ("untouched", "bass", "lead"):
-                    if stem == name or (name == "untouched" and stem in UNTOUCHED):
+                for name in ("untouched", "drums", "bass", "lead"):
+                    if stem == name or (name == "untouched" and stem in UNTOUCHED) or (name == "drums" and stem in DRUMS):
                         marks[name].update(line.encode())
             for pl in comp.places:
                 tr = pl.tr
@@ -757,13 +761,16 @@ def _job_digest(style: str, variant: int, seed: int, flags, ahead: bool) -> dict
 
 
 def _digests() -> dict:
-    """(set, run) -> fingerprints; runs: as shipped, again, with look-ahead, today's engine, without "bass"."""
+    """(set, run) -> fingerprints; runs: as shipped, again, with look-ahead, today's engine, without "bass",
+    without "chords" (a new chord loop moves the pads and the bass, so the bass is compared without both)."""
     def make() -> dict:
         runs = {"shipped": (SHIPPED, False), "again": (SHIPPED, False), "ahead": (SHIPPED, True)}
         if SHIPPED:
-            runs["today"] = (TODAY, False)
+            runs["today"] = (SHIPPED & WHOLE, False)
             if "bass" in SHIPPED:
-                runs["no bass"] = (SHIPPED - {"bass"}, False)
+                runs["no bass"] = (SHIPPED - {"bass", "chords"}, False)
+            if "chords" in SHIPPED:
+                runs["no chords"] = (SHIPPED - {"chords"}, False)
         keys = [(s, name) for s in SAME for name in runs]
         return dict(zip(keys, _farm([(_job_digest, (*s, *runs[name])) for s, name in keys])))
     return _once("digests", make)
@@ -788,7 +795,9 @@ def test_isolation() -> None:
     got = _digests()
     tracks = 0
     for s in SAME:
-        new, old = got[(s, "shipped")], got[(s, "today")]
+        # a track that writes its own chord loop has other pads and another progression by design: the planner is
+        # held to this without "chords", and test_chord_loops holds what must stay with it
+        new, old = got[(s, "no chords" if "chords" in SHIPPED else "shipped")], got[(s, "today")]
         assert new["untouched"] == old["untouched"], f"{s}: the generative planner moved {', '.join(UNTOUCHED)}"
         moved = [(i, a, b) for i, a in sorted(new["tracks"].items()) for b in [old["tracks"].get(i)] if a != b]
         assert not moved and len(new["tracks"]) == len(old["tracks"]), \
@@ -800,7 +809,8 @@ def test_isolation() -> None:
             assert got[(s, "no bass")]["bass"] == old["bass"], f"{s}: the bass stem moved although 'bass' is off"
         else:
             assert new["bass"] == old["bass"], f"{s}: the bass stem moved although 'bass' is off"
-    _ok(f"generative planner on and off: {', '.join(UNTOUCHED)} are the same event for event and bus for bus, "
+    _ok(f"generative planner on and off{' (without its chord loops)' if 'chords' in SHIPPED else ''}: "
+        f"{', '.join(UNTOUCHED)} are the same event for event and bus for bus, "
         f"{tracks} tracks keep title, start bar, cue, recipe, key, mode, progression, break and patches; "
         "the bass stem is the same wherever 'bass' is off")
 
@@ -1787,9 +1797,10 @@ def test_recorded_kit_and_piano() -> None:
 _SWITCH_PROBE = r"""
 import json, os, sys
 sys.path.insert(0, sys.argv[1])
-from junglekit.audio import tracks as T
+from junglekit.audio import harmony as H, stylebook as SB, tracks as T
 from junglekit.audio.styles import get_style
 os.environ.update(json.loads(sys.argv[2]))          # after the import: read once means that this changes nothing
+book = {p["id"] for p in H.PROGRESSIONS}
 out = {"P_SAMPLED": T.P_SAMPLED, "P_KIT": T.P_KIT, "P_SAMPLED_KEYS": T.P_SAMPLED_KEYS,
        "GENERATIVE": sorted(T.GENERATIVE), "tracks": []}
 for key in json.loads(sys.argv[3]):
@@ -1802,7 +1813,8 @@ for key in json.loads(sys.argv[3]):
                               "top": t.brk_top.get("kit", "") if t.brk_top.get("name") else None,
                               "piano": bool(t.keys_pack),
                               "rhodes": ["keys", "rhodes"] in [list(t.comp), list(t.hook_inst), list(t.answer_inst)],
-                              "own": t.theme_b is not None or bool(t.blocks)})
+                              "own": t.theme_b is not None or bool(t.blocks),
+                              "loop": t.prog["id"] not in book, "form": t.tpl_id not in SB.TEMPLATES})
 print(json.dumps(out))
 """
 
@@ -1846,11 +1858,15 @@ def test_listening_switches() -> None:
                and t["piano"] == t["rhodes"] for t in on["tracks"]), \
         "JUNGLEKIT_SAMPLES=1: a track plays a modelled piece that a pack has a recording of"
     rec = lambda t: (t["perc"], t["kit"], t["top"], t["piano"])      # noqa: E731
-    assert written["GENERATIVE"] == [] and not any(t["own"] for t in written["tracks"]) and \
+    assert written["GENERATIVE"] == [] and not any(t["own"] or t["loop"] or t["form"] for t in written["tracks"]) and \
         {k: written[k] for k in shipped if k != "GENERATIVE"} == {k: plain[k] for k in shipped if k != "GENERATIVE"} \
         and [rec(t) for t in written["tracks"]] == [rec(t) for t in plain["tracks"]], \
         "JUNGLEKIT_WRITTEN=1: a track still writes its own parts, or the recordings moved"
     assert any(t["own"] for t in plain["tracks"]) or not SHIPPED
+    # the chord loops and the forms hang on the same switch: some tracks write theirs as shipped, none with it
+    for name, key in (("chords", "loop"), ("form", "form")):
+        assert any(t[key] for t in plain["tracks"]) == (name in (SHIPPED or ())), \
+            f"as shipped, {sum(t[key] for t in plain['tracks'])} tracks write their own {key} and GENERATIVE is {sorted(SHIPPED or ())}"
     some = [sum(bool(rec(t)[i]) for t in plain["tracks"]) for i in (0, 1, 3)]
     count = len(plain["tracks"])
     assert all(0 < x < count for x in some), f"as shipped, {some} of {count} tracks play percussion, kit, piano"
@@ -1858,8 +1874,10 @@ def test_listening_switches() -> None:
         f"with recorded percussion, {some[1]} on the recorded kit, {some[2]} on the recorded piano); "
         f"JUNGLEKIT_SAMPLES=0, no recording on any track; =1, every track has {', '.join(kinds)}, the kit under "
         f"its main and top break, and the piano on the {sum(t['rhodes'] for t in on['tracks'])} tracks with a tine "
-        "piano; JUNGLEKIT_WRITTEN=1, GENERATIVE is empty and the recordings stay; titles, breaks, keys and chord "
-        "instruments are the same in all; another value, or one set after the import, changes nothing")
+        "piano; JUNGLEKIT_WRITTEN=1, GENERATIVE is empty, every track plays a chord loop of the song book and an "
+        f"arrangement of the style book (unset: {sum(t['loop'] for t in plain['tracks'])} tracks write their loop, "
+        f"{sum(t['form'] for t in plain['tracks'])} walk their form) and the recordings stay; titles, breaks, keys and "
+        "chord instruments are the same in all; another value, or one set after the import, changes nothing")
 
 
 def _break_marks(got: dict) -> tuple:
@@ -2010,12 +2028,919 @@ def test_recorded_fall_back() -> None:
         "whatever the jitter of the hit")
 
 
+# ----------------------------------------------------------------------------- 21-24: the forms tracks walk for themselves
+
+FM = _optional("forms")
+SB = importlib.import_module("junglekit.audio.stylebook")
+composer_mod = importlib.import_module("junglekit.audio.composer")
+FORM_SEEDS = (11, 4242, 90210)          # sets whose forms are walked: FORM_TRACKS of each letter on each
+FORM_TRACKS = 400
+FORM_DESIGNS = 100                      # tracks per style and mood designed with the walk on and with it off
+FORM_SETS = (("liquid", 0, 61), ("jungle", 1, 62), ("atmospheric", 2, 63))    # a set per mood, through the Composer
+FORM_SET_TRACKS = 200
+LETTER_MOOD = {"F": "focus", "C": "cruise", "R": "rave"}
+BREAKDOWNS = ("ambient", "rollout", "halftime", "teaser")       # what a stretch between two runs of bass holds
+# how far the walk may move a mood's bar-weighted measures from the written arrangements: mean and spread of the
+# section energy, share of the bars with a stem on
+FORM_E, FORM_SHARE = 0.02, 0.04
+
+
+def _form_missing() -> str:
+    return _missing("form") or ("" if FM is not None else "junglekit.audio.forms is not there yet")
+
+
+def _bassy(row) -> bool:
+    return row[3][2] != "0"
+
+
+def _form_cues(rows) -> tuple:
+    """The cue points ``STREAM_RULES["cue_rules"]`` gives a section list, counted here apart from the planner:
+    in on bar 1, on the first bar of a run of bass and on the first bar without bass between two runs; out
+    where a run of bass ends and at the end."""
+    at = [1]
+    for r in rows:
+        at.append(at[-1] + r[1])
+    cue_in, cue_out = [(1, "start")], [(at[-1], "end")]
+    for i in range(1, len(rows)):
+        if _bassy(rows[i]) and not _bassy(rows[i - 1]):
+            cue_in.append((at[i], "drop"))
+        if _bassy(rows[i - 1]) and not _bassy(rows[i]):
+            cue_out.append((at[i], "bass_end"))
+            if any(_bassy(r) for r in rows[i:]):
+                cue_in.append((at[i], "bassless"))
+    return sorted(cue_in), sorted(cue_out)
+
+
+def _form_stretches(rows) -> list:
+    """[(what, rows)]: the stretches of a section list with bass ("run") and without ("intro", "bridge", "outro")."""
+    out: list = []
+    for r in rows:
+        if out and out[-1][0] == _bassy(r):
+            out[-1][1].append(r)
+        else:
+            out.append((_bassy(r), [r]))
+    return [("run" if on else "intro" if i == 0 else "outro" if i == len(out) - 1 else "bridge", rs)
+            for i, (on, rs) in enumerate(out)]
+
+
+def _form_parts(rows) -> list:
+    """[(part, bars)] of a section list: its stretches, the first run of bass told from the later ones."""
+    got = [(what, sum(r[1] for r in rs)) for what, rs in _form_stretches(rows)]
+    return [("first run" if what == "run" and i == 1 else what, n) for i, (what, n) in enumerate(got)]
+
+
+def _form_lead(rows) -> int:
+    """Bars of the grooves, switches, drops and peaks of a section list that have their keys full on: where the
+    lead plays whatever the track features."""
+    return sum(r[1] for r in rows if r[5]["type"] in ("groove", "switch", "drop", "peak") and r[3][4] == "1")
+
+
+def _letter_facts(letter: str) -> dict:
+    """What the written arrangements of a letter span: length, fewest bars for the lead, bars left from the first
+    drop, bar of the first way out; and the stem codes their rows of each type use, over all letters."""
+    mine = [a for a in SB.ARRANGEMENTS if a["id"][0] == letter]
+    codes = collections.defaultdict(set)
+    for a in SB.ARRANGEMENTS:
+        for r in a["sections"]:
+            codes[r[5]["type"]].add(r[3])
+    drop = [next(b for b, k in a["cue_in"] if k == "drop") for a in mine]
+    parts: dict = {}
+    for a in mine:
+        for part, n in _form_parts(a["sections"]):
+            lo, hi = parts.get(part, (n, n))
+            parts[part] = (min(lo, n), max(hi, n))
+    return {"bars": (min(a["bars"] for a in mine), max(a["bars"] for a in mine)),
+            "lead": min(_form_lead(a["sections"]) for a in mine), "parts": parts,
+            "rest": min(a["bars"] - (d - 1) for a, d in zip(mine, drop)),
+            "exit": max(min(b for b, k in a["cue_out"] if k == "bass_end") for a in mine),
+            "codes": codes, "rows": {id(r[5]): (a["id"], i) for a in mine for i, r in enumerate(a["sections"])}}
+
+
+def _form_faults(letter: str, form: dict, facts: dict) -> list:
+    """Every rule of a song form that this one breaks, each as "kind: what"."""
+    bad = []
+    rows = form["sections"]
+    model = SB.ENERGY_MODEL["moods"][LETTER_MOOD[letter]]
+    # shape: a row of stylebook.ARRANGEMENTS
+    if set(form) != set(SB.ARRANGEMENTS[0]) or form["mood"] != LETTER_MOOD[letter]:
+        bad.append(f"shape: keys {sorted(set(form) ^ set(SB.ARRANGEMENTS[0]))}, mood {form.get('mood')}")
+    if form["bars"] != sum(r[1] for r in rows):
+        bad.append(f"shape: {form['bars']} bars, its sections have {sum(r[1] for r in rows)}")
+    if len({r[0] for r in rows}) != len(rows):
+        bad.append(f"shape: a section name twice: {[r[0] for r in rows]}")
+    for r in rows:
+        ok = len(r) == 6 and isinstance(r[0], str) and isinstance(r[1], int) and isinstance(r[2], float) \
+            and isinstance(r[3], str) and len(r[3]) == 7 and set(r[3]) <= set("0h1") and isinstance(r[4], dict) \
+            and isinstance(r[5], dict) and r[5].get("type") in SB.SECTION_TYPES
+        if not ok:
+            bad.append(f"shape: section {r[:4]}")
+            return bad
+        kind = SB.SECTION_TYPES[r[5]["type"]]
+        if r[3] not in facts["codes"][r[5]["type"]] or any(r[3][i] not in kind[st] for i, st in enumerate(("breaks", "kick", "bass"))):
+            bad.append(f"code: {r[5]['type']} with the stems {r[3]}")
+        if not kind["e"][0] <= r[2] <= kind["e"][1]:
+            bad.append(f"energy: {r[5]['type']} at {r[2]}, its type has {kind['e']}")
+        # boundaries: every section 8 bars or a multiple, one with bass 16 or 32 (chords and themes move in 8s)
+        if r[1] not in kind["bars"] or r[1] % 8 or (_bassy(r) and r[1] % 16):
+            bad.append(f"grid: {r[5]['type']} of {r[1]} bars")
+    lo, hi = facts["bars"]
+    if not lo - 16 <= form["bars"] <= hi + 16:
+        bad.append(f"length: {form['bars']} bars, the written ones have {lo} to {hi}")
+    # skeleton: drums before the bass, two or three runs of bass with a breakdown between, a way out with drums
+    got = _form_stretches(rows)
+    runs = [rs for what, rs in got if what == "run"]
+    if [w for w, _rs in got] not in (["intro", "run", "bridge", "run", "outro"],
+                                    ["intro", "run", "bridge", "run", "bridge", "run", "outro"]):
+        bad.append(f"skeleton: {[w for w, _rs in got]}")
+        return bad
+    if not any(r[3][0] != "0" for r in got[0][1]):
+        bad.append("skeleton: no drums before the bass")
+    if all(r[3][0] != "0" for r in rows):
+        bad.append(f"skeleton: drums in every bar, no section lets them rest: {[r[5]['type'] for r in rows]}")
+    for what, rs in got:
+        if what == "bridge" and not any(r[5]["type"] in BREAKDOWNS for r in rs):
+            bad.append(f"skeleton: no breakdown between two runs of bass: {[r[5]['type'] for r in rs]}")
+    # every part as long as that part is in one of the letter's written arrangements
+    off = [(part, n) for part, n in _form_parts(rows) if not facts["parts"][part][0] <= n <= facts["parts"][part][1]]
+    if off:
+        bad.append(f"parts: {off}, the written ones have {facts['parts']}")
+    if sum(r[1] for r in got[-1][1]) < 16 or got[-1][1][0][3][0] == "0":
+        bad.append(f"skeleton: nothing to mix out of after the last bass: {[(r[5]['type'], r[1]) for r in got[-1][1]]}")
+    # energy: up into every run of bass and down out of it, no step up larger than the mood's, the later runs come up
+    # to the first, the mean inside the mood's range
+    for a, b in zip(rows, rows[1:]):
+        if b[2] - a[2] > model["step_up_max"] + 1e-9:
+            bad.append(f"energy: a step up of {b[2] - a[2]:.2f}, the mood has {model['step_up_max']}")
+        if _bassy(b) and not _bassy(a) and b[2] <= a[2]:
+            bad.append(f"energy: {a[2]} into a run of bass at {b[2]}")
+        if _bassy(a) and not _bassy(b) and b[2] >= a[2]:
+            bad.append(f"energy: {a[2]} out of a run of bass to {b[2]}")
+    tops = [max(r[2] for r in rs) for rs in runs]
+    if max(tops[1:]) < tops[0] - 0.04 - 1e-9:
+        bad.append(f"energy: the runs of bass reach {tops}")
+    mean = sum(r[1] * r[2] for r in rows) / form["bars"]
+    if not model["e_mean"][0] <= mean <= model["e_mean"][1]:
+        bad.append(f"energy: mean {mean:.3f}, the mood has {model['e_mean']}")
+    if _form_lead(rows) < facts["lead"]:
+        bad.append(f"lead: {_form_lead(rows)} bars of full sections with the keys on, the written ones have {facts['lead']} or more")
+    # cue points by the rule, as many ways out as the written ones give, and the room the DJ's windows count on
+    if (sorted(form["cue_in"]), sorted(form["cue_out"])) != _form_cues(rows) or list(form["cue_in"]) != sorted(form["cue_in"]):
+        bad.append(f"cues: {form['cue_in']} {form['cue_out']}, the rule gives {_form_cues(rows)}")
+    drop = next((b for b, k in form["cue_in"] if k == "drop"), 1)
+    out = min((b for b, k in form["cue_out"] if k == "bass_end"), default=form["bars"] + 1)
+    if len(form["cue_out"]) < 3 or len(form["cue_in"]) < 4:
+        bad.append(f"cues: {len(form['cue_in'])} ways in, {len(form['cue_out'])} ways out")
+    if form["bars"] - (drop - 1) < facts["rest"] or out > facts["exit"]:
+        bad.append(f"cues: {form['bars'] - drop + 1} bars from the first drop (written: {facts['rest']} or more), first "
+                   f"way out on bar {out} (written: {facts['exit']} at the latest)")
+    return bad
+
+
+def test_form_rules() -> None:
+    # 21
+    text = "song forms walked from the rows of the written arrangements keep the rules of the written ones"
+    why = _form_missing()
+    if why:
+        return _skip(text, why)
+    # what the walk stands on: the table of steps is the count of the written steps, the cue rule gives the written
+    # cue points, and the written arrangements keep every rule asked of a walked form (R4 alone has 4-bar sections)
+    for letter in LETTER_MOOD:
+        count: dict = {}
+        for a in SB.ARRANGEMENTS:
+            if a["id"][0] == letter:
+                kinds = ["START"] + [r[5]["type"] for r in a["sections"]] + ["END"]
+                for x, y in zip(kinds, kinds[1:]):
+                    count.setdefault(x, {})[y] = count.setdefault(x, {}).get(y, 0) + 1
+        assert count == SB.SECTION_BIGRAMS[letter], f"SECTION_BIGRAMS[{letter!r}] is not the count of the written steps"
+    facts = {letter: _letter_facts(letter) for letter in LETTER_MOOD}
+    for a in SB.ARRANGEMENTS:
+        assert _form_cues(a["sections"]) == (a["cue_in"], a["cue_out"]) == tuple(FM.cues(a["sections"])), \
+            f"{a['id']}: the cue rule gives {_form_cues(a['sections'])}, forms.cues {FM.cues(a['sections'])}"
+        faults = [f for f in _form_faults(a["id"][0], a, facts[a["id"][0]])
+                  if not (a["id"].startswith("R4") and f.startswith("grid: ") and f.endswith(" of 4 bars"))]
+        assert not faults, f"the written {a['id']} breaks a rule asked of the walked forms: {faults}"
+
+    n, none, said = 0, 0, []
+    bad, first = collections.Counter(), {}
+    for letter in LETTER_MOOD:
+        seen, ids, where = set(), set(), collections.defaultdict(set)
+        for seed in FORM_SEEDS:
+            for index in range(FORM_TRACKS):
+                form = FM.generate(letter, seed, index)
+                n += 1
+                if form is None:
+                    none += 1
+                    continue
+                faults = _form_faults(letter, form, facts[letter])
+                rows = form["sections"]
+                # every row is a written row of the letter, taken whole and once, and every step is a written step
+                took = [facts[letter]["rows"].get(id(r[5])) for r in rows]
+                if None in took or len(set(took)) != len(took):
+                    faults.append(f"rows: not the letter's written rows, each once: {took}")
+                for r, key in zip(rows, took):
+                    if key is not None and (r[3], r[4]) != SB.TEMPLATES[key[0]]["sections"][key[1]][3:5]:
+                        faults.append(f"rows: {r[0]} is not the row {key} it was taken from")
+                kinds = ["START"] + [r[5]["type"] for r in rows] + ["END"]
+                steps = [(x, y) for x, y in zip(kinds, kinds[1:]) if not SB.SECTION_BIGRAMS[letter].get(x, {}).get(y)]
+                if steps:
+                    faults.append(f"steps: {steps} are not in SECTION_BIGRAMS[{letter!r}]")
+                if form["id"] in SB.TEMPLATES or form["id"] in ids or form["id"][0] != letter:
+                    faults.append(f"shape: the id {form['id']}")
+                ids.add(form["id"])
+                for f in faults:
+                    kind = f.split(":")[0]
+                    bad[kind] += 1
+                    first.setdefault(kind, f"{form['id']}: {f}"[:700])
+                # the same seed walks the same form, whatever was walked before it
+                if index % 40 == 0 and FM.generate(letter, seed, index) != form:
+                    bad["again"] += 1
+                    first.setdefault("again", f"{form['id']} came out another form the second time")
+                seen.add(tuple((r[5]["type"], r[1]) for r in rows))
+                where["length"].add(form["bars"])
+                for name, cues, kind, k in (("first drop", form["cue_in"], "drop", 0), ("breakdown", form["cue_in"], "bassless", 0),
+                                            ("second drop", form["cue_in"], "drop", 1)):
+                    where[name].add([b for b, x in cues if x == kind][k])
+        want = len(FORM_SEEDS) * FORM_TRACKS
+        assert len(seen) >= want // 4 and len(where["length"]) >= 6 and len(where["second drop"]) >= 8, \
+            f"{letter}: {len(seen)} forms in {want}, { {k: len(v) for k, v in where.items()} } places"
+        said.append(f"{letter} {len(seen)} forms, the first drop on {len(where['first drop'])} bars, the breakdown on "
+                    f"{len(where['breakdown'])}, the second drop on {len(where['second drop'])}, {len(where['length'])} lengths")
+    assert not bad, "\n".join(f"{k}: {bad[k]} times, first at {first[k]}" for k in sorted(bad))
+    assert none <= n // 200, f"{none} of {n} walks came to nothing (the track keeps its written arrangement)"
+    _ok(f"{text}: {n} forms on {len(FORM_SEEDS)} seeds ({none} walks came to nothing) are rows of ARRANGEMENTS in shape, "
+        "made of written rows of their letter taken whole and once, by steps of SECTION_BIGRAMS; every boundary on 8 "
+        "bars and every section with bass 16 or 32 long, lengths, energies and stem codes those of the section type; "
+        "within 16 bars of the written lengths; drums before the bass, two or three runs of bass with a breakdown "
+        "between, a section without drums, drums to mix out of, every part as long as in one of the written ones; energy up into every run of bass and down out of it, no step over the mood's, "
+        "the later runs up to the first, the mean in the mood's range; as many bars of full sections with the keys on as "
+        "the written arrangement with the fewest; cue points by the style book's rule (which "
+        "gives the written ones for all 12 arrangements), three ways out or more, the bars after the first drop and "
+        "the first way out as in the written ones; the same seed walks the same form; in "
+        f"{len(FORM_SEEDS) * FORM_TRACKS} each: " + "; ".join(said))
+
+
+def _form_given(t) -> tuple:
+    """What a track is given beside its form: every draw of its own stream and of the planner's others."""
+    def cell(c):
+        return None if c is None else (c["id"], tuple(map(tuple, c.get("notes") or c.get("hits") or ())))
+    # (a chord loop the track wrote has the same id whatever its chords are, so the chords themselves are held)
+    return (t.title, t.bpm, t.swing, t.tonic, t.mode, t.flavour, t.hmood, t.prog["id"], t.prog_b and (t.prog_b[0]["id"], t.prog_b[1]),
+            tuple(t.prog["prog"]),
+            t.pad, t.pad_air, tuple(sorted(t.pad_macro.items())), t.comp, t.hook_inst, t.answer_inst, t.arp_inst, t.top_inst,
+            t.bed, tuple(sorted(t.brk.items())), tuple(sorted(t.brk_top.items())), tuple(sorted(t.kick.items())),
+            tuple(sorted(t.perc.items())), t.sub_low, t.open_pads, t.drone, tuple(sorted(t.bass_patch.items())),
+            cell(t.hook), cell(t.answer), cell(t.fill), cell(t.topline), cell(t.arp_lo), cell(t.arp_hi), cell(t.comp_pat),
+            cell(t.comp_alt), t.scheme, t.feature, t.wide_arp, cell(t.bass_light), cell(t.bass_main), cell(t.bass_alt),
+            tuple(sorted(t.perc_pack)), t.keys_pack)
+
+
+def _job_form_designs(key: str) -> dict:
+    """Tracks of one style designed one after another in its three moods, with the walk on and with it off: every
+    fault of the switch by kind with the first place it shows, and the bar-weighted measures of each mood."""
+    bad, first, n = collections.Counter(), {}, collections.Counter()
+    stats: dict = {}
+    seed = FORM_SEEDS[0]
+
+    def fail(what: str, where: str, detail: str = "") -> None:
+        bad[what] += 1
+        first.setdefault(what, f"{where}: {detail}"[:600])
+
+    for variant in range(3):
+        style, mood = get_style(key, variant)
+        em = SB.ENERGY_MODEL["moods"][mood.key]
+        spans = [a["bars"] for a in SB.ARRANGEMENTS if em["templates"].get(a["id"][0], 0.0) > 0.0]
+        runs = {}
+        for name, flags in (("on", SHIPPED), ("off", SHIPPED - {"form"})):
+            with _generative(flags):
+                hist, prev, tracks = {}, None, []
+                for index in range(FORM_DESIGNS):
+                    prev = T.design(index, seed, style, mood, prev, hist)
+                    tracks.append(prev)
+                runs[name] = (tracks, list(hist["templates"]))
+            for t in tracks:
+                for s in t.secs:
+                    row = stats.setdefault((mood.key, name), collections.Counter())
+                    row["bars"] += s.bars
+                    row["e"] += s.bars * s.e
+                    row["ee"] += s.bars * s.e * s.e
+                    for stem in ("breaks", "kick", "bass", "pad"):
+                        row[stem] += s.bars * (s.on[stem] > 0.0)
+        if runs["on"][1] != runs["off"][1]:
+            fail("memory: the variety rules remember other arrangements with the walk on", f"{key}/{variant}")
+        for new, old in zip(*(runs[name][0] for name in ("on", "off"))):
+            where = f"{key}/{variant} track {old.index}"
+            n["tracks"] += 1
+            # off: the written arrangement as the style book has it, section for section and cue for cue
+            tpl = SB.TEMPLATES.get(old.tpl_id)
+            scale = 1.0 + 0.10 * math.sin(2.0 * math.pi * old.index / 5.0)
+            if tpl is None:
+                fail("off: a track without a written arrangement although 'form' is off", where, old.tpl_id)
+                continue
+
+            def written(t) -> bool:
+                return [(s.name, s.bars, s.kind, s.auto, s.out, tuple(s.on.values()), s.e) for s in t.secs] == \
+                    [(r[0], r[1], r[5]["type"], r[4], tuple(r[5].get("out", ())), tuple(T._CODE[c] for c in r[3]),
+                      float(min(em["e_max"], max(em["e_min"], r[2] * scale)))) for r in tpl["sections"]] and \
+                    (t.cue_in, t.cue_out) == ([(b - 1, k) for b, k in tpl["cue_in"]], [(b - 1, k) for b, k in tpl["cue_out"]])
+
+            if not written(old):
+                fail("off: a track is not its written arrangement although 'form' is off", where, old.tpl_id)
+            # on or off, a track is given the same title, key, chords, sounds, themes, breaks and patterns
+            if _form_given(new) != _form_given(old):
+                diff = [i for i, (a, b) in enumerate(zip(_form_given(new), _form_given(old))) if a != b]
+                fail("given: the walk moved another draw of the track", where, f"fields {diff} of _form_given")
+            if new.tpl_id in SB.TEMPLATES:
+                n["kept"] += 1
+                if new.tpl_id != old.tpl_id or not written(new):
+                    fail("on: a track that keeps a written arrangement does not play the one it drew", where, new.tpl_id)
+                continue
+            form = FM.generate(old.tpl_id[0], seed, old.index)
+            if form is None or new.tpl_id != form["id"] or form["id"][0] != old.tpl_id[0] or \
+                    [(s.name, s.bars, s.kind) for s in new.secs] != [(r[0], r[1], r[5]["type"]) for r in form["sections"]] or \
+                    (new.cue_in, new.cue_out) != ([(b - 1, k) for b, k in form["cue_in"]], [(b - 1, k) for b, k in form["cue_out"]]):
+                fail("on: a track does not play the form walked for its seed, index and letter", where, new.tpl_id)
+            if not min(spans) - 16 <= new.bars <= max(spans) + 16:
+                fail("on: a track outside the lengths of its mood's written arrangements", where, f"{new.bars} bars")
+            if [s.start % 8 for s in new.secs] != [0] * len(new.secs):
+                fail("on: a section off the 8-bar lines", where, str([s.start for s in new.secs]))
+            # the song book reads it as it reads a written one: an intro, main sections, a breakdown among them, an outro
+            roles = [s.role for s in new.secs]
+            mains = [i for i, r in enumerate(roles) if r in MAIN]
+            if roles[0] != "intro" or roles[-1] != "outro" or not mains or "breakdown" not in roles[mains[0]:mains[-1]]:
+                fail("on: the song-book roles of a walked form", where, str(roles))
+            if not any(s.role in MAIN and s.on["keys"] >= 1.0 for s in new.secs):
+                fail("on: no main section of a walked form has its keys full on", where, new.tpl_id)
+    # a track asked for by its arrangement keeps it, and so does every track when the share is 1 or no walk comes out
+    style, mood = get_style(key, 1)
+    for name in ("template", "share", "tries"):
+        keep = (T.P_WRITTEN_FORM, FM.TRIES)
+        if name == "share":
+            T.P_WRITTEN_FORM = 1.0
+        if name == "tries":
+            FM.TRIES = 0
+        try:
+            hist, prev = {}, None
+            for index in range(12):
+                prev = T.design(index, seed, style, mood, prev, hist, template="C2_roller" if name == "template" else None)
+                if prev.tpl_id not in SB.TEMPLATES or (name == "template" and prev.tpl_id != "C2_roller"):
+                    fail(f"kept: a walked form although the {name} asks for the written one", f"{key}/1 track {index}", prev.tpl_id)
+        finally:
+            T.P_WRITTEN_FORM, FM.TRIES = keep
+    return {"bad": bad, "first": first, "n": n, "stats": stats}
+
+
+def _form_designs() -> dict:
+    def make() -> dict:
+        out = {"bad": collections.Counter(), "first": {}, "n": collections.Counter(), "stats": {}}
+        for got in _farm([(_job_form_designs, (key,)) for key in STYLES]):
+            out["bad"].update(got["bad"])
+            out["n"].update(got["n"])
+            for what, place in got["first"].items():
+                out["first"].setdefault(what, place)
+            for k, row in got["stats"].items():
+                out["stats"].setdefault(k, collections.Counter()).update(row)
+        return out
+    return _once("form designs", make)
+
+
+def test_form_switch() -> None:
+    # 22
+    text = "'form' on and off: the walk moves a track's sections and cue points and nothing else it is given"
+    why = _form_missing()
+    if why:
+        return _skip(text, why)
+    got = _form_designs()
+    _clean(got, "off:", "on:", "given:", "memory:", "kept:")
+    n = got["n"]
+    share = 1.0 - n["kept"] / n["tracks"]
+    assert abs(share - (1.0 - T.P_WRITTEN_FORM)) <= 0.05, \
+        f"{share:.1%} of {n['tracks']} tracks play a walked form, P_WRITTEN_FORM is {T.P_WRITTEN_FORM}"
+    _ok(f"{text}: of {n['tracks']} tracks ({len(STYLES)} styles x 3 moods x {FORM_DESIGNS}) {share:.1%} play a walked form "
+        f"(P_WRITTEN_FORM {T.P_WRITTEN_FORM}); with 'form' out of GENERATIVE every track is its written arrangement, row "
+        "for row, energy for energy and cue for cue; on or off a track has the same title, tempo, key, progression, "
+        "sounds, breaks, kick, percussion, themes, figures and bass lines, and the variety rules remember the same "
+        "written arrangements; a walked form is the one of its seed, index and letter, on the 8-bar lines, within 16 "
+        "bars of its mood's written lengths; a track asked for by its arrangement, a share of 1 and a walk that "
+        "comes to nothing all leave the written arrangement")
+
+
+def test_form_character() -> None:
+    # 23
+    text = "a mood keeps its character on walked forms"
+    why = _form_missing()
+    if why:
+        return _skip(text, why)
+    stats = _form_designs()["stats"]
+    said = []
+    for mood in LETTER_MOOD.values():
+        rows = {}
+        for name in ("on", "off"):
+            c = stats[(mood, name)]
+            mean = c["e"] / c["bars"]
+            rows[name] = {"mean": mean, "spread": math.sqrt(max(0.0, c["ee"] / c["bars"] - mean * mean)),
+                          **{stem: c[stem] / c["bars"] for stem in ("breaks", "kick", "bass", "pad")}}
+        for k, limit in (("mean", FORM_E), ("spread", FORM_E), ("breaks", FORM_SHARE), ("kick", FORM_SHARE),
+                         ("bass", FORM_SHARE), ("pad", FORM_SHARE)):
+            assert abs(rows["on"][k] - rows["off"][k]) <= limit, \
+                f"{mood}: {k} {rows['on'][k]:.3f} on walked forms, {rows['off'][k]:.3f} on the written ones (within {limit})"
+        said.append(f"{mood} energy {rows['on']['mean']:.3f} +- {rows['on']['spread']:.3f} (written {rows['off']['mean']:.3f} "
+                    f"+- {rows['off']['spread']:.3f}), bars with " + ", ".join(
+                        f"{stem} {rows['on'][stem]:.1%} ({rows['off'][stem]:.1%})" for stem in ("breaks", "kick", "bass", "pad")))
+    _ok(f"{text} ({len(STYLES) * FORM_DESIGNS} tracks a mood, bar-weighted; mean and spread of the section energy within "
+        f"{FORM_E}, shares of bars within {FORM_SHARE}): " + "; ".join(said))
+
+
+def _job_form_set(style: str, variant: int, seed: int) -> dict:
+    """A set left alone until FORM_SET_TRACKS tracks have been in front, every bar planned: how long each track
+    was in front, the cue it came in on, and what the DJ had to pick from."""
+    comp = _composer(style, variant, seed)
+    real, picks = composer_mod._pick, []
+
+    def record(gen, options):
+        out = real(gen, options)
+        picks.append((out[4] >= 1.0, out[5] >= 1.0))
+        return out
+
+    composer_mod._pick = record
+    front, tracks, bars = collections.Counter(), {}, 0
+    try:
+        while True:
+            index = comp._front(comp.bar).tr.index
+            if index >= FORM_SET_TRACKS:
+                break
+            comp.plan()
+            bars += 1
+            front[index] += 1
+            for pl in comp.places:
+                tracks[pl.tr.index] = (pl.tr.tpl_id in SB.TEMPLATES, pl.cue in [b for b, _k in pl.tr.cue_in], pl.tr.bars)
+    finally:
+        composer_mod._pick = real
+    return {"front": [front[i] for i in range(FORM_SET_TRACKS)], "tracks": [tracks[i] for i in range(FORM_SET_TRACKS)],
+            "bars": bars, "holes": sum(not clean for clean, _late in picks), "late": sum(not in_time for _c, in_time in picks),
+            "picks": len(picks)}
+
+
+def test_form_sets() -> None:
+    # 24
+    text = f"a set of {FORM_SET_TRACKS} tracks on walked forms, every bar planned through the Composer, in each mood"
+    why = _form_missing()
+    if why:
+        return _skip(text, why)
+    got = _farm([(_job_form_set, s) for s in FORM_SETS])
+    said = []
+    for (style, variant, seed), run in zip(FORM_SETS, got):
+        mood = get_style(style, variant)[1].key
+        where = f"{style}/{variant} seed {seed}"
+        lo, hi = SB.STREAM_RULES["pacing"]["dj_mix"]["window_bars"][mood]
+        walked = sum(not kept for kept, _cue, _bars in run["tracks"])
+        assert walked >= FORM_SET_TRACKS // 2, f"{where}: {walked} of {FORM_SET_TRACKS} tracks on a walked form"
+        off = [i for i, (_kept, on_cue, _bars) in enumerate(run["tracks"]) if not on_cue]
+        assert not off, f"{where}: tracks {off[:6]} came in on a bar that is none of their cue points"
+        # the DJ finds a way out inside the mood's window and does not have to leave a hole in the set (on the
+        # written arrangements one hand-over in a few thousand runs past the window, and none leaves a hole)
+        long = [(i, n) for i, n in enumerate(run["front"]) if n > hi]
+        few = FORM_SET_TRACKS // 100
+        assert len(long) <= few and run["holes"] <= few and run["late"] <= few, \
+            f"{where}: tracks in front for more than {hi} bars: {long[:6]}; {run['holes']} hand-overs with a hole, " \
+            f"{run['late']} past the window, of {run['picks']}"
+        rest = run["front"][1:]             # the first track starts cold and is in front from its first bar
+        said.append(f"{style} {mood} {run['bars']} bars, {walked} walked forms, a track in front for {min(rest)} to "
+                    f"{max(rest)} bars (mean {_mean(rest):.0f}; the window is {lo} to {hi}), {len(long)} longer, "
+                    f"{run['holes']} holes, {run['late']} past the window")
+    _ok(f"{text}: every track comes in on a cue point of its own, and at most {FORM_SET_TRACKS // 100} in a set are in "
+        "front for longer than the mood's window, leave a hole or go out past the window; " + "; ".join(said))
+
+
+# ----------------------------------------------------------------------------- chord loops a track writes itself
+
+LOOP_SEEDS = (4242, 5004, 31337, 77)    # sets whose first tracks are designed in every style, with and without "chords"
+LOOP_TRACKS = 25
+LOOP_FIELDS = ("id", "mode", "bars", "prog", "mood", "dev", "rn")
+LOOP_MS = (2.0, 60.0)                   # a chord loop may cost this much: the mean of all, and any single one
+
+
+@contextlib.contextmanager
+def _watched():
+    """Every exception ``harmony.voice_lead`` and ``harmony.plane`` raise while this is open, as text: a
+    progression whose chords they cannot voice sends ``Track.harm`` into its second try."""
+    keep, raised = (H.voice_lead, H.plane), []
+
+    def watch(fn):
+        def inner(*args, **kw):
+            try:
+                return fn(*args, **kw)
+            except Exception as exc:
+                raised.append(f"{fn.__name__}: {exc!r}")
+                raise
+        return inner
+
+    H.voice_lead, H.plane = watch(keep[0]), watch(keep[1])
+    try:
+        yield raised
+    finally:
+        H.voice_lead, H.plane = keep
+
+
+def _ring(seq) -> list:
+    seq = list(seq)
+    return list(zip(seq, seq[1:] + seq[:1]))
+
+
+def _earned(loop: dict) -> dict:
+    """Device tag -> does the loop have the property the tag names? Written here a second time, apart from the
+    planner's own rules, for every tag a new loop may carry."""
+    prog, mode = loop["prog"], loop["mode"]
+    roots = [r for r, _q, _b in prog]
+    fam = [H.FAMILY[q] for _r, q, _b in prog]
+    pcs = {(r + x) % 12 for r, q, _b in prog for x in H.QUALITIES[q]}
+    one = len({q for _r, q, _b in prog}) == 1 and len(set(roots)) > 1
+    char = H.MODE_COLOUR[mode]["char"] in pcs
+    steps = _ring(zip(roots, fam))
+    return {
+        "planing_m9": one and fam[0] == "minor",
+        "planing_maj7": one and fam[0] == "major",
+        "chromatic_mediant": any(f1 == f2 and f1 in ("minor", "major") and (b - a) % 12 in (3, 4, 8, 9)
+                                 for (a, f1), (b, f2) in steps),
+        "dorian_vamp": mode == "dorian" and char, "lydian_vamp": mode == "lydian" and char,
+        "phrygian_vamp": mode == "phrygian" and char, "mixolydian": mode == "mixolydian" and char,
+        "jazz_ii_V": any(f1 in ("minor", "halfdim") and f2 in ("dominant", "sus") and (b - a) % 12 == 5
+                         for (a, f1), (b, f2) in steps),
+        "bVI_bVII_i": any((a, b, c) == (8, 10, 0) for (a, b), (_b, c) in _ring(_ring(roots))),
+        "two_chord": len(prog) == 2,
+        "sus": "sus" in fam,
+        "diatonic_loop": pcs <= set(H.MODES[mode]),
+        "modal_interchange": not pcs <= set(H.MODES[mode]),
+    }
+
+
+def _leads_on(mode: str, root: int, quality: str) -> bool:
+    """A chord that is there to lead somewhere: a diminished or half-diminished one, or one off the tonic with a
+    note from outside the mode (a dominant, a borrowed subdominant)."""
+    return H.FAMILY[quality] in ("halfdim", "dim") or \
+        (root % 12 != 0 and not {(root + x) % 12 for x in H.QUALITIES[quality]} <= set(H.MODES[mode]))
+
+
+def _check_loop(loop: dict, seed: dict, where: str, fail, n) -> None:
+    """A loop a track wrote for itself as a row of the song book: its fields, its chords, the written row it
+    stands in for, the rules it was drawn by, and its device tags."""
+    if tuple(loop) != LOOP_FIELDS:
+        return fail("loop: not the fields of a written progression (without a bass line)", where, str(list(loop)))
+    prog = loop["prog"]
+    chords_ok = bool(prog) and all(
+        isinstance(c, tuple) and len(c) == 3 and type(c[0]) is int and 0 <= c[0] < 12 and type(c[2]) is int
+        and c[2] >= 1 and all(c[1] in table for table in (H.QUALITIES, H.FAMILY, H.VOICINGS, H.ARP_PENTAD, H.CHORD_PENT))
+        for c in prog)
+    if not chords_ok or sum(c[2] for c in prog if chords_ok) != loop["bars"]:
+        return fail("loop: a chord that is no (root 0-11, known quality, bars), or chords that do not fill the loop",
+                    where, f"{loop['bars']} bars: {prog}")
+    n["loops"] += 1
+    n[f"loops in {loop['mode']}"] += 1
+    roots = [r for r, _q, _b in prog]
+    bare = lambda row: all(q in ("5", "sus2", "sus4") for _r, q, _b in row["prog"])
+    planed = lambda row: sorted(set(row["dev"]) & {"planing_m9", "planing_maj7"})
+    if (loop["mode"], loop["bars"], loop["mood"]) != (seed["mode"], seed["bars"], seed["mood"]) \
+            or planed(loop) != planed(seed) or bare(loop) != bare(seed):
+        fail("loop: not the mode, length, moods and kind (planed, without thirds) of the written one it replaces",
+             where, f"{loop} for {seed['id']}")
+    if set(seed["dev"]) & {"line_cliche", "pedal"} or "bass" in seed or \
+            ("chromatic_mediant" in seed["dev"] and not planed(seed)):
+        fail("loop: written in place of a line cliche, a pedal, a written bass line or a chromatic mediant", where, seed["id"])
+    if len(set(roots)) < 2 or 0 not in roots:
+        fail("loop: one root only, or never the tonic's", where, loop["rn"])
+    # (the loop repeats: its last chord and its first run on as well)
+    if any(a[:2] == b[:2] for a, b in _ring(prog)) or \
+            (len(prog) % 2 == 0 and prog[:len(prog) // 2] == prog[len(prog) // 2:]):
+        fail("loop: the same chord twice running, or the same half twice", where, loop["rn"])
+    if not planed(loop) and any(b > 2 and _leads_on(loop["mode"], r, q) for r, q, b in prog):
+        fail("loop: a chord that only leads on (diminished, or off the tonic with a note from outside the mode) held "
+             "for more than two bars", where, loop["rn"])
+    # planed chords move by the nearest way, and the repeat is one move back: no further than a fifth
+    if planed(loop) and abs(sum((b - a + 6) % 12 - 6 for a, b in zip(roots, roots[1:]))) > 7:
+        fail("loop: planed chords that end more than a fifth from where they began", where, loop["rn"])
+    # the loop repeats: its last root goes back to the first as some written loop of its mode (or, planed, of its
+    # planed chord) moves from one root to the next
+    like = [p for p in H.PROGRESSIONS if (planed(p) == planed(loop) if planed(loop) else p["mode"] == loop["mode"])]
+    book = {(a[0], b[0]) for p in like for a, b in _ring(p["prog"])}
+    if (roots[-1], roots[0]) not in book:
+        fail("loop: its last chord goes back to the first by a root move no written loop of its mode makes", where,
+             loop["rn"])
+    n["root moves"] += len(roots) - 1
+    n["root moves the written loops make"] += sum(1 for move in zip(roots, roots[1:]) if move in book)
+    pcs = {(r + x) % 12 for r, q, _b in prog for x in H.QUALITIES[q]}
+    if not bare(loop) and not planed(loop) and H.MODE_COLOUR[loop["mode"]]["char"] not in pcs:
+        fail("loop: no chord sounds the characteristic tone of its mode", where, f"{loop['mode']}: {loop['rn']}")
+    # the tags: every one earned, none of the crisp ones missing, the first one there for the B section
+    earned, dev = _earned(loop), loop["dev"]
+    false = [d for d in dev if not earned.get(d, False)]
+    lost = [d for d in ("chromatic_mediant", "two_chord", "sus", "diatonic_loop", "modal_interchange")
+            if earned[d] and d not in dev]
+    if false or lost or not dev or len(set(dev)) != len(dev):
+        fail("loop: a device tag it has not earned, or one it has earned and does not carry", where,
+             f"{loop['rn']} in {loop['mode']}: {dev}; not earned {false}; missing {lost}")
+    if "chromatic_mediant" in dev and not planed(loop):
+        fail("loop: a chromatic mediant between chords that are not planed (themes in the key cannot follow)", where,
+             loop["rn"])
+    for d in dev:
+        n[f"tag {d}"] += 1
+
+
+def _check_loop_key(loop: dict, key: int, where: str, fail, n, lines: bool = True) -> None:
+    """A loop in one key against the pads, the keys and the sub, at every colour level: a voicing for every chord,
+    a voice leading round the loop, and the low-interval limits against the sub root in both slot octaves and
+    against its octave where the line pops up to it (as audio_check holds the written ones in E, F and F#).
+    ``lines``: every written bass line over every chord as well, the root in the sub slot of both octaves."""
+    mode, dev = loop["mode"], tuple(loop["dev"])
+    for level in range(6):
+        try:
+            played = [(r, H.colour_at(r, q, mode, level, dev), b) for r, q, b in loop["prog"]]
+        except Exception as exc:
+            fail("key: colour_at fails on a chord", where, f"key {key} level {level}: {loop['rn']}: {exc!r}")
+            continue
+        if any(q not in H.VOICINGS for _r, q, _b in played):
+            fail("key: a colour level turns a chord into a quality without voicings", where, f"{played}")
+            continue
+        for kind in ("pad", "keys"):
+            if any(not H.voicing_candidates(key, r, q, kind) for r, q, _b in played):
+                fail(f"key: a chord without a {kind} voicing", where, f"key {key} level {level}: {played}")
+                continue
+            try:
+                voicings = H.voice_lead(key, played, kind, loop=True)
+            except Exception as exc:
+                fail("key: voice_lead fails", where, f"key {key} level {level} {kind}: {played}: {exc!r}")
+                continue
+            for k, v in enumerate(voicings):
+                pc = (key + played[k][0]) % 12
+                if not H.lil_ok(sorted(v)):
+                    continue            # loose on its own already, whatever is under it (audio_check counts these)
+                n["voicings over their sub"] += 1
+                top = H.sub_slot(pc) + 12
+                if any(not H.lil_ok([H.sub_slot(pc, low)] + sorted(v)) for low in (None, 26)) or \
+                        (top < 43 and not H.lil_ok([top] + sorted(v))):
+                    fail("key: a voicing breaks the low-interval limits against its sub root", where,
+                         f"key {key} level {level} {kind} chord {k} of {loop['rn']}: {sorted(v)}")
+    for (r, q, _b) in loop["prog"] if lines else ():
+        pc = (key + r) % 12
+        for low in (None, 26):
+            slot = H.sub_slot(pc, low)
+            floor = 28 if low is None else low
+            for pat in H.BASS_PATTERNS:
+                got = H.bass_to_midi(pat, key, r, q, None, mode, low)
+                n["written bass lines over a new chord"] += 1
+                if not floor <= slot < floor + 12 or len(got) != len(pat["notes"]) or \
+                        any(a[2] == "R" and g[2] != slot for a, g in zip(pat["notes"], got)):
+                    fail("key: a written bass line does not put the root of a new chord in its sub slot", where,
+                         f"key {key} low {low} {pat['id']} over {(r, q)}: {[g[2] for g in got]}, slot {slot}")
+
+
+def _check_loop_harm(t, where: str, fail, n) -> None:
+    """Every harmony the track can be asked for (the loop, its head and its B section as the roles of the song
+    form take them, at each colour level a role or a blend may ask for) comes at the first try, has a pad and a
+    keys voicing for every chord and no bass root of its own; the head, the stretched loop and the B section
+    are what the helpers make of a written row."""
+    forms = {(rec["prog"], int(rec.get("augment", 1))): rec for rec in H.SECTION_RECIPE.values()}
+    with _watched() as raised:
+        for (form, stretch), rec in sorted(forms.items()):
+            for colour in range(6):
+                h = t._make_harm(rec, colour)
+                n["harmonies"] += 1
+                if not (len(h.pad) == len(h.keys) == len(h.chords) and all(h.pad) and all(h.keys)):
+                    fail("harm: a chord without a pad or a keys voicing", where, f"{form} at colour {colour}")
+                if form != "B" and any(b is not None for b in h.bass_roots):
+                    fail("harm: a bass root that is not the chord's, under a loop that has no written bass line", where,
+                         f"{form}: {h.bass_roots}")
+                if form == "A" and [(r, b * stretch) for r, _q, b in t.prog["prog"]] != [(r, b) for r, _q, b in h.chords]:
+                    fail("harm: the main sections do not play the roots of the track's loop", where, f"{h.chords}")
+        t.harm("main_a"), t.harm("breakdown", 1)
+    if raised:
+        fail("harm: the first try at a harmony failed, and Track.harm fell back to the chords as written", where,
+             f"{t.prog['rn']} in key {t.tonic}: {raised[0]}")
+    cands = H.b_section_candidates(t.prog)
+    if t.prog_b is None:
+        if cands:
+            fail("loop: no B section although the song book has one for it", where, t.prog["rn"])
+    elif not (t.prog_b[0] in H.PROGRESSIONS and (t.prog_b[0]["id"], t.prog_b[1]) in cands):
+        fail("loop: a B section that is not one the song book offers this loop", where, f"{t.prog_b[0]['id']}")
+    head = H.prog_head(t.prog, 8)
+    if sum(b for _r, _q, b in head) != 8 or sum(b for _r, _q, b in H.augment(t.prog["prog"], 2)) != 2 * t.prog["bars"] \
+            or not isinstance(H.bass_contour_keys(t.prog), list):
+        fail("loop: its head or its stretched form does not fill the bars", where, f"{head}")
+
+
+def _loop_given(t) -> tuple:
+    """What a track is given on the stream every track is drawn from, and so must be the same whatever writes
+    its chords: every draw before, between and after the ones a chord loop could displace."""
+    return (t.title, t.tonic, t.mode, t.bars, t.bpm, t.swing, t.tpl_id, t.brk["name"], t.brk_top.get("name"),
+            t.kick.get("sheet"), t.kick.get("f1"), tuple(sorted(t.perc.items())), repr(t.cue_in), repr(t.cue_out),
+            tuple(t.hook_inst), tuple(t.answer_inst), tuple(t.arp_inst), tuple(t.top_inst), tuple(t.comp), t.pad, t.bed,
+            t.sub_low, t.open_pads, t.hmood, t.flavour, tuple(sorted(set(t.bass_patch.values()))),
+            tuple((sec.role, sec.start, sec.bars, tuple(sorted(sec.on.items()))) for sec in t.secs))
+
+
+def _job_loops(key: str, turn: int) -> dict:
+    """The first tracks of ``LOOP_SEEDS`` in one style, designed with the planner as shipped, once more, and
+    without "chords"; then a loop for every written progression the planner writes over, in two of the twelve
+    keys (``turn`` and the one a tritone away, so the styles together try every key) -> faults and counts."""
+    bad, first, n = collections.Counter(), {}, collections.Counter()
+    book = {p["id"]: p for p in H.PROGRESSIONS}
+    ms, seqs, ids, carrier = [], {"on": set(), "off": set()}, set(), None
+    style, mood = get_style(key, turn % 3)
+
+    def fail(what: str, where: str, detail: str = "") -> None:
+        bad[what] += 1
+        first.setdefault(what, f"{where}: {detail}"[:700])
+
+    keep = M.chords
+
+    def timed(t, *args):
+        t0 = time.perf_counter()
+        try:
+            return keep(t, *args)
+        finally:
+            ms.append(1e3 * (time.perf_counter() - t0))
+            n["loops asked for"] += 1
+
+    for seed in LOOP_SEEDS:
+        runs = {}
+        for name, flags in (("on", SHIPPED), ("again", SHIPPED), ("off", SHIPPED - {"chords"})):
+            asked = n["loops asked for"]
+            M.chords = timed
+            try:
+                with _generative(flags):
+                    hist, prev, rows = {}, None, []
+                    for index in range(LOOP_TRACKS):
+                        t = prev = T.design(index, seed, style, mood, prev, hist)
+                        rows.append((t, hist["progs"][-1], copy.deepcopy(hist)))
+            finally:
+                M.chords = keep
+            runs[name] = rows
+            if name == "off" and n["loops asked for"] != asked:
+                fail('off: a chord loop was asked for although "chords" is not in tracks.GENERATIVE', f"{key} seed {seed}")
+        for index, ((t, drawn, hist), (t2, _d2, _h2), (t0, drawn0, hist0)) in enumerate(
+                zip(runs["on"], runs["again"], runs["off"])):
+            where = f"{key} seed {seed} track {index}"
+            n["tracks"] += 1
+            seqs["on"].add(tuple(r for r, _q, _b in t.prog["prog"]))
+            seqs["off"].add(tuple(r for r, _q, _b in t0.prog["prog"]))
+            # without "chords": the row the track drew, the object itself
+            if t0.prog is not book.get(t0.prog["id"]) or t0.prog["id"] != drawn0:
+                fail('off: a track without "chords" has a progression that is not the written row it drew', where,
+                     str(t0.prog["id"]))
+            # the stream every track is drawn from: nothing on it moves
+            if _loop_given(t) != _loop_given(t0) or drawn != drawn0 or hist != hist0:
+                moved = [i for i, (a, b) in enumerate(zip(_loop_given(t), _loop_given(t0))) if a != b]
+                fail("stream: a track's draws or the set's memory moved with a new chord loop", where,
+                     f"fields {moved}; drew {drawn} and {drawn0}")
+            if (t.prog, t.prog_b) != (t2.prog, t2.prog_b):
+                fail("same seed: another chord loop the second time", where, f"{t.prog['rn']} and {t2.prog['rn']}")
+            writable = M.writes(book[drawn])
+            n["tracks whose drawn loop the planner writes over"] += writable
+            if writable and t.prog["id"] in book and t.hook is not None:
+                n["tracks that keep a written loop"] += 1
+                n["tracks that keep a written loop and their written hook"] += t.theme_b is None
+            if t.prog["id"] in book:
+                if t.prog is not book[drawn]:
+                    fail("loop: a track kept a written row, but not the one it drew", where, f"{t.prog['id']} for {drawn}")
+                continue
+            n["tracks with a new loop"] += 1
+            if t.prog["id"] != f"g{seed}.{index}c" or t.prog["id"] in ids:
+                fail("loop: an id that is not its set's and track's alone", where, str(t.prog["id"]))
+            ids.add(t.prog["id"])
+            if not writable:
+                fail("loop: written in place of a row the planner does not write over", where, drawn)
+            before = runs["on"][index - 1][0].prog["prog"] if index else ()
+            if tuple(r for r, _q, _b in t.prog["prog"]) == tuple(r for r, _q, _b in before):
+                fail("loop: the roots of the track before", where, t.prog["rn"])
+            _check_loop(t.prog, book[drawn], where, fail, n)
+            if not bad:
+                _check_loop_key(t.prog, t.tonic, where, fail, n)
+                _check_loop_harm(t, where, fail, n)
+            carrier = carrier or t
+    # every written row the planner writes over, as the seed of a loop in two keys
+    for k, row in enumerate(p for p in H.PROGRESSIONS if M.writes(p)):
+        two = []
+        for tonic in (turn % 12, (turn + 6) % 12):
+            if carrier is None or bad:
+                break
+            t = dataclasses.replace(carrier, prog=row, prog_b=None, mode=row["mode"], hmood=row["mood"][k % len(row["mood"])],
+                                    tonic=tonic, index=1000 + 12 * k + tonic, _harm={})
+            got = timed(t)
+            where = f"{key}: a loop for {row['id']} in key {tonic}"
+            if got is None:
+                n["rows no loop was found for"] += 1
+                continue
+            # the same track in another set, and in a harmonic mood the written row is not of
+            other = keep(dataclasses.replace(t, seed=t.seed + 1))
+            mood = keep(dataclasses.replace(t, hmood=next(m for m in sorted(H.MOOD_WEIGHTS) if m not in row["mood"])))
+            n["loops the same in another set"] += other is not None and other[0]["prog"] == got[0]["prog"]
+            n["loops the same in another mood"] += mood is not None and mood[0]["prog"] == got[0]["prog"]
+            t.prog, t.prog_b = got
+            two.append(t.prog["prog"])
+            n["loops for a written row in a key"] += 1
+            _check_loop(t.prog, row, where, fail, n)
+            if not bad:
+                _check_loop_key(t.prog, tonic, where, fail, n, lines=False)
+                _check_loop_harm(t, where, fail, n)
+        n["rows with a loop for two tracks"] += len(two) == 2
+        n["rows with the same loop for two tracks"] += len(two) == 2 and two[0] == two[1]
+    return {"bad": bad, "first": first, "n": n, "ms": ms, "seqs": {k: len(v) for k, v in seqs.items()},
+            "modes": sorted({k[9:] for k in n if k.startswith("loops in ")})}
+
+
+def test_chord_loops() -> None:
+    why = _missing("chords")
+    if why:
+        return _skip("the chord loops the tracks write for themselves are legal progressions in every key and mode", why)
+    got = _farm([(_job_loops, (key, turn)) for turn, key in enumerate(STYLES)])
+    bad, first, n = collections.Counter(), {}, collections.Counter()
+    for g in got:
+        bad.update(g["bad"])
+        n.update(g["n"])
+        for what, place in g["first"].items():
+            first.setdefault(what, place)
+    assert not bad, "\n".join(f"{k}: {bad[k]} times, first at {first[k]}" for k in sorted(bad))
+    assert n["loops"] and n["harmonies"] and n["voicings over their sub"] and n["written bass lines over a new chord"]
+    modes = sorted({m for g in got for m in g["modes"]})
+    assert modes == sorted(H.MODES), f"new loops in {modes} only, of the modes {sorted(H.MODES)}"
+    # the share that keeps a written loop is the declared one: every track whose drawn loop hangs on a device the
+    # planner does not write, and tracks.P_WRITTEN_LOOP of the others (with the few no loop was found for)
+    able, new = n["tracks whose drawn loop the planner writes over"], n["tracks with a new loop"]
+    kept = 1.0 - new / able
+    assert abs(kept - T.P_WRITTEN_LOOP) <= 0.04, \
+        f"{kept:.3f} of {able} tracks that could have a new loop keep the written one, tracks.P_WRITTEN_LOOP is " \
+        f"{T.P_WRITTEN_LOOP}"
+    rows = n["loops for a written row in a key"] + n["rows no loop was found for"]
+    assert n["rows no loop was found for"] <= 0.02 * rows, \
+        f"no loop in twelve draws for {n['rows no loop was found for']} of {rows} written rows and keys"
+    # every track draws its own loop: two tracks that drew the same written row seldom write the same one, and
+    # neither does the same track of another set; the harmonic mood weighs what is drawn; and the coin that keeps
+    # a written loop is not the one that keeps the written hook
+    twice, pairs = n["rows with the same loop for two tracks"], n["rows with a loop for two tracks"]
+    assert pairs and twice <= 0.25 * pairs, f"{twice} of {pairs} written rows gave two tracks the same loop"
+    made, sets, moods = n["loops for a written row in a key"], n["loops the same in another set"], n["loops the same in another mood"]
+    assert sets <= 0.25 * made, f"{sets} of {made} loops are the same for the same track of another set"
+    assert moods <= 0.5 * made, f"{moods} of {made} loops are the same in a harmonic mood their written row is not of"
+    stay, both = n["tracks that keep a written loop"], n["tracks that keep a written loop and their written hook"]
+    assert stay >= 5 and both < stay, \
+        f"{both} of the {stay} tracks that could write a loop and keep the written one keep their written hook as well"
+    # what the rule for chords that only lead on stands on: no written loop of the kinds written here holds one
+    held = [p["id"] for p in H.PROGRESSIONS if M.writes(p) and not set(p["dev"]) & {"planing_m9", "planing_maj7"}
+            and any(b > 2 and _leads_on(p["mode"], r, q) for r, q, b in p["prog"])]
+    assert not held, f"written loops hold a chord that only leads on for more than two bars: {held}"
+    # the roots move as the song book's do, but for the few moves a loop may stray by
+    known = n["root moves the written loops make"] / n["root moves"]
+    assert known >= 0.94, f"only {known:.3f} of {n['root moves']} root moves are ones a written loop of the mode makes"
+    # more different root movements than the song book gives the same tracks
+    on, off = sum(g["seqs"]["on"] for g in got), sum(g["seqs"]["off"] for g in got)
+    assert on >= 1.3 * off, f"{on} different root sequences with new loops, {off} with the written ones on the same tracks"
+    ms = [x for g in got for x in g["ms"]]
+    assert _mean(ms) <= LOOP_MS[0] and max(ms) <= LOOP_MS[1], \
+        f"a chord loop costs {_mean(ms):.2f} ms on average and {max(ms):.1f} ms at most (limits {LOOP_MS[0]} and " \
+        f"{LOOP_MS[1]} ms)"
+    # a set planned with and without them: drums, tops and effects event for event, and what each track is given
+    plans = _digests()
+    tracks = 0
+    for s in SAME:
+        new_, old = plans[(s, "shipped")], plans[(s, "no chords")]
+        assert new_["drums"] == old["drums"], f"{s}: a chord loop moved {', '.join(DRUMS)}"
+        assert new_["all"] != old["all"], f"{s}: the set is the same with and without new chord loops"
+        strip = lambda row: row[:6] + row[7:]           # all but the progression's id
+        moved = [i for i in old["tracks"] if strip(new_["tracks"].get(i, ())) != strip(old["tracks"][i])]
+        assert not moved and len(new_["tracks"]) == len(old["tracks"]), \
+            f"{s}: tracks {moved[:3]} have another title, start bar, cue, recipe, key, mode, break or patch with a " \
+            "new chord loop"
+        tracks += len(old["tracks"])
+    tags = ", ".join(f"{k[4:]} {v}" for k, v in sorted(n.items()) if k.startswith("tag "))
+    _ok(f"{n['loops']} chord loops ({new} of {n['tracks']} tracks of {len(LOOP_SEEDS)} sets in {len(STYLES)} styles, and one "
+        f"for each of {rows} pairs of a written progression and a key; modes: "
+        + ", ".join(f"{m} {n[f'loops in {m}']}" for m in modes)
+        + f") have the fields of a written progression, an id of their own, known chords, the mode, length, moods "
+        f"and kind of the row they replace, the tonic, two roots or more, no chord or half twice (round the repeat as "
+        f"well), no chord that only leads on held for more than two bars (as in the song book), planed chords back "
+        f"within a fifth, a way back from the last chord to the first that a written loop goes, the mode's "
+        f"characteristic tone, and only device tags they have earned ({tags})")
+    _ok(f"in their keys, at 6 colour levels: a pad and a keys voicing for every chord, {n['voicings over their sub']} voicings "
+        f"inside the low-interval limits over their sub root, {n['written bass lines over a new chord']} written bass lines "
+        f"with the root in its sub slot; {n['harmonies']} harmonies (loop, head and B section at every colour level) come "
+        "at the first try, with a B section the song book offers")
+    _ok(f"{kept:.3f} of {able} tracks that could write a loop keep the written one (tracks.P_WRITTEN_LOOP {T.P_WRITTEN_LOOP}); "
+        f"{on} different root sequences against {off} with the written loops; {known:.3f} of {n['root moves']} root moves are "
+        f"ones a written loop of the mode makes; {twice} of {pairs} written rows give two tracks the same loop, {sets} of "
+        f"{made} loops are the same in another set and {moods} in another harmonic mood; {both} of the {stay} tracks "
+        f"that keep a written loop keep their written hook as well; the same seed writes the same loop; a loop "
+        f"costs {_mean(ms):.2f} ms on average, {max(ms):.1f} ms at most")
+    _ok(f'without "chords" every track has the written row it drew and no loop is asked for; with it the draws of '
+        f"{n['tracks']} tracks and the set's memory are the same, and in {len(SAME)} sets of {SAME_BARS} bars "
+        f"{', '.join(DRUMS)} are the same event for event and {tracks} tracks keep title, start bar, cue, recipe, key, "
+        "mode, break and patches")
+
+
 # ----------------------------------------------------------------------------- runner
 
 TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, test_same_seed, test_isolation,
          test_sub_drops, test_budget, test_repetition, test_blocks, test_sample_manifest, test_sample_round_trip,
          test_percussion_keys, test_damaged_pack, test_recordings_absent, test_recorded_kit_and_piano,
-         test_listening_switches, test_recorded_fall_back)
+         test_listening_switches, test_recorded_fall_back,
+         test_form_rules, test_form_switch, test_form_character, test_form_sets, test_chord_loops)
 
 
 def main(argv: list[str] | None = None) -> int:
