@@ -813,7 +813,7 @@ def test_code_keys() -> None:
     assert changed("core.py") == set(sounds), "an edit to core.py leaves a sound's key as it was"
     assert changed("breakbeat.py") == {"break", "treated break"}, "the keys do not follow breakbeat.py"
     assert "kit" in changed("kit.py") and "machine" in changed("machines.py")
-    planners = ("composer.py", "parts.py", "tracks.py", "render.py", "engine.py", "bank.py", "stylebook.py")
+    planners = ("composer.py", "parts.py", "tracks.py", "motif.py", "render.py", "engine.py", "bank.py", "stylebook.py")
     for name in planners:
         assert not changed(name), f"an edit to {name} gives sounds new keys: {changed(name)}"
 
@@ -882,7 +882,7 @@ def test_code_keys() -> None:
 
     # Only the bank itself stays out of the fingerprints: with nothing left out, no module that makes or
     # treats sounds reaches one that plans, mixes or schedules, but the bank (``post`` fetches through it).
-    planning = {"bank", "render", "engine", "composer", "parts", "tracks", "harmony", "stylebook", "styles"}
+    planning = {"bank", "render", "engine", "composer", "parts", "tracks", "motif", "harmony", "stylebook", "styles"}
     assert bank_mod._NOT_SOUND == {"bank"}, f"the fingerprints leave out {sorted(bank_mod._NOT_SOUND)}"
     left_out, bank_mod._NOT_SOUND = bank_mod._NOT_SOUND, frozenset()
     try:
@@ -1285,9 +1285,10 @@ def _job_style_drums(sheets: dict, genre: str, variant: int, seed: int, bars: in
             n["two_step"] += kicks == {0, 10} and snares == {4, 12}
             if half and sec.kind == "drop" and "half-time" in sec.chops and sec.e >= 0.5 and sec.on["breaks"] >= 1.0:
                 n["half_drop"] += 1
-                # the layer is the one drum machine hit on the break stem
-                n["layered"] += any(ev.stem == "breaks" and ev.src.fn == "machines:hit" and abs(ev.beat - 2.0) < 0.01
-                                    for ev in mine)
+                # the layer is the one drum machine hit on the break stem, or the sampled clap that a track with a
+                # sample pack plays in the 808 clap's place
+                n["layered"] += any(ev.stem == "breaks" and ev.src.fn in ("machines:hit", "sampler:hit")
+                                    and abs(ev.beat - 2.0) < 0.01 for ev in mine)
         # the bass lines of the track, not the held drone under it
         lines = [ev.src.kwargs() for ev in mine if ev.stem == "bass" and ev.src.fn == "bass:line"]
         lines = [kw for kw in lines if (kw.get("macro") or {}).get("decay") != 1.0]

@@ -4,10 +4,11 @@
 A track is an arrangement template from the style book (sections with an energy value and a
 seven-stem on/off code), a key, a chord progression from the song book with its B section, a
 sound for every role (pad, keys, bells, lead, bass, break, layer kick, percussion, atmosphere),
-one hook with its answer, and a handful of patterns. ``design`` draws all of that from a seed;
-the ``Track`` then answers questions like "which section is bar 57 in" and "which chord, voiced
-how, sounds there". Nothing here makes sound and nothing depends on the clock, so the composer can
-ask the same question twice and get the same answer.
+one hook with its answer, and a handful of patterns. ``design`` draws all of that from a seed, and
+the track then writes the parts named in ``GENERATIVE`` for itself (its themes, their plan, its
+figures, its bass lines: ``motif``); the ``Track`` then answers questions like "which section is
+bar 57 in" and "which chord, voiced how, sounds there". Nothing here makes sound and nothing
+depends on the clock, so the composer can ask the same question twice and get the same answer.
 """
 from __future__ import annotations
 
@@ -16,6 +17,8 @@ import math
 from dataclasses import dataclass, field
 
 from . import harmony as H
+from . import motif as M
+from . import sampler
 from . import stylebook as SB
 from .core import rng_for
 from .styles import Mood, Style
@@ -23,6 +26,17 @@ from .styles import Mood, Style
 # corpus stems, in the order of the 7-character section code
 CODE_STEMS = ("breaks", "kick", "bass", "pad", "keys", "perc", "atmos")
 _CODE = {"0": 0.0, "h": 0.5, "1": 1.0}
+
+# What a track writes for itself instead of drawing it from the song book's tables (``_generate``):
+#   "lead"     hook, answer, fill and slow top line, plus a second theme
+#   "blocks"   the plan that develops the themes in 8-bar blocks (theme, variation, second theme, lead rests)
+#   "figures"  the rhythms and shapes of the arpeggio and of the chords
+#   "bass"     written bass bars, paired anew
+# Take a name out and that part is the table's again; frozenset() is the engine as it was, on the same seed.
+GENERATIVE = frozenset({"lead", "blocks", "figures", "bass"})
+P_WRITTEN = 0.15      # share of tracks that keep their hand-written hook as their first theme
+P_SAMPLED = 0.5       # share of tracks that play sampled percussion where a pack has the piece
+PACK_KINDS = ("shaker", "tambourine", "clap", "maracas")     # the pieces parts.py asks a pack for (new ones last)
 
 def level_of(e: float) -> int:
     """Section energy 0..1 -> level 0..4 of ``harmony.ENERGY_LAYERS`` (air, float, cruise, roll, peak)."""
@@ -281,6 +295,9 @@ class Track:
     top_pending: dict | None = None      # the same for the top break
     open_pads: int = 0                   # 1: intro and outro without thirds, 2: the whole track
     drone: float = 1.0                   # level of the soft sub that holds the root under beatless sections
+    theme_b: dict | None = None          # the second theme of a track that wrote its own: {"hook": cell, "answer": cell}
+    blocks: dict = field(default_factory=dict)       # motif.plan: (section, 8-bar block) -> (label, scheme, last slot)
+    perc_pack: dict = field(default_factory=dict)    # sampled percussion: kind -> entries of one pack ({}: modelled)
     _harm: dict = field(default_factory=dict)
     _ext: Sec | None = None
     _lead: Sec | None = None
@@ -521,8 +538,9 @@ def _bass_anew(t: "Track", prev: "Track", rng, hmood: str, flavour: str, style: 
     others that fit; one stays only where nothing else does. Left to the draw, one track in twelve takes up the
     main riff of the one it follows, sometimes all three lines, and in the overlap of a hand-over that is heard
     as the old track going on. ``rng`` is the line's own dice: the track's later draws (breaks, kick, percussion)
-    do not move with it."""
-    heard = {p["id"] for p in (prev.bass_light, prev.bass_main, prev.bass_alt) if p is not None}
+    do not move with it. A line the track before paired anew (``_generate``) counts as the written line it was
+    made from, whose first bar it plays."""
+    heard = {p.get("like", p["id"]) for p in (prev.bass_light, prev.bass_main, prev.bass_alt) if p is not None}
     old = (t.bass_light, t.bass_main, t.bass_alt)
     if not heard & {p["id"] for p in old if p is not None}:
         return
@@ -644,6 +662,46 @@ def _perc_palette(rng, style: Style, mood: Mood, hmood: str) -> dict:
     return {"hat": hat, "hands": hands, "rim": rim, "rim_fig": rim_fig, "ride": ride, "kit": kit,
             "snare": wchoice(rng, ["sd909", "sd808", "clap808", "rim"], [1.0, 0.6, 0.5, 0.4]),
             "side": 1 if float(rng.random()) < 0.5 else -1}
+
+
+def _patch_range(inst: tuple) -> tuple:
+    """MIDI range of an instrument's patch (everything where the patch names none)."""
+    r = _info(inst[0]).get(inst[1], {}).get("range")
+    return (int(r[0]), int(r[1])) if r else (0, 127)
+
+
+def _generate(t: Track) -> None:
+    """What the track writes for itself, after every draw of ``design``: the table picks stay as drawn (they give
+    the bass its kind and sound, and one track in seven keeps its written hook), and each part named in
+    ``GENERATIVE`` replaces its pick. All of it comes from streams of its own, so the track's other draws, the
+    drums and the hand-overs are the same with any part switched off."""
+    if "lead" in GENERATIVE and t.hook is not None and \
+            float(rng_for("motif.written", t.seed, t.index).random()) >= P_WRITTEN:
+        got = M.compose(t, {"hook": _patch_range(t.hook_inst), "answer": _patch_range(t.answer_inst),
+                            "top": _patch_range(t.top_inst)})
+        t.theme_b = got.pop("theme_b")
+        t.hook, t.answer, t.fill, t.topline = got["hook"], got["answer"], got["fill"], got["topline"]
+    if "blocks" in GENERATIVE and t.hook is not None:
+        t.blocks = M.plan(t)
+    if "figures" in GENERATIVE:
+        for name, pat in M.figures(t).items():
+            setattr(t, name, pat)
+    if "bass" in GENERATIVE:
+        for name, new in M.bass_lines(t).items():
+            old = getattr(t, name)
+            if new is not old:
+                t.bass_patch[new["id"]] = t.bass_patch.get(old["id"], "sub")
+                setattr(t, name, new)
+    # sampled percussion: one coin per track, then one pack per piece.  With no pack shipped nothing is drawn
+    # and every hit is the modelled one, under the key it always had
+    packs = {kind: sampler.pack(kind) for kind in PACK_KINDS}
+    if any(packs.values()):
+        r = rng_for("pack", t.seed, t.index)
+        if float(r.random()) < P_SAMPLED:
+            for kind, by_name in packs.items():
+                if by_name:
+                    names = sorted(by_name)
+                    t.perc_pack[kind] = by_name[names[int(r.integers(len(names)))]]
 
 
 def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None = None,
@@ -858,4 +916,5 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     t.title = "%s %s" % next((x for x in new if not set(x) & words), (new or picks)[0])
     hist.setdefault("titles", []).append(t.title)
     del hist["titles"][:-24]
+    _generate(t)
     return t

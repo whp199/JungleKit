@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Cross-platform & Windows compatibility tests (runnable on both Linux and Windows)."""
+"""Cross-platform & Windows compatibility tests (runnable on both Linux and Windows).
+
+Nothing is played.  Sound cache, audio.log, config and state all go to a temporary directory of the
+script's own, which is removed at the end: the user's cache and config are neither read nor written.
+Run with: python3 -I tests/win_compat_check.py
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,17 @@ import os
 import sys
 import tempfile
 import wave
+
+# Isolate cache, config and state BEFORE importing junglekit, as tests/audio_check.py and tests/fuzz.py
+# do.  The sound cache is always the script's own, whatever JUNGLEKIT_BANK_DIR said; Windows looks at
+# APPDATA and LOCALAPPDATA before the XDG variables, so those are pointed at the same places there.
+_TMP = tempfile.TemporaryDirectory(prefix="junglekit_wincompat_", ignore_cleanup_errors=True)
+_OWN = {"XDG_CONFIG_HOME": "config", "XDG_STATE_HOME": "state", "XDG_CACHE_HOME": "cache",
+        "JUNGLEKIT_BANK_DIR": "bank"}
+if sys.platform == "win32":
+    _OWN.update(APPDATA="config", LOCALAPPDATA="cache")
+for _name, _sub in _OWN.items():
+    os.environ[_name] = os.path.join(_TMP.name, _sub)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -89,6 +105,19 @@ class _FakeWinMM:
         return 0
 
 
+def test_isolation():
+    from junglekit import companion, config
+    from junglekit.audio import bank, engine
+
+    own = os.path.realpath(_TMP.name)
+    places = {"sound cache": bank.cache_dir(), "audio.log": engine._log_path(), "config": config.config_dir(),
+              "state": config.state_path(), "companions": companion.user_dir()}
+    for what, path in places.items():
+        assert os.path.commonpath([own, os.path.realpath(path)]) == own, \
+            f"{what} is at {path}, outside the test's own directory {own}"
+    print("  [ok] Sound cache, audio.log, config, state & user companions all in the test's temporary directory")
+
+
 def test_winmm_sink():
     from junglekit.audio import winmm
 
@@ -147,7 +176,7 @@ def test_windows_key_parser():
 def test_threaded_bank():
     from junglekit.audio.bank import Bank, spec
 
-    with tempfile.TemporaryDirectory(prefix="jk_tbank_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="jk_tbank_", dir=_TMP.name) as tmp:
         b = Bank(workers=2, directory=tmp, _threads=True)
         b.start()
         try:
@@ -212,7 +241,7 @@ def test_config_companions_and_scenes():
 def test_offline_wav_export():
     from junglekit.audio.engine import render_wav
 
-    with tempfile.TemporaryDirectory(prefix="jk_wav_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="jk_wav_", dir=_TMP.name) as tmp:
         out = os.path.join(tmp, "test.wav")
         render_wav(out, genre="liquid", variant=0, seconds=1.5, seed=42, workers=2)
         assert os.path.exists(out)
@@ -226,11 +255,15 @@ def test_offline_wav_export():
 
 def main():
     print("Running win_compat_check.py ...")
-    test_winmm_sink()
-    test_windows_key_parser()
-    test_threaded_bank()
-    test_config_companions_and_scenes()
-    test_offline_wav_export()
+    try:
+        test_isolation()
+        test_winmm_sink()
+        test_windows_key_parser()
+        test_threaded_bank()
+        test_config_companions_and_scenes()
+        test_offline_wav_export()
+    finally:
+        _TMP.cleanup()
     print("ALL win_compat_check TESTS PASSED")
 
 

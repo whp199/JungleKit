@@ -1,0 +1,27 @@
+{
+ "pack": "worldperc",
+ "title": "FreePats World Percussion, version 2020-09-05",
+ "license": "CC0-1.0",
+ "author": "Xavimart (Javier), Gonzalo, Roberto / FreePats project",
+ "source": "https://github.com/freepats/world-percussion",
+ "credits": [
+  "World percussion, version 2020-09-05.",
+  "This sound bank has been created from real instrument recordings, thanks to Xavimart (Javier), a musician that maintains a collection of musical instruments from many places around the world. He granted us access to his collection and helped with the performance and recording.",
+  "Cajón flamenco, bongo, egg shaker, tambourine, castanets, maracas and darbuka: Recorded on January 2019 by Xavimart, Gonzalo and Roberto, with two Zoom H1 portable recorders.",
+  "Hand clap: Recorded on June 2019 by Roberto, with an AKG condenser microphone.",
+  "Raw recordings were cropped, edited, and processed by Roberto, using free software programs.",
+  "Please visit FreePats web pages for updates and more content: http://freepats.zenvoid.org/",
+  "Published under the terms of Creative Commons CC0 public domain dedication: https://creativecommons.org/publicdomain/zero/1.0/",
+  "(The e-mail addresses of the README are left out here.)"
+ ],
+ "groups": [
+  {"set": "eggshaker", "kind": "shaker", "art": "fwd", "layer": 1, "vel": 0.8, "note": "the source's fast strokes: quick, accented", "lead_ms": 12, "attack_ms": 3, "max_ms": 180, "fade_ms": 60, "hp_hz": 1000, "files": ["samples/EggShaker/fast_02.flac", "samples/EggShaker/fast_04.flac", "samples/EggShaker/fast_06.flac", "samples/EggShaker/fast_07.flac", "samples/EggShaker/fast_08.flac", "samples/EggShaker/fast_09.flac", "samples/EggShaker/fast_10.flac", "samples/EggShaker/fast_11.flac"]},
+  {"set": "eggshaker", "kind": "shaker", "art": "back", "layer": 2, "vel": 0.5, "note": "the source's slow strokes: a longer swell", "lead_ms": 20, "attack_ms": 4, "max_ms": 170, "fade_ms": 50, "hp_hz": 1000, "files": ["samples/EggShaker/slow_02.wav", "samples/EggShaker/slow_03.wav", "samples/EggShaker/slow_05.wav", "samples/EggShaker/slow_07.wav", "samples/EggShaker/slow_11.wav", "samples/EggShaker/slow_14.wav"]},
+  {"set": "eggshaker", "kind": "shaker", "art": "back", "layer": 1, "vel": 0.3, "note": "the source's soft strokes", "lead_ms": 20, "attack_ms": 4, "max_ms": 170, "fade_ms": 50, "hp_hz": 1000, "files": ["samples/EggShaker/soft_06.wav", "samples/EggShaker/soft_09.wav", "samples/EggShaker/soft_10.wav", "samples/EggShaker/soft_11.wav", "samples/EggShaker/soft_12.wav", "samples/EggShaker/soft_14.wav"]},
+  {"set": "tambourine", "kind": "tambourine", "art": "hit", "layer": 1, "vel": 0.8, "lead_ms": 8, "attack_ms": 1, "max_ms": 400, "fade_ms": 120, "files": ["samples/Tambourine/02_01.flac", "samples/Tambourine/03_01.flac", "samples/Tambourine/04_01.flac", "samples/Tambourine/05.flac", "samples/Tambourine/06.flac", "samples/Tambourine/07.flac", "samples/Tambourine/08.flac", "samples/Tambourine/09.flac", "samples/Tambourine/10.flac"]},
+  {"set": "tambourine", "kind": "tambourine", "art": "shake", "layer": 1, "vel": 0.5, "note": "the source's fast tambourine: single shakes cut from a roll", "lead_ms": 12, "attack_ms": 2, "fade_ms": 45, "files": ["samples/Tambourine/fast_05.wav", "samples/Tambourine/fast_06.wav", "samples/Tambourine/fast_07.wav", "samples/Tambourine/fast_09.wav", "samples/Tambourine/fast_13.wav", "samples/Tambourine/fast_14.wav", "samples/Tambourine/fast_15.wav", "samples/Tambourine/fast_16.wav"]},
+  {"set": "maracas", "kind": "maracas", "art": "fwd", "layer": 1, "vel": 0.8, "ref": "shaker", "lead_ms": 30, "attack_ms": 4, "max_ms": 280, "fade_ms": 90, "files": ["samples/Maracas/01_01.flac", "samples/Maracas/01_02.flac", "samples/Maracas/01_03.flac", "samples/Maracas/01_04.flac", "samples/Maracas/01_05.flac", "samples/Maracas/01_07.flac"]},
+  {"set": "maracas", "kind": "maracas", "art": "back", "layer": 1, "vel": 0.8, "ref": "shaker", "lead_ms": 30, "attack_ms": 4, "max_ms": 280, "fade_ms": 90, "files": ["samples/Maracas/02_01.flac", "samples/Maracas/02_02.flac", "samples/Maracas/02_03.wav", "samples/Maracas/02_04.flac", "samples/Maracas/02_05.flac", "samples/Maracas/02_11.wav"]},
+  {"set": "handclap", "kind": "clap", "art": "hit", "layer": 1, "vel": 0.8, "author": "Roberto / FreePats project", "onset_db": -20, "max_ms": 320, "fade_ms": 30, "files": ["samples/HandClap/01_02.flac", "samples/HandClap/01_05.flac", "samples/HandClap/01_07.flac", "samples/HandClap/01_08.flac", "samples/HandClap/02_02.flac", "samples/HandClap/02_05.flac"]}
+ ]
+}

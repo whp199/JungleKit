@@ -21,7 +21,9 @@ import math
 from dataclasses import dataclass, field
 
 from . import harmony as H
+from . import motif as M
 from . import stylebook as SB
+from . import tracks as T
 from .bank import Bank, Spec, spec
 from .core import SR, rng_for
 from .render import Bus, Ev, Marks
@@ -727,7 +729,7 @@ def write_drums(ctx: Ctx) -> None:
                         lo, hi = SB.TRANSITIONS["snare_build"]["auto"]["snare_layer_db"][f"-{build}"]
                         lv = G["snare"] * db(lo + (hi - lo) * step / 16.0 + 8.0)
                     throw = (ctx.sb % 4 == 3 and step == backbeat[-1] and float(rng.random()) < (0.4, 0.4, 0.3)[mi])
-                    ctx.add("breaks", beat, _snare_layer(tr, 0.9), lv, nudge=nud,
+                    ctx.add("breaks", beat, _snare_layer(tr, 0.9, 2 * ctx.local + step // 8), lv, nudge=nud,
                             space=min(0.9, send * (4.5 if throw else 2.0)))
     if tape:
         slot = base + next((t for (st, t, *_x) in mapped if st - pbar * 16 == 12), 12)
@@ -738,11 +740,15 @@ def write_drums(ctx: Ctx) -> None:
             m.fx.append((3.0, 0.9))
 
 
-def _snare_layer(tr: Track, vel: float) -> Spec:
+def _snare_layer(tr: Track, vel: float, n: int = 0) -> Spec:
+    """The hit a track lays under the snares of its break. ``n`` counts the backbeats: a sampled clap is another
+    recording from one to the next."""
     kind = tr.perc.get("snare", "sd909")
     if kind == "sd808":
         return spec("machines:hit", machine="808", voice="sd", vel=_q(vel, 0.1), tone=0.6, snappy=0.6)
     if kind == "clap808":
+        if tr.perc_pack.get("clap"):
+            return _sampled(tr.perc_pack["clap"], "hit", _q(vel, 0.1), n)
         return spec("machines:hit", machine="808", voice="cp", vel=_q(vel, 0.1))
     if kind == "rim":
         return spec("machines:hit", machine="808", voice="rs", vel=_q(vel, 0.1))
@@ -757,18 +763,45 @@ _RIDE_CUT = 0.25                     # s a ride stroke sounds under the bass: it
 _RIDE_SPAN = 0.6                     # ... and at most this share of the time to the next stroke of its figure
 
 
+_MARACAS_VEL = 0.8       # a maracas stroke is two to three times as long as the shaker's: 3 dB down, the lane is as loud
+
+
+def _sampled(entries: list, art: str, v: float, n: int) -> Spec:
+    """One recording of a pack (``Track.perc_pack``) for a hit: of the articulation ``art`` where the pack has
+    it, of the velocity layer nearest ``v``, and the ``n``-th of that layer's round robin."""
+    pool = [e for e in entries if e.get("art") == art] or entries
+    layer = min({e["vel"] for e in pool}, key=lambda x: abs(x - v))
+    pool = [e for e in pool if e["vel"] == layer]
+    e = pool[n % len(pool)]
+    return spec("sampler:hit", id=e["id"], sha=e["sha"], vel=v)
+
+
 def _perc_spec(tr: Track, inst: str, digit: int, k: int = 0, hi: bool = True, take: int = 0) -> Spec | None:
     """One percussion hit. ``k`` = sixteenth in the bar (which hand, which way the shaker moves), ``take`` = a
-    counter that changes from bar to bar, so that no line is the same few recordings over and over."""
+    counter that changes from bar to bar, so that no line is the same few recordings over and over. A track
+    with a sample pack (``Track.perc_pack``) plays its recordings for the pieces the pack has; every other
+    piece, and every piece of a track without one, is the modelled one."""
     v = _q(vel_of(digit), 0.04)
     kit = tr.perc.get("kit", "funk")
     var = 2 * ((k + take) % 3)                    # three takes of the right hand
     seed = take % 2
+    if inst == "maracas":
+        # the off-beat shaker of a track with sampled maracas (write_tops), forward and back in turn
+        if tr.perc_pack.get("maracas"):
+            return _sampled(tr.perc_pack["maracas"], "back" if (k // 4) % 2 else "fwd", _q(_MARACAS_VEL * v, 0.04),
+                            take + k // 4)
+        inst = "shaker"
     if inst == "shaker":
         # forward on the eighths, back on the sixteenths between them
+        if tr.perc_pack.get("shaker"):
+            return _sampled(tr.perc_pack["shaker"], "back" if k % 2 else "fwd", v, take + k // 2)
         return spec("cymbals:hit", kit=kit, piece="shaker", vel=v, var=k % 2, seed=(take + k // 2) % 4)
     if inst in ("tamb", "tambourine"):
         # accents are struck, the notes between them shaken down and up
+        if tr.perc_pack.get("tambourine"):
+            # (the patterns in use have no accent above 6: of a sampled tambourine the backbeats are struck)
+            struck = digit >= 7 or (digit >= 6 and k % 8 == 4)
+            return _sampled(tr.perc_pack["tambourine"], "hit" if struck else "shake", v, take + k // 2)
         return spec("cymbals:hit", kit=kit, piece="tambourine", vel=v, var=0 if digit >= 7 else 1 + k % 2,
                     seed=(take + k // 2) % 3)
     if inst == "hat909":
@@ -798,6 +831,8 @@ def _perc_spec(tr: Track, inst: str, digit: int, k: int = 0, hi: bool = True, ta
         return spec("kit:hit", kit=kit, piece="conga_hi", vel=v, var=(0, 1, 4, 3)[(k + take) % 4], seed=seed,
                     tune=7.0 if hi else 3.0, damp=0.6)
     if inst == "clap808":
+        if tr.perc_pack.get("clap"):
+            return _sampled(tr.perc_pack["clap"], "hit", v, take + k // 2)
         return spec("machines:hit", machine="808", voice="cp", vel=v)
     if inst == "fingersnap":
         return spec("machines:hit", machine="808", voice="rs", vel=v, tune=-3.0)
@@ -847,7 +882,8 @@ def _pattern(ctx: Ctx, inst: str, pat: str, bar: int, gain: float, pan: float, *
         if s == 0:
             nud = max(0.0, nud)
         ctx.add("grit", s / 4.0, sp, g, pan=pan, nudge=nud, space=space, echo=echo, **_release(hit_ring))
-        if ctx.marks is not None and inst in ("shaker", "tamb", "hat909", "hat808", "ride", "ride909", "open_hat909"):
+        if ctx.marks is not None and inst in ("shaker", "maracas", "tamb", "hat909", "hat808", "ride", "ride909",
+                                              "open_hat909"):
             ctx.marks.hats.append((s / 4.0, 0.25 + 0.05 * d))
         count += 1
     return count
@@ -955,8 +991,9 @@ def write_tops(ctx: Ctx) -> None:
                 _pattern(ctx, "tamb", _GARNISH["tamb_backbeat"]["pat"], ctx.sb, G["hands"] * lvl * 0.9, 0.5 * side,
                          human=True, space=db(-16.0))
             elif name == "offshake":
-                _pattern(ctx, "shaker", _GARNISH["shaker_8_off"]["pat"], ctx.sb, G["hat"] * lvl * 1.2, -0.5 * side,
-                         human=True, space=sp_send)
+                # (sampled maracas play here and only here: their strokes are too long for sixteenths)
+                _pattern(ctx, "maracas" if tr.perc_pack.get("maracas") else "shaker", _GARNISH["shaker_8_off"]["pat"],
+                         ctx.sb, G["hat"] * lvl * 1.2, -0.5 * side, human=True, space=sp_send, tag="shaker")
     # crashes: where the section says so, and on 16-bar lines by energy
     crash = 0.0
     if "crash" in ctx.land and drums:
@@ -1389,19 +1426,42 @@ def _pick_op(rng, hook: bool) -> str:
     return wchoice(rng, [o for o, _ in ops], [p for _, p in ops])
 
 
+def _held(harm, start_sb: int, s: int, du: int, midi: int) -> int:
+    """How long a sustained note of a phrase begun at section bar ``start_sb`` sounds: it ends at the first
+    bar line behind which it is an avoid note of the chord playing there (one that ``harmony.fit_note`` would
+    move), and is never left shorter than 2 steps."""
+    for line in range(16 * (s // 16 + 1), s + du, 16):
+        i, _b, _c = harm.at(start_sb + line // 16)
+        if H.fit_note(midi, harm.key_pc, harm.mode, (harm.chords[i][0], harm.chords[i][1])) != midi:
+            return max(2, line - s)
+    return du
+
+
 def _realise(ctx: Ctx, cell: dict, harm, start_sb: int, voice: str, inst: tuple) -> list:
-    """Cell -> [(step, dur_steps, midi, vel)] placed at section bar ``start_sb``."""
+    """Cell -> [(step, dur_steps, midi, vel)] placed at section bar ``start_sb``. A cell the track wrote for
+    itself names the octave of its voice (``shift``), one for the whole track; a written cell finds its own.
+    A sustained note is fitted to the chord at its onset; in a cell the track wrote for itself it also ends
+    where a later chord would make it an avoid note (``_held``)."""
     tr = ctx.tr
     out = []
     vname = voice if voice in H.INSTRUMENTS else "bell"
     if cell["rel"] == "key":
-        for s, du, midi in H.cell_to_midi(cell, tr.tonic, None, vname):
+        own = "shift" in cell
+        for s, du, midi in H.cell_to_midi(cell, tr.tonic, None, vname, cell.get("shift")):
             if du >= 4:
                 i, _b, _c = harm.at(start_sb + s // 16)
-                midi = H.fit_note(midi, harm.key_pc, harm.mode, (harm.chords[i][0], harm.chords[i][1]))
+                fit = H.fit_note(midi, harm.key_pc, harm.mode, (harm.chords[i][0], harm.chords[i][1]))
+                if own:
+                    # a note at the edge of the patch stays where the track wrote it rather than being moved
+                    # out of range and folded an octave away from its phrase
+                    if _fit_range(int(fit), inst[0], inst[1]) == int(fit):
+                        midi = fit
+                    du = _held(harm, start_sb, s, du, midi)
+                else:
+                    midi = fit
             out.append((s, du, midi))
     else:
-        shift = None
+        shift = cell.get("shift")
         for bar in range(cell["bars"]):
             part = [n for n in cell["notes"] if bar * 16 <= n[0] < bar * 16 + 16]
             if not part:
@@ -1424,11 +1484,16 @@ def _realise(ctx: Ctx, cell: dict, harm, start_sb: int, voice: str, inst: tuple)
     clip = int(cell.get("clip", 0)) * 16
     if clip:
         out = [(s, min(du, clip - s), midi) for s, du, midi in out if s < clip]
+    # with the themes written per track a statement has the same velocities wherever it stands, so that one
+    # played again at another bar is the same sound; the engine of the written tables keeps its small drift
+    # from note to note and bar to bar
+    even = "lead" in T.GENERATIVE
     for k, (s, du, midi) in enumerate(sorted(out)):
-        vel = 0.82 if s % 16 == 0 else (0.74 if s % 4 == 0 else 0.66)
-        if du >= 6:
-            vel += 0.05
-        vel += 0.03 * math.sin(1.7 * k + 0.9 * start_sb)
+        if even:
+            vel = (0.80 if s % 16 == 0 else (0.75 if s % 4 == 0 else 0.69)) + (0.05 if du >= 6 else 0.0)
+        else:
+            vel = (0.82 if s % 16 == 0 else (0.74 if s % 4 == 0 else 0.66)) + (0.05 if du >= 6 else 0.0)
+            vel += 0.03 * math.sin(1.7 * k + 0.9 * start_sb)
         res.append((s, du, _fit_range(int(midi), inst[0], inst[1]), round(min(1.0, vel), 3)))
     return res
 
@@ -1509,9 +1574,86 @@ def _scheme(tr: Track, sec: Sec) -> list:
     return by["statement_tail"]
 
 
+def _backing(tr: Track, sec: Sec, sb: int, harm, used: float, lead: bool) -> tuple:
+    """What the chords and the arpeggio play in section bar ``sb`` beside a lead of ``used`` onsets a bar
+    (``lead``: is there one) -> (chord hits, their phrase seed or None, arpeggio notes), each list empty
+    where that part does not play: switched off by the section, over the bar's budget of tonal onsets, or a
+    sampled chord that cannot voice this one. The one place that decides it, for the writer (``write_keys``)
+    and for the lead that asks whether it may rest (``_others_carry``)."""
+    role = sec.role
+    on = sec.on["keys"]
+    lay = H.ENERGY_LAYERS[sec.level]
+    budget = lay["tonal_onsets_per_bar_max"]
+    main = role in ("main_a", "main_b", "main_c")
+    hits, pseed, notes = [], None, []
+
+    # comping
+    comp_on = lay["keys"] and (main or role == "build_b") and \
+        (on >= 1.0 or tr.feature == "comp") and (tr.feature == "comp" or tr.style.jazz >= 0.5 or sec.level >= 4)
+    if comp_on:
+        pat = tr.comp_alt if (sb // 8) % 2 == 1 and tr.comp_alt is not None else tr.comp_pat
+        if pat is not None and used + len(pat["hits"]) / pat["bars"] <= budget:
+            pbar = sb % pat["bars"]
+            i, _bic, _cb = harm.at(sb)
+            voicing = harm.keys[i]
+            hits = [(s - pbar * 16, du, list(n), vel) for s, du, n, vel in H.comp_to_midi(pat, voicing)
+                    if pbar * 16 <= s < pbar * 16 + 16]
+            hits = [(s, min(du, 16 - s), [_fit_range(x, *tr.comp) for x in n], round(vel * 0.9, 3)) for s, du, n, vel in hits]
+            if tr.comp[1] == "stab":
+                # one key is a whole chord here: play the pattern's rhythm on the one key that gives this chord
+                sk = _stab_key(tr, harm, i)
+                hits = [(s, du, [sk[1]], vel) for s, du, _n, vel in hits] if sk else []
+                pseed = (tr.seed % 11) * len(_STAB_MEMORY) + sk[0] if sk else None
+            used += len(hits)
+
+    # arpeggio
+    lo_n, hi_n = lay["arp_npb"]
+    arp_ok = role in ("intro", "build", "build_b") or main or \
+        (role == "breakdown" and tr.feature == "arp") or (role == "outro" and sb < 8)
+    if role == "intro" and tr.feature != "arp" and tr.topline is not None:
+        arp_ok = sb >= 8
+    if main and tr.feature != "arp" and sec.level < 4:
+        arp_ok = False
+    if on < 1.0 and tr.feature != "arp" and role not in ("intro", "outro"):
+        arp_ok = False
+    if tr.feature == "comp" and not comp_on and not lead and main:
+        arp_ok = True                 # too quiet a section for the chords: their track keeps its low arpeggio
+    if arp_ok and hi_n > 0:
+        pat = tr.arp_hi if (sec.level >= 3 and lo_n >= 4 and not lead) else tr.arp_lo
+        if pat is not None and used + len(pat["notes"]) / pat["bars"] <= budget + 2:
+            pbar = sb % pat["bars"]
+            i, _bic, _cb = harm.at(sb)
+            ch = (harm.chords[i][0], harm.chords[i][1])
+            up = 12 if tr.arp_voice == "bell" else 0
+            notes = [(s - pbar * 16, du, _fit_range(n + up, *tr.arp_inst), round(vel * 0.92, 3))
+                     for s, du, n, vel in H.arp_to_midi(pat, harm.key_pc, ch) if pbar * 16 <= s < pbar * 16 + 16]
+    return hits, pseed, notes
+
+
+def _others_carry(ctx: Ctx, harm, k: int) -> bool:
+    """Do the chords or the arpeggio carry 8-bar block ``k`` of this section while the lead rests? They do
+    when one of them sounds in every bar of it, as ``write_keys`` will write them then (``_backing``)."""
+    tr, sec = ctx.tr, ctx.sec
+
+    def find():
+        for sb in range(8 * k, min(sec.bars, 8 * k + 8)):
+            hits, _seed, notes = _backing(tr, sec, sb, harm, 0.0, False)
+            if not (hits or notes):
+                return False
+        return True
+
+    return _memo(tr, ("carry", sec.index, k, ctx.cap), find)
+
+
 def _lead_plan(ctx: Ctx, harm):
     """What the lead plays in the 2-bar slot that contains this bar -> (cell, voice, inst, start_sb, level)
-    or None. A 1-bar cell sits in the first bar of its slot; fills sit in the second."""
+    or None. A 1-bar cell sits in the first bar of its slot; fills sit in the second.
+
+    A track with a plan (``Track.blocks``) develops its themes in 8-bar blocks through its main sections: the
+    first slot of a block states the block's theme as written, a primed block plays one variation of it in its
+    later slots, a statement over other chords than the theme's own moves as a whole by a scale step or two
+    where that suits them better, and in a block marked "R" the lead rests if the chords or the arpeggio
+    carry the block. Tracks without a plan, and written 4-bar hooks, take the phrase scheme below."""
     tr, sec = ctx.tr, ctx.sec
     role = sec.role
     on = sec.on["keys"]
@@ -1542,6 +1684,45 @@ def _lead_plan(ctx: Ctx, harm):
             return hook, tr.hook_voice, tr.hook_inst, sb, 0.75
         if tr.topline is not None and sb % max(4, tr.topline["bars"] * (2 if tr.topline["bars"] < 4 else 1)) == 0:
             return tr.topline, "pad_top", tr.top_inst, sb, 0.8
+        return None
+    if tr.blocks and hook["bars"] != 4:
+        # main sections of a planned track: the block's own scheme (8 bars = four 2-bar slots)
+        if on < 1.0 and tr.feature != "hook":
+            return None
+        k = sb // 8
+        lab, slots, hook, later, answer = _memo(tr, ("block", sec.index, k), lambda: M.block(tr, sec.index, k))
+        if lab == "R" and _others_carry(ctx, harm, k):
+            return None
+        if on < 1.0:
+            slots = ("hook", "rest", "answer", "rest")
+        if role == "main_c":
+            slots = tuple("answer" if s == "hook" else s for s in slots)
+        slot = (sb % 8) // 2
+        kind = slots[slot]
+        if kind == "rest":
+            return None
+        first = sb % 2 == 0
+        if kind == "fill":
+            return None if first or tr.fill is None else (tr.fill, tr.hook_voice, tr.hook_inst, sb, 0.85)
+        is_answer = kind.startswith("answer")
+        cell = answer if is_answer else (hook if slot == 0 else later)
+        voice, inst = (tr.answer_voice, tr.answer_inst) if is_answer else (tr.hook_voice, tr.hook_inst)
+        if role == "main_c":
+            # the thinned form of a phrase is one for the whole track: it comes back as it was
+            full = cell
+            cell = _memo(tr, ("thin", full["id"], tuple(full["notes"])), lambda: M.vary(
+                full, rng_for("motif.vary", tr.seed, tr.index, "thin", full["id"]), "thin"))
+        elif kind.endswith("_var"):
+            cell = M.vary(cell, rng_for("motif.vary", tr.seed, tr.index, sec.index, k, slot))
+        if slot:
+            w = harm.written
+            cell = M.follow(cell, [w[harm.at(min(sec.bars - 1, slot_start + b))[0]] for b in range(cell["bars"])],
+                            [w[harm.at(b)[0]] for b in range(cell["bars"])])
+        if cell["bars"] == 2:
+            return (cell, voice, inst, sb, 1.0) if first else None
+        # 1-bar cell: first bar always; repeated in the second bar of busy sections
+        if first or (sec.level >= 3 and float(rng.random()) < 0.5):
+            return cell, voice, inst, sb, 1.0 if first else 0.85
         return None
     # main sections: the phrase scheme (8 bars = four 2-bar slots)
     slots = _scheme(tr, sec)
@@ -1594,9 +1775,7 @@ def write_keys(ctx: Ctx) -> None:
     on = sec.on["keys"]
     if on <= 0.0:
         return
-    role = sec.role
-    lay = H.ENERGY_LAYERS[sec.level]
-    harm = tr.harm(role, ctx.cap)
+    harm = tr.harm(sec.role, ctx.cap)
     e = sec.e
     sb = ctx.sb
     half = 1.0 if on >= 1.0 else 0.55
@@ -1605,7 +1784,6 @@ def write_keys(ctx: Ctx) -> None:
     lp = _ramp(sec.auto.get("break_lp", SB.curve(EM["break_lp_hz"], e)), min(sb, sec.bars - 1), sec.bars)
     if sec.on["bass"] <= 0.0 and sec.on["breaks"] > 0.0 and min(lp) >= _PAD_BREAK_LP:
         send *= 0.5          # drums with nothing under them: the keys' rooms stay behind the drums, not beside them
-    budget = lay["tonal_onsets_per_bar_max"]
     used = 0.0
     m = ctx.marks
     step_s = ctx.step_s
@@ -1639,63 +1817,24 @@ def write_keys(ctx: Ctx) -> None:
                 ctx.add("lead", 0.0, sp, g, pan=0.08 if top else -0.06, space=min(0.9, send * (2.2 if top else 1.3)),
                         echo=0.0 if top else (0.16 + 0.2 * tr.style.space) * (1.0 if inst[0] == "mallets" else 0.6))
 
-    # comping
-    comp_on = lay["keys"] and role in ("main_a", "main_b", "main_c", "build_b") and \
-        (on >= 1.0 or tr.feature == "comp") and (tr.feature == "comp" or tr.style.jazz >= 0.5 or sec.level >= 4)
-    if comp_on:
-        pat = tr.comp_alt if (sb // 8) % 2 == 1 and tr.comp_alt is not None else tr.comp_pat
-        if pat is not None and used + len(pat["hits"]) / pat["bars"] <= budget:
-            pbar = sb % pat["bars"]
-            i, _bic, _cb = harm.at(sb)
-            voicing = harm.keys[i]
-            hits = [(s - pbar * 16, du, list(n), vel) for s, du, n, vel in H.comp_to_midi(pat, voicing)
-                    if pbar * 16 <= s < pbar * 16 + 16]
-            hits = [(s, min(du, 16 - s), [_fit_range(x, *tr.comp) for x in n], round(vel * 0.9, 3)) for s, du, n, vel in hits]
-            pseed = None
-            if tr.comp[1] == "stab":
-                # one key is a whole chord here: play the pattern's rhythm on the one key that gives this chord
-                sk = _stab_key(tr, harm, i)
-                hits = [(s, du, [sk[1]], vel) for s, du, _n, vel in hits] if sk else []
-                pseed = (tr.seed % 11) * len(_STAB_MEMORY) + sk[0] if sk else None
-            if hits:
-                used += len(hits)
-                strum = 0.006 if tr.comp[1] in ("rhodes", "piano", "dx_ep") else 0.0
-                sp = _phrase_spec(ctx, tr.comp, hits, 1, 0.96, strum, pseed, width=0.8)
-                ctx.add("lead", 0.0, sp, G["comp"] * trim * _ptrim(tr.comp) * (0.8 if plan is not None else 1.0), pan=0.18,
-                        space=min(0.9, send), echo=0.05)
-                if m is not None and plan is None:
-                    for s, du, n, vel in hits:
-                        m.lead.append((s / 4.0, H.midi_hz(n[-1]), vel * 0.7))
-
-    # arpeggio
-    lo_n, hi_n = lay["arp_npb"]
-    arp_ok = role in ("intro", "build", "build_b", "main_a", "main_b", "main_c") or \
-        (role == "breakdown" and tr.feature == "arp") or (role == "outro" and sb < 8)
-    if role == "intro" and tr.feature != "arp" and tr.topline is not None:
-        arp_ok = sb >= 8
-    if role in ("main_a", "main_b", "main_c") and tr.feature != "arp" and sec.level < 4:
-        arp_ok = False
-    if on < 1.0 and tr.feature != "arp" and role not in ("intro", "outro"):
-        arp_ok = False
-    if tr.feature == "comp" and not comp_on and plan is None and role in ("main_a", "main_b", "main_c"):
-        arp_ok = True                 # too quiet a section for the chords: their track keeps its low arpeggio
-    if arp_ok and hi_n > 0:
-        pat = tr.arp_hi if (sec.level >= 3 and lo_n >= 4 and plan is None) else tr.arp_lo
-        if pat is not None and used + len(pat["notes"]) / pat["bars"] <= budget + 2:
-            pbar = sb % pat["bars"]
-            i, _bic, _cb = harm.at(sb)
-            ch = (harm.chords[i][0], harm.chords[i][1])
-            up = 12 if tr.arp_voice == "bell" else 0
-            notes = [(s - pbar * 16, du, _fit_range(n + up, *tr.arp_inst), round(vel * 0.92, 3))
-                     for s, du, n, vel in H.arp_to_midi(pat, harm.key_pc, ch) if pbar * 16 <= s < pbar * 16 + 16]
-            if notes:
-                sp = _phrase_spec(ctx, tr.arp_inst, notes, 1, 0.9, width=0.8)
-                quiet = 0.7 if plan is not None else 1.0
-                ctx.add("lead", 0.0, sp, G["arp"] * trim * _ptrim(tr.arp_inst) * quiet, pan=tr.wide_arp, space=min(0.9, send * 1.2),
-                        echo=0.32 + 0.3 * tr.style.space)
-                if m is not None and plan is None:
-                    for s, du, n, vel in notes:
-                        m.lead.append((s / 4.0, H.midi_hz(n), vel * 0.8))
+    # comping and arpeggio
+    hits, pseed, notes = _backing(tr, sec, sb, harm, used, plan is not None)
+    if hits:
+        strum = 0.006 if tr.comp[1] in ("rhodes", "piano", "dx_ep") else 0.0
+        sp = _phrase_spec(ctx, tr.comp, hits, 1, 0.96, strum, pseed, width=0.8)
+        ctx.add("lead", 0.0, sp, G["comp"] * trim * _ptrim(tr.comp) * (0.8 if plan is not None else 1.0), pan=0.18,
+                space=min(0.9, send), echo=0.05)
+        if m is not None and plan is None:
+            for s, du, n, vel in hits:
+                m.lead.append((s / 4.0, H.midi_hz(n[-1]), vel * 0.7))
+    if notes:
+        sp = _phrase_spec(ctx, tr.arp_inst, notes, 1, 0.9, width=0.8)
+        quiet = 0.7 if plan is not None else 1.0
+        ctx.add("lead", 0.0, sp, G["arp"] * trim * _ptrim(tr.arp_inst) * quiet, pan=tr.wide_arp, space=min(0.9, send * 1.2),
+                echo=0.32 + 0.3 * tr.style.space)
+        if m is not None and plan is None:
+            for s, du, n, vel in notes:
+                m.lead.append((s / 4.0, H.midi_hz(n), vel * 0.8))
 
 
 # ----------------------------------------------------------------------------- atmosphere and effects

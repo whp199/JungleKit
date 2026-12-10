@@ -24,9 +24,27 @@ hiddenimports = sorted(pkg_modules | {"tomllib", "ctypes", "ctypes.wintypes"})
 assert "junglekit.scenes.christmas" in hiddenimports, f"missing scene modules: {hiddenimports}"
 assert "junglekit.audio.winmm" in hiddenimports, f"missing audio modules: {hiddenimports}"
 
+SAMPLES = ROOT / "junglekit" / "audio" / "samples"
+SAMPLES_DEST = "junglekit/audio/samples"
+
 datas = [
     (str(ROOT / "junglekit" / "companions"), "junglekit/companions"),
+    # sample packs (junglekit/audio/sampler.py reads them beside its own file): recordings, lists, licences.
+    # A folder given as a source is taken with everything under it.
+    (str(SAMPLES), SAMPLES_DEST),
 ]
+
+# The sample packs must really go into the bundle.  The app runs without them, and with a pack that has a
+# file missing or altered, by playing the modelled percussion: a build that lost them would not show it.
+from junglekit.audio import sampler
+
+sample_files = sorted(p.relative_to(SAMPLES).as_posix() for p in SAMPLES.rglob("*") if p.is_file())
+assert (SAMPLES / "worldperc" / "index.json").is_file(), f"no sample pack at {SAMPLES / 'worldperc'}"
+assert "LICENSES.md" in sample_files, f"{SAMPLES / 'LICENSES.md'} is missing: the packs' licences must ship"
+assert Path(sampler.ROOT).resolve() == SAMPLES.resolve() and (str(SAMPLES), SAMPLES_DEST) in datas, \
+    f"the sampler reads {sampler.ROOT}; datas must put {SAMPLES} at {SAMPLES_DEST}"
+assert sampler.manifest() and not sampler.damaged(), \
+    f"sample packs with a missing or altered file: {sampler.damaged() or 'no pack is listed at all'}"
 
 excludes = [
     "tkinter",
@@ -54,6 +72,11 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# what the analysis took, file by file: every index, recording and licence under the samples folder
+bundled = {str(entry[0]).replace("\\", "/") for entry in a.datas}
+lost = [name for name in sample_files if f"{SAMPLES_DEST}/{name}" not in bundled]
+assert not lost, f"{len(lost)} of {len(sample_files)} sample files are not in the bundle: {lost[:6]}"
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
