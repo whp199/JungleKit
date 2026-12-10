@@ -1561,6 +1561,11 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
         # other fades, so a wider image is a deeper vibrato.  Half the width over its own goes into the depth: the
         # chords swing 7.6 dB between the channels instead of 5.2, a melody 6.2, and the pulse stays a gentle one
         macro["motion"] = round(0.5 + 0.5 * (width - 0.5), 2)
+        if tr.keys_pack:
+            # this track plays its tine piano from the recorded electric piano: the same phrase, levelled against
+            # the modelled one, which it still is where the pack has gone since (sampkeys.phrase)
+            return spec("sampkeys:phrase", patch="wurli", notes=seq, dur=round(bars * ctx.bar_s, 5),
+                        seed=tr.seed % 71 if seed is None else int(seed), macro=macro, pack=tr.keys_pack)
     return spec(f"{inst[0]}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
                 seed=tr.seed % 71 if seed is None else int(seed), macro=macro)
 

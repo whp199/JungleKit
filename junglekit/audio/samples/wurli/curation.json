@@ -1,0 +1,32 @@
+{
+ "pack": "wurli",
+ "title": "Greg Sullivan's E-Pianos: Wurlitzer EP200 Electric Piano v1.1 (16-May-1999)",
+ "license": "CC-BY-3.0",
+ "author": "Greg Sullivan",
+ "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos",
+ "credits": [
+  "Greg Sullivan's E-Pianos",
+  "This repository contains 3 piano instruments made by Greg Sullivan (http://www.sullivang.net/), with the author permission with the request for attribution.",
+  "Wurlitzer EP200 Electric Piano v1.1 (16-May-1999)",
+  "Mapped by kinwie using sfz format v2 with ARIA extensions in flac format, plus some required fixes listed on the author webpage.",
+  "This work is licensed under a Creative Commons Attribution 3.0 Unported License (http://creativecommons.org/licenses/by/3.0/).",
+  "(Changed for this package: 14 of the 42 recordings of the Wurlitzer are used, the layers the source calls mp and f; each is retuned by the few cents that curation.json lists, high-passed under the note against mains hum, cut to 0.67 to 1.85 seconds and faded out.)"
+ ],
+ "note": "kind epiano; art nNNN = the MIDI note of the recording after tune_cents; vel = the middle of the layer on the engine's velocity scale (mp 0.55, f 0.8); gain_db = what gives a note of 0.4 s at that velocity the RMS of the modelled tine piano (keys:phrase rhodes, tone 0.5, motion 0.6), less 0.2 dB for every recording, which centres the RMS of the phrases the parts write; max_ms and fade_ms = the longest note the parts ask for (1.38 s and its release, played two semitones up) where the source lasts that long, and the fade to its end; hp_hz takes the mains hum of the source away (50 Hz, 35 to 40 dB under the note in the mp layer; 100 to 200 Hz as well in g5mp, hence 440 there); b4mp (the mp recording at MIDI 71) is left out: the source stops after 0.78 s while it still sounds, so its fade-out lay inside the 0.7 s notes of the comps, and the mp notes at 69 to 71 are played by gb4mp and db5mp",
+ "groups": [
+  {"set": "", "kind": "epiano", "art": "n051", "layer": 1, "vel": 0.55, "tune_cents": -9.5, "hp_hz": 110, "max_ms": 1400, "fade_ms": 400, "gain_db": -5.7, "files": ["Wurlitzer EP200/Samples/eb3mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n056", "layer": 1, "vel": 0.55, "tune_cents": -11.3, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -5.9, "files": ["Wurlitzer EP200/Samples/ab3mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n061", "layer": 1, "vel": 0.55, "tune_cents": -1.0, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -6.5, "files": ["Wurlitzer EP200/Samples/db4mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n066", "layer": 1, "vel": 0.55, "tune_cents": 2.1, "hp_hz": 110, "max_ms": 1850, "fade_ms": 400, "gain_db": -7.0, "files": ["Wurlitzer EP200/Samples/gb4mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n073", "layer": 1, "vel": 0.55, "tune_cents": 0.2, "hp_hz": 110, "max_ms": 1850, "fade_ms": 300, "gain_db": -8.2, "files": ["Wurlitzer EP200/Samples/db5mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n079", "layer": 1, "vel": 0.55, "tune_cents": -8.8, "hp_hz": 440, "max_ms": 1850, "fade_ms": 200, "gain_db": -7.3, "files": ["Wurlitzer EP200/Samples/g5mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n085", "layer": 1, "vel": 0.55, "tune_cents": 0.2, "hp_hz": 110, "max_ms": 1850, "fade_ms": 300, "gain_db": -8.3, "files": ["Wurlitzer EP200/Samples/db6mp.flac"]},
+  {"set": "", "kind": "epiano", "art": "n052", "layer": 2, "vel": 0.8, "tune_cents": -4.4, "hp_hz": 110, "max_ms": 1400, "fade_ms": 400, "gain_db": 0.0, "files": ["Wurlitzer EP200/Samples/e3f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n056", "layer": 2, "vel": 0.8, "tune_cents": -11.0, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -0.9, "files": ["Wurlitzer EP200/Samples/ab3f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n061", "layer": 2, "vel": 0.8, "tune_cents": -0.6, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -0.3, "files": ["Wurlitzer EP200/Samples/db4f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n068", "layer": 2, "vel": 0.8, "tune_cents": 0.8, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -2.2, "files": ["Wurlitzer EP200/Samples/ab4f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n073", "layer": 2, "vel": 0.8, "tune_cents": 2.1, "hp_hz": 110, "max_ms": 1850, "fade_ms": 450, "gain_db": -3.0, "files": ["Wurlitzer EP200/Samples/db5f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n079", "layer": 2, "vel": 0.8, "tune_cents": -6.8, "hp_hz": 110, "max_ms": 1850, "fade_ms": 250, "gain_db": -3.3, "files": ["Wurlitzer EP200/Samples/g5f.flac"]},
+  {"set": "", "kind": "epiano", "art": "n085", "layer": 2, "vel": 0.8, "tune_cents": 0.9, "hp_hz": 110, "max_ms": 1850, "fade_ms": 300, "gain_db": -2.4, "files": ["Wurlitzer EP200/Samples/db6f.flac"]}
+ ]
+}

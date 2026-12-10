@@ -5,12 +5,17 @@ Run with: python3 -I tests/encoder_check.py
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
+
+# The listening switches of junglekit/audio/tracks.py are the caller's business, not a test's
+for _switch in ("JUNGLEKIT_SAMPLES", "JUNGLEKIT_WRITTEN"):
+    os.environ.pop(_switch, None)
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:

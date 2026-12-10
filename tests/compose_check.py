@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Composition checks: the themes, figures and bass lines written per track, the plan of a track's
 8-bar blocks, what the new planner leaves alone, how many new sounds a bar asks for, how much of an
-hour repeats, and the sample packs.
+hour repeats, and the sample packs with the recorded drum kit and electric piano that play from them.
 
-Planning only: a stand-in bank hands the part writers a symbolic break and builds no sound, so
-nothing is rendered and nothing is played.  The checks hold the engine as it ships, that is with
+Planning only, but for one check: a stand-in bank hands the part writers a symbolic break and builds
+no sound, and the fall-back check builds three breaks and four phrases in memory.  Nothing is
+written to a sound cache and nothing is played.  The checks hold the engine as it ships, that is with
 the parts named in ``tracks.GENERATIVE`` switched on; the engine of the written tables is measured
 in the same run, with that set empty.  A check whose part of the engine is not there or not
 switched on is skipped and says so.
@@ -37,6 +38,9 @@ _TMP = tempfile.TemporaryDirectory(prefix="junglekit_compose_")
 os.environ["XDG_CACHE_HOME"] = str(Path(_TMP.name) / "cache")
 if not os.environ.get("JUNGLEKIT_BANK_DIR"):
     os.environ["JUNGLEKIT_BANK_DIR"] = str(Path(_TMP.name) / "bank")
+# The listening switches of junglekit/audio/tracks.py are the caller's business, not a test's
+for _switch in ("JUNGLEKIT_SAMPLES", "JUNGLEKIT_WRITTEN"):
+    os.environ.pop(_switch, None)
 
 import numpy as np
 
@@ -44,6 +48,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from junglekit.audio import bank as bank_mod
 from junglekit.audio import breakbeat
 from junglekit.audio import harmony as H
 from junglekit.audio import parts as P
@@ -67,6 +72,7 @@ def _optional(name: str):
 
 M = _optional("motif")
 sampler = _optional("sampler")
+sampkeys = _optional("sampkeys")
 
 HAVE_FORK = "fork" in multiprocessing.get_all_start_methods()
 WORKERS = max(1, min(8, (os.cpu_count() or 2) - 2))     # planning jobs at once: each is one small process
@@ -111,11 +117,19 @@ GRID = 4096                             # samples per sixteenth of the stand-in 
 SAMPLE_BUDGET = 14_000_000              # bytes, the whole samples folder
 LICENCES = ("CC0-1.0", "CC-BY-3.0", "CC-BY-4.0")
 HIT_KINDS = ("shaker", "tambourine")    # the kinds the percussion asks for: one hit, mono
-DAMAGE = (("liquid", 1, 11), ("jungle", 2, 17))     # style, mood, seed of the sets planned on a damaged pack
+# style, mood, seed of the sets planned on a damaged pack (the last one opens on the recorded kit and piano)
+DAMAGE = (("liquid", 1, 11), ("jungle", 2, 17), ("atmospheric", 0, 6))
 DAMAGE_BARS = 200
 # the modelled piece each sampled kind stands in for (parts._perc_spec, parts._snare_layer): builder, piece or voice
 MODELLED = {"shaker": ("cymbals:hit", "shaker"), "maracas": ("cymbals:hit", "shaker"),
             "tambourine": ("cymbals:hit", "tambourine"), "clap": ("machines:hit", "cp")}
+# the recorded drum kit and the recorded electric piano: sets (style, mood, seed) that have tracks on each and
+# tracks on neither, what a break request held before there was a recorded kit, and the pack of the piano
+RECORDED = (("liquid", 1, 7), ("atmospheric", 0, 4), ("jungle", 2, 8))
+RECORDED_BARS = 300
+BREAK_ARGS = ("bpm", "color", "crush", "name", "room", "seed", "take")
+PIANO_PACK = "wurli"
+SWITCH_SEED, SWITCH_TRACKS = 21, 8      # per style, in every program the listening switches are tried in
 
 SKIPPED: list[str] = []
 
@@ -1363,18 +1377,37 @@ def test_percussion_keys() -> None:
             bare.append(T.design(index, DESIGN_SEED, style, mood, prev, hist))
             prev = bare[-1]
         assert not any(b.perc_pack for b in bare), "a track has a sample pack although the folder holds none"
+        assert not any(getattr(b, "keys_pack", "") or (set(b.brk) | set(b.brk_top)) - set(BREAK_ARGS) for b in bare), \
+            "a track has a recorded kit or piano although the folder holds none"
     finally:
         sampler.ROOT = root
     assert sampler.manifest() == listed, "the shipped packs are not read again after a look at an empty folder"
     _ok("with no pack in the samples folder no track is given one: 12 tracks, every piece the modelled one")
 
 
+def _break_args(src) -> dict | None:
+    """The arguments of the break a sound is, or is made of (``post``); None for any other sound."""
+    fn = getattr(src, "fn", "")
+    if fn == "breakbeat:render":
+        return src.kwargs()
+    if fn.startswith("post:"):
+        kw = src.kwargs()
+        if kw.get("src") == "breakbeat:render":
+            return dict(kw.get("args") or {})
+    return None
+
+
 def _sampled_plan(whole: dict) -> tuple:
     """Plan the DAMAGE sets on the samples folder the loader looks at now -> (sampled hits per set, per kind,
-    sounds built, what stands where).  Every sampled hit must name an entry of ``whole`` (the manifest), and
-    every such sound must build.  What stands where: {(set, bar, deck, stem, beat, nudge): the sounds there},
-    a sampled hit as ("sampler:hit", its kind), any other sound as (builder, piece or voice)."""
+    sounds built, what stands where, recorded).  Every sampled hit must name an entry of ``whole`` (the
+    manifest), and every such sound must build.  What stands where: {(set, bar, deck, stem, beat, nudge): the
+    sounds there}, a sampled hit as ("sampler:hit", its kind), any other sound as (builder, piece or voice).
+    recorded: how many break requests name the recorded kit ("kit") and how many phrases the recorded piano
+    ("piano"), each by the digest of the pack as it is in that folder, and how many do not."""
     sets, kinds, built, stands = collections.Counter(), collections.Counter(), set(), {}
+    recorded: collections.Counter = collections.Counter()
+    kit_sha = breakbeat.kit_digest(T.KIT_PACK) if hasattr(breakbeat, "kit_digest") else ""
+    piano = sampkeys.digest(PIANO_PACK) if sampkeys is not None else ""
     for style, variant, seed in DAMAGE:
         comp = _composer(style, variant, seed)
         for _ in range(DAMAGE_BARS):
@@ -1386,6 +1419,18 @@ def _sampled_plan(whole: dict) -> tuple:
                 name = (fn, whole.get(kw.get("id"), {}).get("kind")) if fn == "sampler:hit" else \
                     (fn, kw.get("piece") or kw.get("voice"))
                 stands.setdefault(place, []).append(name)
+                brk = _break_args(ev.src)
+                if brk is not None:
+                    assert ("kit" not in brk and "kit_sha" not in brk) or \
+                        (kit_sha and brk.get("kit") == T.KIT_PACK and brk.get("kit_sha") == kit_sha), \
+                        f"{style} seed {seed} bar {plan.bar}: {ev.src} names a kit that is not the one on disk"
+                    recorded["kit" if "kit" in brk else "modelled kit"] += 1
+                elif fn == "sampkeys:phrase":
+                    assert piano and kw.get("pack") == piano, \
+                        f"{style} seed {seed} bar {plan.bar}: {ev.src} names a piano that is not the one on disk"
+                    recorded["piano"] += 1
+                elif fn == "keys:phrase" and kw.get("patch") == "rhodes":
+                    recorded["modelled piano"] += 1
                 if fn != "sampler:hit":
                     continue
                 e = whole.get(kw["id"])
@@ -1401,7 +1446,7 @@ def _sampled_plan(whole: dict) -> tuple:
                         raise AssertionError(f"{style} seed {seed} bar {plan.bar}: {ev.src} does not build: "
                                              f"{err}") from None
                     assert x.dtype == np.float32 and x.ndim == 1 and len(x) > 0, (ev.src, x.dtype, x.shape)
-    return sets, kinds, len(built), stands
+    return sets, kinds, len(built), stands, recorded
 
 
 def test_damaged_pack() -> None:
@@ -1416,11 +1461,29 @@ def test_damaged_pack() -> None:
         return _skip(text, "no pack is shipped")
     style, mood = get_style("liquid", 1)
 
+    drawn: set = set()                  # the streams the tracks designed last drew from
+    recs: list = []                     # per track designed last: (plays the recorded kit, plays the recorded piano)
+
     def tracks() -> list:
         hist, prev, out = {}, None, []
-        for index in range(24):
-            prev = T.design(index, DESIGN_SEED, style, mood, prev, hist)
-            out.append({kind: {e["pack"] for e in entries} for kind, entries in prev.perc_pack.items()})
+        real = T.rng_for
+        drawn.clear()
+        recs.clear()
+
+        def spy(*keys):
+            drawn.add(keys[0])
+            return real(*keys)
+
+        T.rng_for = spy
+        try:
+            for index in range(24):
+                prev = T.design(index, DESIGN_SEED, style, mood, prev, hist)
+                out.append({kind: {e["pack"] for e in entries} for kind, entries in prev.perc_pack.items()})
+                assert ("kit" in prev.brk_top) == ("kit" in prev.brk and bool(prev.brk_top.get("name"))), \
+                    f"track {index}: main break {prev.brk}, top break {prev.brk_top}"
+                recs.append(("kit" in prev.brk, bool(getattr(prev, "keys_pack", ""))))
+        finally:
+            T.rng_for = real
         return out
 
     def file_of(name: str) -> tuple:
@@ -1433,12 +1496,25 @@ def test_damaged_pack() -> None:
     try:
         sampler.ROOT = root
         assert sampler.manifest() == listed and sampler.damaged() == {}, sampler.damaged()
-        sets, kinds, _built, stood = _sampled_plan(listed)
+        sets, kinds, _built, stood, rec_whole = _sampled_plan(listed)
         with_pack = tracks()
+        recs_whole = list(recs)
         assert len(sets) >= 1 and any(with_pack), \
             f"no sampled hit in {DAMAGE_BARS} bars of {DAMAGE} or no track with a pack: nothing to damage"
         first, second = sorted(sets)[0], sorted(sets)[min(1, len(sets) - 1)]
-        cases = (("missing", first), ("altered", second), ("index", first))
+        cases = [("missing", first), ("altered", second), ("index", first)]
+        # the recorded kit and the recorded piano: one altered file of the kit, one missing note of the piano
+        kit_sets = sorted({e["pack"] for e in listed.values() if e["id"].startswith(T.KIT_PACK + ".")}) \
+            if hasattr(T, "KIT_PACK") else []
+        piano_sets = sorted({e["pack"] for e in listed.values() if e["id"].startswith(PIANO_PACK + ".")})
+        if kit_sets:
+            assert rec_whole["kit"] and "kit" in drawn and any(k for k, _p in recs_whole), \
+                f"no break on the recorded kit in {DAMAGE_BARS} bars of {DAMAGE} or in 24 tracks: nothing to damage"
+            cases.append(("kit", kit_sets[len(kit_sets) // 2]))
+        if piano_sets and sampkeys is not None:
+            assert rec_whole["piano"] and "keys.pack" in drawn and any(p for _k, p in recs_whole), \
+                f"no phrase on the recorded piano in {DAMAGE_BARS} bars of {DAMAGE} or in 24 tracks: nothing to damage"
+            cases.append(("piano", piano_sets[0]))
         for step, (case, victim) in enumerate(cases):
             # the loader keeps what it read of a folder: every case gets the folder under a new name
             root = root.rename(root.with_name(f"hurt_{case}"))
@@ -1446,9 +1522,9 @@ def test_damaged_pack() -> None:
             folder, name = file_of(victim)
             path = root / folder / (name if case != "index" else "index.json")
             raw = path.read_bytes()
-            if case == "missing":
+            if case in ("missing", "piano"):
                 path.unlink()
-            elif case == "altered":
+            elif case in ("altered", "kit"):
                 path.write_bytes(raw[:len(raw) // 2] + bytes([raw[len(raw) // 2] ^ 0x10]) + raw[len(raw) // 2 + 1:])
             else:
                 path.write_bytes(raw[:2 * len(raw) // 5])
@@ -1466,7 +1542,28 @@ def test_damaged_pack() -> None:
             for index, (was, got) in enumerate(zip(with_pack, now)):
                 assert set(got) == {kind for kind in was if left.get(kind)} and not any(g & out for g in got.values()), \
                     f"{case}: track {index} has packs for {sorted(got)} ({sorted(was)} with every file in place)"
-            got_sets, got_kinds, built, stands = _sampled_plan(whole)
+            # a kit or a piano with one file gone is not there at all: nothing names it, no coin is drawn for it,
+            # and the other of the two is on the tracks it was on
+            no_kit, no_piano = case == "kit" or (case == "index" and folder == T.KIT_PACK), \
+                case == "piano" or (case == "index" and folder == PIANO_PACK)
+            if kit_sets:
+                assert bool(breakbeat.kit_digest(T.KIT_PACK)) != no_kit and ("kit" in drawn) != no_kit and \
+                    [k for k, _p in recs] == [k and not no_kit for k, _p in recs_whole], \
+                    f"{case}: the recorded kit is on tracks {[i for i, r in enumerate(recs) if r[0]]}, " \
+                    f"streams drawn {sorted(drawn)}"
+            if piano_sets and sampkeys is not None:
+                assert bool(sampkeys.digest(PIANO_PACK)) != no_piano and ("keys.pack" in drawn) != no_piano and \
+                    [q for _k, q in recs] == [q and not no_piano for _k, q in recs_whole], \
+                    f"{case}: the recorded piano is on tracks {[i for i, r in enumerate(recs) if r[1]]}, " \
+                    f"streams drawn {sorted(drawn)}"
+            got_sets, got_kinds, built, stands, rec = _sampled_plan(whole)
+            want_rec = collections.Counter(rec_whole)
+            if no_kit:
+                want_rec["modelled kit"] += want_rec.pop("kit", 0)
+            if no_piano:
+                want_rec["modelled piano"] += want_rec.pop("piano", 0)
+            assert rec == want_rec, f"{case}: break requests and tine piano phrases are {dict(rec)}, wanted " \
+                f"{dict(want_rec)} ({dict(rec_whole)} with every file in place)"
             assert not set(got_sets) & out, f"{case}: {out & set(got_sets)} is still asked for"
             for kind, count in kinds.items():
                 assert got_kinds[kind] == (count if left.get(kind) else 0), \
@@ -1474,6 +1571,8 @@ def test_damaged_pack() -> None:
             # ... and the piece falls back to the modelled one: where a recording of a set that is out stood, the
             # modelled hit stands now, and nothing else in the plan has moved
             gone = {("sampler:hit", kind): MODELLED[kind] for kind in kinds if not left.get(kind)}
+            if no_piano:
+                gone[("sampkeys:phrase", None)] = ("keys:phrase", None)
             back = 0
             assert set(stands) == set(stood), f"{case}: sounds stand at other places in the bar than with every file " \
                 f"in place, first at {sorted(set(stands) ^ set(stood))[:3]}"
@@ -1482,8 +1581,17 @@ def test_damaged_pack() -> None:
                 assert sorted(stands[place]) == want_here, \
                     f"{case}: at {place} stand {sorted(stands[place])}, with every file in place {sorted(was)}"
                 back += sum(name in gone for name in was)
-            assert back == sum(kinds[kind] for kind in kinds if not left.get(kind)), (case, back, dict(kinds))
+            assert back == sum(kinds[kind] for kind in kinds if not left.get(kind)) \
+                + (rec_whole["piano"] if no_piano else 0), (case, back, dict(kinds))
             fell.append(back)
+            if case in ("kit", "piano"):
+                n_was = rec_whole[case]
+                said.append(f"{path.name} of the recorded {case} {'altered' if case == 'kit' else 'missing'}: no "
+                            f"coin is drawn for it, its {sum(r[case == 'piano'] for r in recs_whole)} of 24 tracks "
+                            f"are modelled again and so are the {n_was} "
+                            f"{'break requests' if case == 'kit' else 'phrases'} that named it")
+                path.write_bytes(raw)
+                continue
             said.append(f"{path.name} {'cut short' if case == 'index' else case}: {len(out)} "
                         f"set{'' if len(out) == 1 else 's'} out, "
                         f"{sum(got_sets.values())} of {sum(sets.values())} sampled hits left in {built} sounds, "
@@ -1498,11 +1606,416 @@ def test_damaged_pack() -> None:
         f"other sets play as before and every other sound stands where it stood; " + "; ".join(said))
 
 
+# ----------------------------------------------------------------------------- 17-20: recorded kit and piano
+
+@contextlib.contextmanager
+def _recordings(kit=None, keys=None, root=None):
+    """Plan with these shares of the recorded kit and of the recorded piano (None: as shipped), on this
+    samples folder (None: the shipped one)."""
+    keep = (T.P_KIT, T.P_SAMPLED_KEYS, sampler.ROOT)
+    T.P_KIT = T.P_KIT if kit is None else dict(kit)
+    T.P_SAMPLED_KEYS = T.P_SAMPLED_KEYS if keys is None else dict(keys)
+    sampler.ROOT = sampler.ROOT if root is None else Path(root)
+    try:
+        yield
+    finally:
+        T.P_KIT, T.P_SAMPLED_KEYS, sampler.ROOT = keep
+
+
+def _recorded_run(style: str, variant: int, seed: int) -> tuple:
+    """One set of RECORDED_BARS bars -> (per bar the events as (the event without its sound, the sound, the
+    track it belongs to), per bar the bus settings as text, the tracks by index)."""
+    comp = _composer(style, variant, seed)
+    bars, buses, tracks = [], [], {}
+    for _ in range(RECORDED_BARS):
+        plan = comp.plan()
+        deck = {pl.tr.index % 2: pl.tr for pl in comp.places if pl.g0 <= plan.bar and (pl.g1 is None or plan.bar < pl.g1)}
+        deck.setdefault(0, comp.places[-1].tr)
+        deck.setdefault(1, comp.places[-1].tr)
+        tracks.update((tr.index, tr) for tr in deck.values())
+        bars.append([(dataclasses.replace(ev, src=None), ev.src, deck[ev.deck].index) for ev in plan.events])
+        buses.append(repr([(key, dataclasses.replace(bus, space=getattr(bus.space, "key", None),
+                                                     echo=getattr(bus.echo, "key", None)))
+                           for key, bus in sorted(plan.buses.items())]))
+    return bars, buses, tracks
+
+
+def _track_row(tr) -> tuple:
+    """What a track is, but for its recorded kit and piano."""
+    return (tr.title, tr.tonic, tr.mode, tr.prog["id"], tr.bpm, tr.bars, tuple(tr.comp), tuple(tr.hook_inst),
+            tuple(tr.answer_inst), tuple(tr.arp_inst), tuple(tr.top_inst), tr.pad, tr.bed, sorted(tr.perc.items()),
+            sorted((kind, [e["id"] for e in es]) for kind, es in tr.perc_pack.items()), sorted(tr.kick.items()),
+            {k: v for k, v in tr.brk.items() if k in BREAK_ARGS}, {k: v for k, v in tr.brk_top.items() if k in BREAK_ARGS},
+            tr.hook and tr.hook["notes"], tr.answer and tr.answer["notes"], sorted(tr.bass_patch.items()), tr.swing)
+
+
+def _job_recorded(style: str, variant: int, seed: int, bare: str) -> dict:
+    """One set planned three times: with the recorded kit and piano off, on a samples folder without their two
+    packs, and as shipped.  The first two must be one plan; the third may differ from it only in the break
+    requests of the tracks that drew the kit and in the tine piano's phrases of the tracks that drew the piano."""
+    where = f"{style} mood {variant} seed {seed}"
+    with _recordings(kit={}, keys={}):
+        off, off_buses, off_tracks = _recorded_run(style, variant, seed)
+    with _recordings(root=bare):
+        assert not breakbeat.kit_digest(T.KIT_PACK) and not sampkeys.digest(PIANO_PACK), \
+            f"{bare} still holds the recorded kit or the recorded piano"
+        none, none_buses, none_tracks = _recorded_run(style, variant, seed)
+    on, on_buses, on_tracks = _recorded_run(style, variant, seed)
+    n: dict = collections.Counter()
+
+    # (a) without the two packs: the plan of the engine that has no such wiring
+    assert none_buses == off_buses and len(none) == len(off), f"{where}: buses differ without the two packs"
+    for g, (row, was) in enumerate(zip(none, off)):
+        assert [(ev, getattr(src, "key", None), i) for ev, src, i in row] == \
+            [(ev, getattr(src, "key", None), i) for ev, src, i in was], \
+            f"{where} bar {g}: the plan without the packs of the recorded kit and piano is not the plan with both off"
+        for _ev, src, _i in row:
+            brk = _break_args(src)
+            assert brk is None or sorted(brk) == list(BREAK_ARGS), f"{where} bar {g}: {src} is not a request as it was"
+            assert getattr(src, "fn", "") != "sampkeys:phrase", f"{where} bar {g}: {src} without the piano's pack"
+            n["breaks without packs"] += brk is not None
+        n["events without packs"] += len(row)
+    assert all(not tr.keys_pack and sorted(tr.brk) == list(BREAK_ARGS) and sorted(tr.brk_top) == list(BREAK_ARGS)
+               for tr in none_tracks.values()), f"{where}: a track has a recorded kit or piano without their packs"
+    assert {i: _track_row(tr) for i, tr in none_tracks.items()} == {i: _track_row(tr) for i, tr in off_tracks.items()}
+
+    # (b) with the packs
+    kit_sha, piano = breakbeat.kit_digest(T.KIT_PACK), sampkeys.digest(PIANO_PACK)
+    assert kit_sha and piano, f"{where}: the shipped packs give no digest for the recorded kit or piano"
+    assert on_buses == off_buses and len(on) == len(off), f"{where}: buses differ with the recorded kit and piano"
+    assert {i: _track_row(tr) for i, tr in on_tracks.items()} == {i: _track_row(tr) for i, tr in off_tracks.items()}, \
+        f"{where}: a track is another one with the recorded kit and piano"
+    kit_tracks = {i for i, tr in on_tracks.items() if "kit" in tr.brk}
+    piano_tracks = {i for i, tr in on_tracks.items() if tr.keys_pack}
+    for i, tr in on_tracks.items():
+        want = {"kit": T.KIT_PACK, "kit_sha": kit_sha} if i in kit_tracks else {}
+        assert {k: v for k, v in tr.brk.items() if k not in BREAK_ARGS} == want and \
+            {k: v for k, v in tr.brk_top.items() if k not in BREAK_ARGS} == (want if tr.brk_top.get("name") else {}), \
+            f"{where} track {i}: main break {tr.brk}, top break {tr.brk_top}"
+        assert tr.keys_pack in ("", piano) and \
+            (not tr.keys_pack or ("keys", "rhodes") in (tr.comp, tr.hook_inst, tr.answer_inst)), \
+            f"{where} track {i}: keys_pack {tr.keys_pack!r} with {tr.comp}, {tr.hook_inst}, {tr.answer_inst}"
+        # each of the two is one coin per track on a stream of its own, against the share of the track's style
+        tine = ("keys", "rhodes") in (tr.comp, tr.hook_inst, tr.answer_inst)
+        assert (i in kit_tracks) == (float(rng_for("kit", seed, i).random()) < T.P_KIT.get(style, 0.0)) and \
+            (i in piano_tracks) == (tine and float(rng_for("keys.pack", seed, i).random())
+                                    < T.P_SAMPLED_KEYS.get(style, 0.0)), \
+            f"{where} track {i}: the recorded kit or piano is not what its own coin says"
+    for g, (row, was) in enumerate(zip(on, off)):
+        assert [(ev, i) for ev, _src, i in row] == [(ev, i) for ev, _src, i in was], \
+            f"{where} bar {g}: sounds stand elsewhere with the recorded kit and piano"
+        for (ev, src, i), (_ev, old, _i) in zip(row, was):
+            fn, brk = getattr(src, "fn", ""), _break_args(src)
+            n["events"] += 1
+            if brk is not None:
+                # every break request of a track on the kit names it, no other one does; nothing else moved
+                assert ("kit" in brk) == (i in kit_tracks), f"{where} bar {g} track {i}: {src}"
+                want = dict(_break_args(old), kit=T.KIT_PACK, kit_sha=kit_sha) if i in kit_tracks else _break_args(old)
+                rest, rest_old = src.kwargs(), old.kwargs()
+                rest.pop("args", None), rest_old.pop("args", None)
+                assert brk == want and src.fn == old.fn and (fn == "breakbeat:render" or rest == rest_old) and \
+                    src.persist == old.persist, f"{where} bar {g} track {i}: {src}, without the kit {old}"
+                n["breaks on the kit" if i in kit_tracks else "breaks"] += 1
+            elif fn == "sampkeys:phrase":
+                kw, kw_old = src.kwargs(), old.kwargs()
+                assert i in piano_tracks and old.fn == "keys:phrase" and kw_old.pop("patch") == "rhodes" and \
+                    kw.pop("patch") == PIANO_PACK and kw.pop("pack") == piano and kw == kw_old and \
+                    sorted(kw) == ["dur", "macro", "notes", "seed"] and ev.stem == "lead", \
+                    f"{where} bar {g} track {i}: {src}, modelled {old}"
+                n["phrases on the piano"] += 1
+            else:
+                assert getattr(src, "key", src) == getattr(old, "key", old), \
+                    f"{where} bar {g} track {i}: {src} is {old} with the recorded kit and piano off"
+                rhodes = fn == "keys:phrase" and src.kwargs().get("patch") == "rhodes"
+                assert not (rhodes and i in piano_tracks), f"{where} bar {g} track {i}: {src} stayed modelled"
+                n["phrases of the tine piano"] += rhodes
+    n["tracks"], n["on the kit"], n["on the piano"] = len(on_tracks), len(kit_tracks), len(piano_tracks)
+    n["on neither"] = len(set(on_tracks) - kit_tracks - piano_tracks)
+    return dict(n)
+
+
+def _recorded() -> dict:
+    def make() -> dict:
+        bare = Path(_TMP.name) / "without_kit_and_piano"
+        shutil.copytree(sampler.ROOT, bare, ignore=lambda _dir, names: [x for x in names if x in (T.KIT_PACK, PIANO_PACK)])
+        total: collections.Counter = collections.Counter()
+        for got in _farm([(_job_recorded, (*s, str(bare))) for s in RECORDED]):
+            total.update(got)
+        return total
+    return _once("recorded", make)
+
+
+def _recorded_missing() -> str:
+    """Why the checks of the recorded kit and piano cannot run ("" when they can)."""
+    if sampler is None or sampkeys is None or not hasattr(breakbeat, "kit_digest") or not hasattr(T, "P_KIT"):
+        return "the recorded kit or the recorded piano is not wired in yet"
+    if not breakbeat.kit_digest(T.KIT_PACK) or not sampkeys.digest(PIANO_PACK):
+        return f"the pack {T.KIT_PACK} or the pack {PIANO_PACK} is not shipped"
+    return ""
+
+
+def test_recordings_absent() -> None:
+    # 17
+    text = "without the packs of the recorded kit and piano the plan is the one of the engine without them"
+    if _recorded_missing():
+        return _skip(text, _recorded_missing())
+    n = _recorded()
+    assert n["events without packs"] > 20000 and n["breaks without packs"] > 2000, n
+    _ok(f"{text}: {len(RECORDED)} sets of {RECORDED_BARS} bars on a samples folder without {T.KIT_PACK} and "
+        f"{PIANO_PACK}, {n['events without packs']} events and every bus as with both switched off, key for key; "
+        f"{n['breaks without packs']} break requests hold {', '.join(BREAK_ARGS)} and nothing else, no track "
+        "names a kit or a piano")
+
+
+def test_recorded_kit_and_piano() -> None:
+    # 18
+    text = "a track that draws the recorded kit or piano asks for it in its break requests or its tine piano phrases"
+    if _recorded_missing():
+        return _skip(text, _recorded_missing())
+    n = _recorded()
+    assert n["on the kit"] >= 3 and n["on the piano"] >= 3 and n["on neither"] >= 3, n
+    assert n["breaks on the kit"] > 500 and n["breaks"] > 500 and n["phrases on the piano"] > 100 \
+        and n["phrases of the tine piano"] > 100, n
+    _ok(f"{text}, and in nothing else: {n['tracks']} tracks, {n['on the kit']} on the kit, {n['on the piano']} on "
+        f"the piano, {n['on neither']} on neither; {n['breaks on the kit']} break requests (main, top, stretched, "
+        f"tape-stopped) carry kit and the digest of the pack and are otherwise the modelled ones, {n['breaks']} of "
+        f"the other tracks are as they were; {n['phrases on the piano']} phrases are sampkeys:phrase with the same "
+        f"notes, dur, seed and macro, {n['phrases of the tine piano']} of the other tracks stay keys:phrase; the "
+        f"other {n['events'] - n['breaks on the kit'] - n['phrases on the piano']} events and every bus are the same")
+
+
+_SWITCH_PROBE = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from junglekit.audio import tracks as T
+from junglekit.audio.styles import get_style
+os.environ.update(json.loads(sys.argv[2]))          # after the import: read once means that this changes nothing
+out = {"P_SAMPLED": T.P_SAMPLED, "P_KIT": T.P_KIT, "P_SAMPLED_KEYS": T.P_SAMPLED_KEYS,
+       "GENERATIVE": sorted(T.GENERATIVE), "tracks": []}
+for key in json.loads(sys.argv[3]):
+    style, mood = get_style(key, 1)
+    hist, prev = {}, None
+    for index in range(int(sys.argv[5])):
+        t = prev = T.design(index, int(sys.argv[4]), style, mood, prev, hist)
+        out["tracks"].append({"same": [key, index, t.title, t.brk["name"], t.brk_top.get("name"), list(t.comp), t.tonic],
+                              "perc": sorted(t.perc_pack), "kit": t.brk.get("kit", ""),
+                              "top": t.brk_top.get("kit", "") if t.brk_top.get("name") else None,
+                              "piano": bool(t.keys_pack),
+                              "rhodes": ["keys", "rhodes"] in [list(t.comp), list(t.hook_inst), list(t.answer_inst)],
+                              "own": t.theme_b is not None or bool(t.blocks)})
+print(json.dumps(out))
+"""
+
+
+def test_listening_switches() -> None:
+    # 19
+    text = "the listening switches JUNGLEKIT_SAMPLES and JUNGLEKIT_WRITTEN, each in a program of its own"
+    if not hasattr(T, "P_KIT") or sampler is None:
+        return _skip(text, "the recorded kit is not wired in yet")
+    assert "JUNGLEKIT_SAMPLES" not in os.environ and "JUNGLEKIT_WRITTEN" not in os.environ
+    cases = {"unset": ({}, {}), "late": ({}, {"JUNGLEKIT_SAMPLES": "1", "JUNGLEKIT_WRITTEN": "1"}),
+             "off": ({"JUNGLEKIT_SAMPLES": "0"}, {}), "on": ({"JUNGLEKIT_SAMPLES": "1"}, {}),
+             "written": ({"JUNGLEKIT_WRITTEN": "1"}, {}), "other": ({"JUNGLEKIT_SAMPLES": "yes", "JUNGLEKIT_WRITTEN": "0"}, {})}
+    runs = {name: subprocess.Popen([sys.executable, "-I", "-B", "-c", _SWITCH_PROBE, str(ROOT), json.dumps(late),
+                                    json.dumps(STYLES), str(SWITCH_SEED), str(SWITCH_TRACKS)],
+                                   env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for name, (env, late) in cases.items()}
+    got = {}
+    for name, run in runs.items():
+        out, err = run.communicate(timeout=JOB_SECONDS)
+        assert run.returncode == 0, f"the program with {cases[name][0]} failed:\n{err}"
+        got[name] = json.loads(out)
+    plain, shipped = got["unset"], {"P_SAMPLED": T.P_SAMPLED, "P_KIT": T.P_KIT, "P_SAMPLED_KEYS": T.P_SAMPLED_KEYS,
+                                    "GENERATIVE": sorted(T.GENERATIVE)}
+    assert {k: plain[k] for k in shipped} == shipped, f"with neither variable set: {plain}, this program has {shipped}"
+    assert got["late"] == plain, "a variable set after junglekit.audio.tracks was imported changed the tracks"
+    assert got["other"] == plain, "JUNGLEKIT_SAMPLES=yes or JUNGLEKIT_WRITTEN=0 changed the tracks"
+    kinds = sorted(kind for kind in T.PACK_KINDS if sampler.pack(kind))
+    for name in ("off", "on", "written"):
+        assert [t["same"] for t in got[name]["tracks"]] == [t["same"] for t in plain["tracks"]], \
+            f"{cases[name][0]}: a track has another title, break, chord instrument or key"
+    off, on, written = got["off"], got["on"], got["written"]
+    zero, one = dict.fromkeys(STYLES, 0.0), dict.fromkeys(STYLES, 1.0)
+    assert off["P_SAMPLED"] == 0.0 and off["P_KIT"] == zero and off["P_SAMPLED_KEYS"] == zero and \
+        off["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=0: {off}"
+    assert not any(t["perc"] or t["kit"] or t["top"] or t["piano"] for t in off["tracks"]), \
+        "JUNGLEKIT_SAMPLES=0: a track plays a recording"
+    assert on["P_SAMPLED"] == 1.0 and on["P_KIT"] == one and on["P_SAMPLED_KEYS"] == one and \
+        on["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=1: {on}"
+    assert all(t["perc"] == kinds and t["kit"] == T.KIT_PACK and t["top"] in (T.KIT_PACK, None)
+               and t["piano"] == t["rhodes"] for t in on["tracks"]), \
+        "JUNGLEKIT_SAMPLES=1: a track plays a modelled piece that a pack has a recording of"
+    rec = lambda t: (t["perc"], t["kit"], t["top"], t["piano"])      # noqa: E731
+    assert written["GENERATIVE"] == [] and not any(t["own"] for t in written["tracks"]) and \
+        {k: written[k] for k in shipped if k != "GENERATIVE"} == {k: plain[k] for k in shipped if k != "GENERATIVE"} \
+        and [rec(t) for t in written["tracks"]] == [rec(t) for t in plain["tracks"]], \
+        "JUNGLEKIT_WRITTEN=1: a track still writes its own parts, or the recordings moved"
+    assert any(t["own"] for t in plain["tracks"]) or not SHIPPED
+    some = [sum(bool(rec(t)[i]) for t in plain["tracks"]) for i in (0, 1, 3)]
+    count = len(plain["tracks"])
+    assert all(0 < x < count for x in some), f"as shipped, {some} of {count} tracks play percussion, kit, piano"
+    _ok(f"{text}, {count} tracks of {len(STYLES)} styles each: unset, the shares of tracks.py ({some[0]} tracks "
+        f"with recorded percussion, {some[1]} on the recorded kit, {some[2]} on the recorded piano); "
+        f"JUNGLEKIT_SAMPLES=0, no recording on any track; =1, every track has {', '.join(kinds)}, the kit under "
+        f"its main and top break, and the piano on the {sum(t['rhodes'] for t in on['tracks'])} tracks with a tine "
+        "piano; JUNGLEKIT_WRITTEN=1, GENERATIVE is empty and the recordings stay; titles, breaks, keys and chord "
+        "instruments are the same in all; another value, or one set after the import, changes nothing")
+
+
+def _break_marks(got: dict) -> tuple:
+    """A break -> (fingerprint of its audio, of everything else it returns but ``stand_in``, shape, sample type)."""
+    audio = np.ascontiguousarray(got["audio"])
+    rest = hashlib.blake2b(repr(sorted((k, np.asarray(v).tolist()) for k, v in got.items()
+                                       if k not in ("audio", "stand_in"))).encode(), digest_size=8).hexdigest()
+    return hashlib.blake2b(audio.tobytes(), digest_size=8).hexdigest(), rest, audio.shape, str(audio.dtype)
+
+
+def _job_break(kw: dict, directory: str, again: bool = False) -> tuple:
+    """One break, built as the bank builds a sound that it may keep on disk -> (its marks, whether it says that
+    it stands in for a recorded one, whether the bank kept it in ``directory``, with ``again`` whether a second
+    build in this process is the same break)."""
+    s = spec("breakbeat:render", _persist=True, **kw)
+    keep, bank_mod._trusted = bank_mod._trusted, lambda _s: True      # (also in a tree that was copied a moment ago)
+    try:
+        got, built = bank_mod._obtain(s, directory)
+    finally:
+        bank_mod._trusted = keep
+    assert built, f"{s}: found in {directory} before it was built"
+    kept = os.path.isdir(directory) and any(name.startswith(s.key) for name in os.listdir(directory))
+    return _break_marks(got), got.get("stand_in") is True, kept, \
+        (_break_marks(breakbeat.render(**kw)) == _break_marks(got)) if again else None
+
+
+def _spoil(path: Path, how: str) -> None:
+    """Alter one byte of a file ("flip") or take the file away ("gone")."""
+    if how == "flip":
+        raw = bytearray(path.read_bytes())
+        raw[len(raw) // 2] ^= 0x10
+        path.write_bytes(bytes(raw))
+    else:
+        path.unlink()
+
+
+def _job_late(kw: dict, root: str, how: str) -> tuple:
+    """A break on the recorded kit of the samples folder ``root``, one file of which is altered or taken away
+    after the manifest was read: a pack that breaks between planning and building -> (its marks, stand-in)."""
+    keep, sampler.ROOT = sampler.ROOT, Path(root)
+    try:
+        sha = breakbeat.kit_digest(T.KIT_PACK)
+        _spoil(sorted((Path(root) / T.KIT_PACK).glob("*.wav"))[0], how)
+        assert sha and breakbeat.kit_digest(T.KIT_PACK) == sha, f"{root}: the kit is not asked for as it was planned"
+        got = breakbeat.render(**dict(kw, kit=T.KIT_PACK, kit_sha=sha))
+        return _break_marks(got), got.get("stand_in") is True
+    finally:
+        sampler.ROOT = keep
+
+
+def test_recorded_fall_back() -> None:
+    # 20
+    text = "a request that names a pack by another digest than the one on disk is the modelled sound, sample for sample"
+    if _recorded_missing():
+        return _skip(text, _recorded_missing())
+    kit_sha, piano = breakbeat.kit_digest(T.KIT_PACK), sampkeys.digest(PIANO_PACK)
+    wrong = "0" * 32
+    kw = {"name": next(iter(breakbeat.CATALOG)), "bpm": 172.0, "seed": 1, "take": 0, "color": "s950", "crush": 0.5,
+          "room": 0.6}
+    shipped, kept_in = Path(sampler.ROOT), str(Path(_TMP.name) / "kept_breaks")
+    late = {how: Path(_TMP.name) / f"kit_{how}" for how in ("flip", "gone")}
+    for root in late.values():
+        shutil.copytree(shipped / T.KIT_PACK, root / T.KIT_PACK)
+    on_kit = dict(kw, kit=T.KIT_PACK, kit_sha=kit_sha)
+    (plain, plain_in, plain_kept, _), (stale, stale_in, stale_kept, _), (kit, kit_in, kit_kept, kit_again), *broke = \
+        _farm([(_job_break, (kw, kept_in)), (_job_break, (dict(kw, kit=T.KIT_PACK, kit_sha=wrong), kept_in)),
+               (_job_break, (on_kit, kept_in, True))] + [(_job_late, (kw, str(late[how]), how)) for how in late])
+    assert stale == plain, f"break {kw['name']} with kit_sha {wrong}: {stale}, the modelled break is {plain}"
+    assert kit[0] != plain[0] and kit[2:] == plain[2:], f"break {kw['name']} on the recorded kit: {kit}, modelled {plain}"
+    assert kit_again, f"break {kw['name']} on the recorded kit: a second build in one process is another break"
+    # the modelled break that plays for a recorded one says so, and the bank does not keep it under that key
+    assert (plain_in, stale_in, kit_in) == (False, True, False), "which break stands in for a recorded one"
+    assert plain_kept and kit_kept and not stale_kept, \
+        f"kept on disk: modelled {plain_kept}, recorded {kit_kept}, stand-in {stale_kept} (want yes, yes, no)"
+    for how, (marks, stands_in) in zip(late, broke):
+        assert marks == plain and stands_in, \
+            f"break {kw['name']}, a file of {T.KIT_PACK} {how} after planning: {marks}, the modelled break is {plain}"
+    keys_spec = [spec("breakbeat:render", _persist=True, **dict(kw, **more)).key
+                 for more in ({}, {"kit": T.KIT_PACK, "kit_sha": wrong}, {"kit": T.KIT_PACK, "kit_sha": kit_sha})]
+    assert len(set(keys_spec)) == 3, "the kit or its digest is not part of a break's key"
+    from junglekit.audio import keys as keys_mod
+    notes = [[0.0, 0.3, 57, 0.72], [0.0, 0.3, 60, 0.7], [0.0, 0.3, 64, 0.68], [0.35, 0.25, 62, 0.69], [0.7, 0.5, 69, 0.8],
+             [1.05, 0.2, 65, 0.6]]
+    args = (notes, 1.4, 0.0, 5, {"tone": 0.5, "motion": 0.58})
+    model = keys_mod.phrase("rhodes", *args)
+    for pack in (wrong, ""):
+        got = sampkeys.phrase(PIANO_PACK, *args, pack=pack)
+        assert got.dtype == model.dtype and np.array_equal(got, model), \
+            f"sampkeys.phrase with pack {pack!r} is not the modelled tine piano's phrase"
+    rec = sampkeys.phrase(PIANO_PACK, *args, pack=piano)
+    assert rec.dtype == np.float32 and rec.ndim == 2 and rec.shape[0] == 2 and rec.shape[1] >= int(1.4 * SR) and \
+        not np.array_equal(rec[:, :model.shape[1]], model[:, :rec.shape[1]]) and float(np.max(np.abs(rec))) > 0.01, \
+        "sampkeys.phrase with the digest of the pack on disk is not a phrase of its own"
+    assert np.array_equal(rec, sampkeys.phrase(PIANO_PACK, *args, pack=piano)), "the same request, another phrase"
+    # the piano's pack breaks after planning, or is replaced by another under a running program
+    for how in ("flip", "gone"):
+        root = Path(_TMP.name) / f"piano_{how}"
+        shutil.copytree(shipped / PIANO_PACK, root / PIANO_PACK)
+        with _recordings(root=root):
+            assert sampkeys.digest(PIANO_PACK) == piano
+            _spoil(sorted((root / PIANO_PACK).glob("*.wav"))[0], how)
+            got = sampkeys.phrase(PIANO_PACK, *args, pack=sampkeys.digest(PIANO_PACK))
+        assert np.array_equal(got, model), f"a recording of {PIANO_PACK} {how} after planning: not the modelled phrase"
+    root = Path(_TMP.name) / "piano_trimmed"
+    shutil.copytree(shipped / PIANO_PACK, root / PIANO_PACK)
+    with _recordings(root=root):
+        assert np.array_equal(sampkeys.phrase(PIANO_PACK, *args, pack=piano), rec)       # this folder's pack is loaded
+        index = root / PIANO_PACK / "index.json"
+        data = json.loads(index.read_text(encoding="utf-8"))
+        for e in data["samples"]:
+            e["gain_db"] = round(e["gain_db"] - 6.0, 1)
+        index.write_text(json.dumps(data), encoding="utf-8")
+        other = sampkeys.digest(PIANO_PACK)
+        quiet, old = (sampkeys.phrase(PIANO_PACK, *args, pack=pack) for pack in (other, piano))
+    assert other and other != piano and np.array_equal(old, model) and \
+        float(np.max(np.abs(quiet))) < 0.75 * float(np.max(np.abs(rec))), \
+        "every trim of the piano's pack 6 dB lower: the phrase by the new digest is not 6 dB lower, or the old digest plays"
+    named = [spec("sampkeys:phrase", patch=PIANO_PACK, notes=notes, dur=1.4, seed=5, pack=pack).key
+             for pack in (piano, wrong)]
+    assert named[0] != named[1], "the digest of the pack is not part of a sampled phrase's key"
+    # the layer of a note is the one of the velocity it was written with: the jitter of a hit never moves a note
+    # written just above the boundary of the two layers into the lower one
+    layers = sampkeys._load(PIANO_PACK, piano)
+    bounds = sorted(lay[0] for lay in layers)
+    edge = round(0.5 * (bounds[0] + bounds[1]) + 0.015, 3)
+    seen = set()
+    real = sampkeys._pick
+
+    def spy(layer, m):
+        seen.add(layer[0])
+        return real(layer, m)
+
+    sampkeys._pick = spy
+    try:
+        for seed in range(24):
+            sampkeys.phrase(PIANO_PACK, [[0.1 * i, 0.08, 60 + i % 5, edge] for i in range(12)], 1.3, 0.0, seed, None, piano)
+    finally:
+        sampkeys._pick = real
+    assert seen == {bounds[1]}, f"notes written at velocity {edge} played the layers {sorted(seen)}"
+    _ok(f"{text}: the break {kw['name']} with kit={T.KIT_PACK} and a wrong digest is the modelled break in audio, "
+        "slices and rows, says that it stands in and is not kept on disk by the bank (the modelled and the "
+        "recorded one are); with the right digest it is another break of the same length, the same on a second "
+        "build, and the three have three keys; with a file of the kit altered or gone after planning it is the "
+        "modelled break again; a 6-note phrase of the recorded piano with a wrong or no digest, or with a "
+        "recording altered or gone after planning, is keys.phrase of the tine piano, with the right digest a "
+        "phrase of its own, the same on a second build, and another one once the pack's trims change; 288 notes "
+        f"written at velocity {edge}, just over the boundary of the piano's two layers, all play the upper one "
+        "whatever the jitter of the hit")
+
+
 # ----------------------------------------------------------------------------- runner
 
 TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, test_same_seed, test_isolation,
          test_sub_drops, test_budget, test_repetition, test_blocks, test_sample_manifest, test_sample_round_trip,
-         test_percussion_keys, test_damaged_pack)
+         test_percussion_keys, test_damaged_pack, test_recordings_absent, test_recorded_kit_and_piano,
+         test_listening_switches, test_recorded_fall_back)
 
 
 def main(argv: list[str] | None = None) -> int:

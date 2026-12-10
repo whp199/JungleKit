@@ -10,9 +10,11 @@ The audio engine uses no loops and next to no samples: a modelled
 drummer plays original breaks on a modelled kit, the takes go through a modelled tape machine and
 sampler, and the composer chops them the way jungle producers chopped funk records. Drum machines,
 basses, electric pianos, pads, flutes, bells, rain and vinyl surface are synthesised the same way,
-the first time a track needs them. The one exception is a small pack of recorded hand percussion
-(shaker, tambourine, maracas, hand claps) that about half the tracks play in place of the modelled
-pieces.
+the first time a track needs them. The exceptions are three small packs of recordings that some
+tracks play in place of the modelled instruments: hand percussion (shaker, tambourine, maracas,
+hand claps) on about half the tracks, a jazz drum kit for the drummer on about three in ten of
+the Atmospheric and Liquid tracks and one Jungle track in seven, and a Wurlitzer electric piano
+in place of the tine piano on about one track in six.
 
 Sister project of **StasisKit**: the same terminal framework and companions, for work and parties
 instead of sleep.
@@ -193,8 +195,13 @@ you left, and the very first start plays Atmospheric.
   marimba and music box; string, choir, glass and tape pads; flute, pan pipes, voice, harp and koto.
 * *Atmosphere and effects* (`atmos.py`, `sfx.py`): rain, surf, wind, forest and city at night,
   vinyl surface; risers, reverse cymbals, impacts, sub drops, thunder and chimes.
-* *Recorded percussion* (`sampler.py`, `samples/`): single strokes of an egg shaker, a tambourine,
-  maracas and hand claps, 1.2 MB in all. A track either plays these or the modelled pieces.
+* *Recordings* (`sampler.py`, `sampkeys.py`, `samples/`, 5.7 MB in all). Hand percussion: single
+  strokes of an egg shaker, a tambourine, maracas and hand claps. A drum kit: kick, snare,
+  cross-stick, hi-hats, ride, crash and toms in up to seven velocity layers, which the drummer of
+  `breakbeat.py` plays stroke for stroke in place of the modelled kit, through the same room, tape
+  and sampler. A Wurlitzer electric piano: fourteen notes in two layers, repitched to the notes
+  between, which plays the tine piano's chords and melodies. A track either plays a recording or
+  the modelled instrument, and with a pack missing or damaged it plays the modelled one.
 
 **The composer** (`composer.py`, `tracks.py`, `parts.py`, `motif.py`, with its song book in
 `stylebook.py` and `harmony.py`). A track is drawn from 12 arrangements, 86 chord progressions and
@@ -295,7 +302,7 @@ once the sound is back.
 
 ```bash
 python3 -I tests/audio_check.py     # the music engine: planning, rendering, controls, the live client
-python3 -I tests/compose_check.py   # the melodies, figures and bass lines tracks write; the sample pack
+python3 -I tests/compose_check.py   # the melodies, figures and bass lines tracks write; the sample packs
 python3 -I tests/fuzz.py            # the app: every key, every scene, resizes, the command line
 python3 -I tests/encoder_check.py   # the terminal encoder
 python3 -I tests/vterm_check.py     # the terminal emulator used by the tests
@@ -304,11 +311,25 @@ python3 -I tests/vterm_check.py     # the terminal emulator used by the tests
 The audio test plays into a silent stand-in player, so it makes no sound. `tools/audio_report.py`
 measures loudness, spectrum and stereo width of a WAV file and draws spectrograms.
 
+Two environment variables are there for listening to a change with and without it, on the same
+set number. `JUNGLEKIT_SAMPLES=0` plays no recording at all (modelled percussion, kit and piano),
+`JUNGLEKIT_SAMPLES=1` plays a recording wherever a pack has one, and without the variable each
+track draws its own. `JUNGLEKIT_WRITTEN=1` plays the hand-written melodies, figures and bass
+lines of the song book instead of the ones a track writes for itself. Both are read once, when
+the program starts:
+
+```bash
+JUNGLEKIT_SAMPLES=1 junglekit --seed 11 -g liquid --genre-variant cruise    # every track on the recordings
+JUNGLEKIT_SAMPLES=0 junglekit --seed 11 -g liquid --genre-variant cruise    # the same set, all modelled
+```
+
 ## License
 
 JungleKit is free software under the GNU Affero General Public License, version 3 or later
 (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
 
-The recorded percussion in `junglekit/audio/samples/` comes from the FreePats World Percussion
-set, published under CC0 1.0. Credits and licences are in
-[junglekit/audio/samples/LICENSES.md](junglekit/audio/samples/LICENSES.md).
+The recordings in `junglekit/audio/samples/` have licences of their own: the hand percussion comes
+from the FreePats World Percussion set (CC0 1.0), the drum kit from Virtuosity Drums by Versilian
+Studios (CC0 1.0), and the electric piano from Greg Sullivan's Wurlitzer EP200 (Creative Commons
+Attribution 3.0; the recordings were cut, retuned and filtered for this package). Credits, sources
+and licences are in [junglekit/audio/samples/LICENSES.md](junglekit/audio/samples/LICENSES.md).

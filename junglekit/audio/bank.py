@@ -421,7 +421,10 @@ def _obtain(s: Spec, directory: str) -> tuple[Any, bool]:
             except Exception:
                 _disk_drop(directory, s.key)
     v = build(s)
-    if disk and _trusted(s):          # asked again: the builder's module may have been imported only now
+    # (asked again: the builder's module may have been imported only now.)  A sound that says it stands in for
+    # the one its key names (``stand_in``: a break of a recorded kit whose files could not be read, played by
+    # the modelled kit) is played and not kept: the files may be whole again the next time it is asked for
+    if disk and _trusted(s) and not (isinstance(v, dict) and v.get("stand_in")):
         _disk_save(directory, s.key, v)
     return v, True
 

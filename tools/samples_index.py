@@ -39,7 +39,9 @@ the recording first comes within this of its peak), ``lead_ms`` (keep at most th
 loudest 5 ms: a shaker's swish), ``attack_ms`` (fade-in, 0.5), ``floor_db`` (-60: the tail ends
 where the recording has fallen this far), ``max_ms``, ``fade_ms`` (fade-out, 20), ``hp_hz``
 (high-pass, for rumble under a high instrument), ``ref`` (the kind whose modelled piece sets the
-level, default the group's own), ``gain_db`` (set the trim by hand), ``stereo`` (keep two channels).
+level, default the group's own), ``gain_db`` (set the trim by hand), ``stereo`` (keep two channels),
+``tune_cents`` (play the recording this much higher before anything else: a note of a pitched
+instrument that was recorded 5 cents sharp gets -5 and is stored at the pitch its name says).
 The fade-in is made shorter where the onset would come later than a millisecond with it, the
 fade-out longer (up to two thirds of the recording) where the end would not be quiet without it; a
 recording that meets neither rule then is refused, and nothing is written.
@@ -65,7 +67,7 @@ import numpy as np
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from junglekit.audio import sampler  # noqa: E402
-from junglekit.audio.core import SR  # noqa: E402
+from junglekit.audio.core import SR, resample  # noqa: E402
 
 LICENSES = {"CC0-1.0": "https://creativecommons.org/publicdomain/zero/1.0/",
             "CC-BY-3.0": "https://creativecommons.org/licenses/by/3.0/",
@@ -80,7 +82,7 @@ TRIM_DB = (-18.0, 3.0)           # a measured gain_db is kept inside this: +3 is
 AUDIO = (".wav", ".flac", ".aif", ".aiff", ".ogg", ".mp3", ".wv")
 NAME = re.compile(r"[a-z][a-z0-9_]*\Z")
 OPTIONS = {"onset_db": ONSET_DB, "lead_ms": 0.0, "attack_ms": 0.5, "floor_db": -60.0, "max_ms": 0.0,
-           "fade_ms": 20.0, "hp_hz": 0.0, "ref": "", "gain_db": None, "stereo": False}
+           "fade_ms": 20.0, "hp_hz": 0.0, "ref": "", "gain_db": None, "stereo": False, "tune_cents": 0.0}
 
 
 class Refused(Exception):
@@ -201,6 +203,8 @@ def prepare(x: np.ndarray, opt: dict) -> tuple[np.ndarray, dict]:
     if not opt["stereo"]:
         x = mono(x)
     x = x - np.mean(x, axis=-1, keepdims=True)
+    if opt["tune_cents"]:
+        x = resample(x, 2.0 ** (float(opt["tune_cents"]) / 1200.0))
     if opt["hp_hz"] > 0.0:
         x = high_pass(x, float(opt["hp_hz"]))
     a = np.abs(mono(x))

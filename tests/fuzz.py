@@ -28,6 +28,9 @@ os.environ["XDG_STATE_HOME"] = str(Path(_TMP_XDG.name) / "state")
 os.environ["XDG_CACHE_HOME"] = str(Path(_TMP_XDG.name) / "cache")
 # The sound cache follows XDG_CACHE_HOME unless this variable names another directory
 os.environ.pop("JUNGLEKIT_BANK_DIR", None)
+# The listening switches of junglekit/audio/tracks.py are the caller's business, not a test's
+for _switch in ("JUNGLEKIT_SAMPLES", "JUNGLEKIT_WRITTEN"):
+    os.environ.pop(_switch, None)
 
 import numpy as np
 

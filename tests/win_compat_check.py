@@ -25,6 +25,9 @@ if sys.platform == "win32":
     _OWN.update(APPDATA="config", LOCALAPPDATA="cache")
 for _name, _sub in _OWN.items():
     os.environ[_name] = os.path.join(_TMP.name, _sub)
+# The listening switches of junglekit/audio/tracks.py are the caller's business, not a test's
+for _switch in ("JUNGLEKIT_SAMPLES", "JUNGLEKIT_WRITTEN"):
+    os.environ.pop(_switch, None)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:

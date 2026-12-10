@@ -35,6 +35,9 @@ os.environ["XDG_CACHE_HOME"] = str(Path(_TMP.name) / "cache")
 _FRESH_BANK = not os.environ.get("JUNGLEKIT_BANK_DIR")
 if _FRESH_BANK:
     os.environ["JUNGLEKIT_BANK_DIR"] = str(Path(_TMP.name) / "bank")
+# The listening switches of junglekit/audio/tracks.py are the caller's business, not a test's
+for _switch in ("JUNGLEKIT_SAMPLES", "JUNGLEKIT_WRITTEN"):
+    os.environ.pop(_switch, None)
 
 import numpy as np
 
@@ -783,7 +786,11 @@ def test_code_keys() -> None:
     sounds = {"kit": ("kit:hit", {"kit": "a", "piece": "snare", "vel": 0.9}),
               "machine": ("machines:hit", {"machine": "808", "voice": "sd"}),
               "break": ("breakbeat:render", {"name": "a", "bpm": 166.0}),
-              "treated break": ("post:stretch", {"src": "breakbeat:render", "args": {"name": "a"}, "factor": 2.0})}
+              "treated break": ("post:stretch", {"src": "breakbeat:render", "args": {"name": "a"}, "factor": 2.0}),
+              "keys": ("keys:phrase", {"patch": "rhodes", "notes": [[0.0, 0.5, 60, 0.7]], "dur": 1.0}),
+              "sampled keys": ("sampkeys:phrase", {"patch": "wurli", "notes": [[0.0, 0.5, 60, 0.7]], "dur": 1.0,
+                                                   "pack": "0" * 32}),
+              "sampled hit": ("sampler:hit", {"id": "a.b.1.1", "sha": "0" * 32, "vel": 0.8})}
     memos = (bank_mod._SRC, bank_mod._CODE, bank_mod._NAMED)       # the bank reads each file once per process
     read = bank_mod._read
 
@@ -813,6 +820,13 @@ def test_code_keys() -> None:
     assert changed("core.py") == set(sounds), "an edit to core.py leaves a sound's key as it was"
     assert changed("breakbeat.py") == {"break", "treated break"}, "the keys do not follow breakbeat.py"
     assert "kit" in changed("kit.py") and "machine" in changed("machines.py")
+    # the recorded piano is a builder of its own beside the modelled keys, which do not know it: its file moves
+    # its own sounds only, the modelled keys' file moves both (a sampled phrase without its pack is the modelled
+    # one), and the loader's file moves every sound that can play a recording, the break with its recorded kit too
+    assert changed("sampkeys.py") == {"sampled keys"}, f"sampkeys.py moves the keys of {changed('sampkeys.py')}"
+    assert changed("keys.py") == {"keys", "sampled keys"}, f"keys.py moves the keys of {changed('keys.py')}"
+    assert changed("sampler.py") == {"sampled keys", "sampled hit", "break", "treated break"}, \
+        f"sampler.py moves the keys of {changed('sampler.py')}"
     planners = ("composer.py", "parts.py", "tracks.py", "motif.py", "render.py", "engine.py", "bank.py", "stylebook.py")
     for name in planners:
         assert not changed(name), f"an edit to {name} gives sounds new keys: {changed(name)}"
@@ -897,7 +911,9 @@ def test_code_keys() -> None:
         for memo in memos:
             memo.clear()
     _ok(f"code keys: a sound's key follows its builder's file and the files that one imports (also inside "
-        f"functions and through other modules), not {', '.join(planners)}; an edited instrument is built anew, "
+        f"functions and through other modules), not {', '.join(planners)}; sampkeys.py moves the sampled keys "
+        f"alone, keys.py those and the modelled keys, sampler.py every sound that can play a recording (sampled "
+        f"keys and hits, breaks); an edited instrument is built anew, "
         f"one replaced under a running program (older time stamp kept) or seen otherwise by a worker is not kept; "
         f"{len(keys) - 1} wrong imports.json leave the key as it is")
 
@@ -4491,7 +4507,7 @@ def test_rhodes_width() -> None:
     # the writers give chords and arpeggios a wider image than melodies.  The tine piano has no width macro of its
     # own (its stereo is the suitcase vibrato): a width that did not reach it left the rhodes chords near mono while
     # every other keys patch spread, and the sets where they lead stood at the narrow edge of the stereo range
-    tr = SimpleNamespace(style=SimpleNamespace(brightness=0.5), seed=7)
+    tr = SimpleNamespace(style=SimpleNamespace(brightness=0.5), seed=7, keys_pack="")     # the modelled tine piano
     ctx = SimpleNamespace(tr=tr, step_s=60.0 / 170.0 / 4.0, bar_s=4.0 * 60.0 / 170.0)
     chords = [(0, 6, [57, 60, 64, 67], 0.8), (8, 6, [55, 59, 62, 65], 0.75)]
 

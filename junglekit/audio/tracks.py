@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
 from dataclasses import dataclass, field
 
 from . import harmony as H
@@ -21,7 +22,7 @@ from . import motif as M
 from . import sampler
 from . import stylebook as SB
 from .core import rng_for
-from .styles import Mood, Style
+from .styles import STYLE_ORDER, Mood, Style
 
 # corpus stems, in the order of the 7-character section code
 CODE_STEMS = ("breaks", "kick", "bass", "pad", "keys", "perc", "atmos")
@@ -37,6 +38,23 @@ GENERATIVE = frozenset({"lead", "blocks", "figures", "bass"})
 P_WRITTEN = 0.15      # share of tracks that keep their hand-written hook as their first theme
 P_SAMPLED = 0.5       # share of tracks that play sampled percussion where a pack has the piece
 PACK_KINDS = ("shaker", "tambourine", "clap", "maracas")     # the pieces parts.py asks a pack for (new ones last)
+# the recorded drum kit the break drummer can play instead of the modelled one (breakbeat.render(kit=...)), and the
+# share of a style's tracks whose breaks, main and top, are played on it (a style that is not named: none)
+KIT_PACK = "vkit"
+P_KIT = {"atmospheric": 0.3, "liquid": 0.3, "jungle": 0.15}
+# share of the tracks with a tine piano that play it from the recorded electric piano, where its pack is there
+P_SAMPLED_KEYS = {"atmospheric": 0.35, "liquid": 0.5, "jungle": 0.4, "breakcore": 0.4, "phonk": 0.3, "drill": 0.2}
+
+# Two switches for listening, read from the environment once, here.  JUNGLEKIT_SAMPLES=0: no recording anywhere
+# (percussion, drum kit, electric piano); =1: a recording wherever a pack has one; anything else: the shares
+# above.  JUNGLEKIT_WRITTEN=1: the hand-written tables instead of the parts a track writes for itself.
+_SAMPLES = os.environ.get("JUNGLEKIT_SAMPLES", "").strip()
+if _SAMPLES in ("0", "1"):
+    P_SAMPLED = float(_SAMPLES)
+    P_KIT = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
+    P_SAMPLED_KEYS = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
+if os.environ.get("JUNGLEKIT_WRITTEN", "").strip() == "1":
+    GENERATIVE = frozenset()
 
 def level_of(e: float) -> int:
     """Section energy 0..1 -> level 0..4 of ``harmony.ENERGY_LAYERS`` (air, float, cruise, roll, peak)."""
@@ -298,6 +316,7 @@ class Track:
     theme_b: dict | None = None          # the second theme of a track that wrote its own: {"hook": cell, "answer": cell}
     blocks: dict = field(default_factory=dict)       # motif.plan: (section, 8-bar block) -> (label, scheme, last slot)
     perc_pack: dict = field(default_factory=dict)    # sampled percussion: kind -> entries of one pack ({}: modelled)
+    keys_pack: str = ""                  # sampkeys.digest of the recorded electric piano that plays the tine piano ("": modelled)
     _harm: dict = field(default_factory=dict)
     _ext: Sec | None = None
     _lead: Sec | None = None
@@ -572,6 +591,14 @@ def _catalog() -> dict:
         return {}
 
 
+def _kit_digest(pack: str) -> str:
+    """What a break request names the recorded kit ``pack`` by ("": no such pack, or one with a damaged file)."""
+    try:
+        return str(importlib.import_module(f"{__package__}.breakbeat").kit_digest(pack))
+    except Exception:
+        return ""
+
+
 # The style's taste picks the main break, and a set would play the few breaks it likes best over and over while
 # others wait for hours. A break that no track of the last _BREAK_MEMORY had for its main one weighs
 # _BREAK_UNHEARD times as much: in two hours a set plays all of them, and the style still leans the same way
@@ -702,6 +729,15 @@ def _generate(t: Track) -> None:
                 if by_name:
                     names = sorted(by_name)
                     t.perc_pack[kind] = by_name[names[int(r.integers(len(names)))]]
+    # the recorded electric piano: one coin per track that has the tine piano.  With no pack shipped nothing is
+    # drawn and every phrase is the modelled one, under the key it always had
+    if ("keys", "rhodes") in (t.comp, t.hook_inst, t.answer_inst):
+        try:
+            pack = str(importlib.import_module(f"{__package__}.sampkeys").digest("wurli"))
+        except Exception:
+            pack = ""
+        if pack and float(rng_for("keys.pack", t.seed, t.index).random()) < P_SAMPLED_KEYS.get(t.style.key, 0.0):
+            t.keys_pack = pack
 
 
 def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None = None,
@@ -896,6 +932,16 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     tops = [top for _i, (_m, top) in sorted(drums.items())][-_TOP_GAP:]
     t.brk = _pick_break(rng, style, mood, play, recent_breaks, unheard=[n for n in _catalog() if n not in heard])
     t.brk_top = _pick_break(rng, style, mood, play, recent_breaks, top=True, avoid=[t.brk["name"], *tops])
+    # the recorded kit: one coin per track, on a stream of its own, and the main and the top break share the kit.
+    # With no pack shipped, or one with a damaged file, nothing is drawn and both requests are the ones they
+    # always were, under the keys they always had
+    p_kit = P_KIT.get(style.key, 0.0)
+    if p_kit > 0.0:
+        sha = _kit_digest(KIT_PACK)
+        if sha and float(rng_for("kit", seed, index).random()) < p_kit:
+            t.brk.update(kit=KIT_PACK, kit_sha=sha)
+            if t.brk_top.get("name"):
+                t.brk_top.update(kit=KIT_PACK, kit_sha=sha)
     hist.setdefault("breaks", []).append(t.brk["name"])
     drums[index] = (t.brk["name"], t.brk_top["name"])
     hist["drums"] = drums

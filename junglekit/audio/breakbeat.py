@@ -4,7 +4,8 @@
 ``render`` plays one of the breaks in ``CATALOG`` for four bars at its native tempo, records it
 the way a late-60s / early-70s session was recorded, presses it on a record, samples the record
 and pitches it up by variable clock to the requested tempo, then runs the producer's EQ /
-compressor / clipper.  Every drum sound comes from ``kit.hit``; nothing here is a sample.
+compressor / clipper.  Every drum sound comes from ``kit.hit``; nothing here is a sample, unless the
+request names a recorded kit (``kit``, ``kit_sha``; see "A recorded kit" below).
 
 The drummer
     Each break is a two-bar groove (bars ``A`` and ``B``) written as 16-step rows per limb
@@ -135,6 +136,27 @@ The sampler and the producer
     (tight hats in a dead room: 19 / 32 dB); crescent_street has no cymbals at all, its top end
     between the hits is wire buzz and room.
 
+A recorded kit
+    ``render(kit="vkit", kit_sha=kit_digest("vkit"))`` lets the same drummer play the recordings of a sample pack
+    (``sampler``: the pack folder ``kit``) for the pieces the pack has; the other pieces, and everything after
+    the kit (studio, record, sampler, producer), are as above.  Without ``kit`` nothing of this runs.  Per stroke:
+    the entries of the pack whose ``kind`` is the piece (``kick``, ``snare``, ``sidestick``, ``hat_closed``,
+    ``hat_half``, ``hat_open``, ``hat_pedal``, ``ride``, ``ride_bell``, ``crash``, ``tom_hi``, ``tom_lo``), of
+    those the velocity layer (``vel``) nearest the stroke, of that layer the next recording in turn (``rr``
+    order, counted per piece and layer through the performance, starting at ``take``).  Level as ``kit.hit``
+    sets it: peak -3 dBFS + 30 log10(vel) + the entry's ``gain_db``.  Tuning: an entry whose ``art`` is ``f``
+    and a number (the fundamental of the recorded drum in Hz, ``f084``) is resampled so that this fundamental
+    lands where the modelled drum of the break's kit has its own (its f0 with the groove's ``tune`` and the
+    session's detune; at most an octave either way).  Damping: where the modelled piece follows ``damp``
+    (``_REC_DECAY``: kick, toms, closed and sizzling hats) and the recording rings longer than the modelled
+    piece does at that ``damp`` and velocity, it gets the missing decay as an exponential from its peak on.
+    What a recording cannot follow: the hand (``var``), the stroke's own redraw, a snare's damping, the
+    session's detune of the cymbals.  ``kit_sha`` is a digest over the pack's entries (ids, file hashes,
+    layers, trims): the bank fingerprints code and not data, so other files under the same names are other
+    sounds, and a request whose digest is not the one of the files on disk, or whose pack is missing or cannot
+    be read, is played by the modelled kit.  Such a break carries ``"stand_in": True`` (no other break has the
+    field), and the bank does not keep it on disk: the next process that asks finds the files or builds anew.
+
 Geometry
     The audio is 4 bars at ``bpm`` (round(960 / bpm * 48000) samples) plus 0.25 s of ring-out
     that fades to zero.  The first hit is at sample ``pre`` (96).  ``starts[k]`` is ``pre``
@@ -155,6 +177,7 @@ CPU
 """
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -1276,6 +1299,121 @@ def _hit_gate(x: np.ndarray) -> np.ndarray:
 
 
 # ----------------------------------------------------------------------------------------------
+# a recorded kit
+# ----------------------------------------------------------------------------------------------
+
+_REC_PEAK_DB = -3.0           # peak of a recorded stroke at vel 1 and gain_db 0, as kit.hit has it
+_REC_TUNE = (0.5, 2.0)        # a recorded drum is resampled by no more than this to reach the modelled drum's pitch
+# How long the modelled piece takes to fall by 20 dB from its loudest 5 ms: a * exp(-b * damp) * vel ** c seconds
+# (a, b, c), measured on kit.hit over the four kits (within 6-18 %).  A recording that rings longer than that is
+# damped down to it; the pieces that are not here ring as they were recorded.
+_REC_DECAY = {"kick": (0.340, 2.01, 0.0), "tom_hi": (0.187, 1.01, 0.0), "tom_lo": (0.340, 1.42, 0.0),
+              "hat_closed": (0.049, 1.38, 0.50), "hat_half": (0.235, 1.34, 0.36)}
+
+
+def _rec_entries(pack) -> list:
+    """The entries of the sample pack ``pack`` that stand for a piece of the kit, sorted by id; none when one
+    of the pack's sets is damaged (``sampler.damaged``): a kit plays whole or not at all."""
+    if not isinstance(pack, str) or not pack:
+        return []
+    from . import sampler                  # (lazy, as the kit is)
+
+    found = sampler.manifest()
+    if any(name == pack or name.startswith(pack + ".") for name in getattr(sampler, "damaged", dict)()):
+        return []
+    return [found[i] for i in sorted(found) if i.startswith(pack + ".") and found[i]["kind"] in _BUS_OF]
+
+
+def _rec_digest(entries: list) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    for e in entries:
+        h.update(f"{e['id']}|{e['sha']}|{e['kind']}|{e['art']}|{e['vel']!r}|{e['rr']}|{e['gain_db']!r}\n".encode())
+    return h.hexdigest()
+
+
+def kit_digest(pack: str = "") -> str:
+    """What a request names the recorded kit ``pack`` by (``render(kit=pack, kit_sha=kit_digest(pack))``): a
+    digest over its entries as they are in the pack's index now.  "" when there is no such pack, when none of its
+    entries is a piece of the kit, or when a file of it is damaged: then there is nothing to ask for."""
+    try:
+        entries = _rec_entries(pack)
+        return _rec_digest(entries) if entries else ""
+    except Exception:                       # noqa: BLE001 - a broken pack is no pack
+        return ""
+
+
+def _rec_d20(x: np.ndarray) -> float:
+    """Seconds from the loudest 5 ms of ``x`` to the last moment its level is within 20 dB of them."""
+    w = int(0.005 * SR)
+    c = np.cumsum(np.concatenate([np.zeros(w), x * x, np.zeros(w)]))
+    e = c[w:] - c[:-w]
+    i = int(np.argmax(e))
+    return max(1, int(np.nonzero(e[i:] >= 0.01 * e[i])[0][-1])) / SR
+
+
+def _rec_kit(pack, sha) -> dict | None:
+    """The recorded kit that a request names: piece -> velocity layers ``[(vel, [recording, ...]), ...]``, each
+    recording a dict with its audio (mono, peak 1), its gain at vel 1 and the fundamental its ``art`` gives (0:
+    none).  None, which is the modelled kit, for no pack, for a digest that is not the one of the pack on disk,
+    and for a pack of which one file cannot be read or is not the file its entry names."""
+    if not pack or not isinstance(sha, str) or not sha:
+        return None
+    try:
+        from . import sampler
+
+        entries = _rec_entries(pack)
+        if not entries or _rec_digest(entries) != sha:
+            return None
+        out: dict = {}
+        for e in sorted(entries, key=lambda e: (e["kind"], e["vel"], e["rr"], e["id"])):
+            x = np.asarray(sampler.audio(e["id"], e["sha"]), dtype=np.float64)
+            if x.ndim > 1:
+                x = x.mean(axis=0)
+            pk = float(np.max(np.abs(x))) if x.size >= 64 else 0.0
+            if not math.isfinite(pk) or pk <= 1e-9:
+                return None
+            art = e["art"]
+            f0 = float(art[1:]) if len(art) > 1 and art[0] == "f" and art[1:].isdigit() else 0.0
+            layers = out.setdefault(e["kind"], [])
+            if not layers or layers[-1][0] != e["vel"]:
+                layers.append((e["vel"], []))
+            layers[-1][1].append({"x": x / pk, "gain": core.db2lin(_REC_PEAK_DB + e["gain_db"]), "f0": f0})
+        return out
+    except Exception:                       # noqa: BLE001 - whatever is wrong with a pack: the modelled kit plays
+        return None
+
+
+def _rec_hit(layers: list, turn: dict, first: int, vel: float, f_drum: float, decay) -> np.ndarray:
+    """One stroke on a recorded piece -> mono float64, onset at sample 0.
+
+    layers  the piece's velocity layers (``_rec_kit``); the one nearest ``vel`` plays, its recordings in turn
+    turn    how many strokes each layer of this piece has played in this performance (counted here)
+    first   the recording a layer starts its turns with (the take: another take, another order)
+    f_drum  Hz the modelled drum is tuned to (0: the piece has no pitch to follow)
+    decay   (a, b * damp, c) of ``_REC_DECAY`` for this stroke's damping, None: as recorded"""
+    vel = max(vel, 1e-3)
+    lv, pool = min(layers, key=lambda layer: abs(math.log(layer[0] / vel)))
+    k = turn.get(lv, first)
+    turn[lv] = k + 1
+    r = pool[k % len(pool)]
+    if "y" not in r:                        # the recording at this break's tuning, once per render
+        y = r["x"]
+        if r["f0"] > 0.0 and f_drum > 0.0:
+            ratio = min(_REC_TUNE[1], max(_REC_TUNE[0], f_drum / r["f0"]))
+            if abs(ratio - 1.0) > 1e-3:
+                y = core.resample(y, ratio)
+                y = y / (float(np.max(np.abs(y))) + 1e-12)
+        r["y"], r["d20"], r["top"] = y, _rec_d20(y), int(np.argmax(np.abs(y)))
+    x = r["y"] * (r["gain"] * vel ** 1.5)
+    if decay is not None:
+        want = decay[0] * math.exp(-decay[1]) * vel ** decay[2]
+        if 0.0 < want < r["d20"]:           # 20 dB in ``want`` seconds instead of in d20: the rest from the peak on
+            t = np.maximum(np.arange(len(x)) - r["top"], 0) / SR
+            x *= np.exp(-math.log(10.0) * (1.0 / want - 1.0 / r["d20"]) * t)
+    return x
+
+
+# ----------------------------------------------------------------------------------------------
 # render
 # ----------------------------------------------------------------------------------------------
 
@@ -1314,7 +1452,7 @@ def _geometry(bpm: float, native: float, n_loop: int) -> tuple:
 
 
 def render(name: str = "", bpm: float = 168.0, seed: int = 0, take: int = 0, color: str = "s950",
-           crush: float = 0.5, room: float = 0.5) -> dict:
+           crush: float = 0.5, room: float = 0.5, kit: str = "", kit_sha: str = "") -> dict:
     """Perform, record, sample and pitch up one break; see the module docstring and the contract.
 
     ``name``: a ``CATALOG`` key ("" = pick by ``seed``, unknown = the first break).  ``bpm`` is clamped
@@ -1322,12 +1460,15 @@ def render(name: str = "", bpm: float = 168.0, seed: int = 0, take: int = 0, col
     varies the kit and the session (tuning within +-0.1 semitone, microphone distances, room, record
     noise), ``take`` the performance.  ``color``: sampler model of ``fx.SAMPLER_MODELS``.  ``crush``
     0..1: how hard the producer's EQ / compressor / clipper are driven.  ``room`` 0..1: dead booth ..
-    live room with the room microphones up.
+    live room with the room microphones up.  ``kit`` and ``kit_sha``: a recorded kit (a sample pack and the
+    digest ``kit_digest(kit)`` of its files) for the drummer to play instead of the modelled one; a request without
+    them is the request it always was, and one whose pack is not there, or is not the one the digest names, is
+    played by the modelled kit.
     """
-    return _render(name, bpm, seed, take, color, crush, room)[0]
+    return _render(name, bpm, seed, take, color, crush, room, kit, kit_sha)[0]
 
 
-def _render(name, bpm, seed, take, color, crush, room):
+def _render(name, bpm, seed, take, color, crush, room, kit="", kit_sha=""):
     """``render`` plus a dict of internals for the test scripts (strokes, clip amount, ...)."""
     from . import kit as _kit              # the drums (lazy: keeps this module's import light)
 
@@ -1379,13 +1520,25 @@ def _render(name, bpm, seed, take, color, crush, room):
         else:
             own_damp[id(h)] = min(1.0, max(0.0, 0.5 - 0.6 * foot))
     plan = _pool(hits)
+    rec = _rec_kit(kit, kit_sha) if kit else None         # a recorded kit, or None: every stroke is kit.hit
+    turns: dict = {}
     for h in hits:
         if plan.get(id(h), h) is not h:
             continue
-        x = np.asarray(_kit.hit(kit=kname, piece=h.piece, vel=round(h.vel, 4), var=h.var, seed=seed,
-                                tune=float(tune.get(h.piece, 0.0)) + detune[h.piece],
-                                damp=own_damp.get(id(h), damp.get(h.piece))),
-                       dtype=np.float64)
+        if rec is not None and h.piece in rec:
+            drum = _kit.KITS[kname if kname in _kit.KITS else "funk"]
+            semis = float(tune.get(h.piece, 0.0)) + detune[h.piece]
+            f_drum = float(drum["tuning"].get(h.piece, 0.0)) * 2.0 ** (semis / 12.0)
+            law, dmp = _REC_DECAY.get(h.piece), own_damp.get(id(h), damp.get(h.piece))
+            if law is not None and dmp is None and isinstance(drum.get(h.piece), dict):
+                dmp = drum[h.piece].get("damp")             # the kit's own, as kit.hit takes it
+            x = _rec_hit(rec[h.piece], turns.setdefault(h.piece, {}), take, round(h.vel, 4), f_drum,
+                         None if law is None or dmp is None else (law[0], law[1] * float(dmp), law[2]))
+        else:
+            x = np.asarray(_kit.hit(kit=kname, piece=h.piece, vel=round(h.vel, 4), var=h.var, seed=seed,
+                                    tune=float(tune.get(h.piece, 0.0)) + detune[h.piece],
+                                    damp=own_damp.get(id(h), damp.get(h.piece))),
+                           dtype=np.float64)
         if x.ndim > 1:
             x = x.mean(axis=0)
         if len(x) > n_loop:
@@ -1605,7 +1758,11 @@ def _render(name, bpm, seed, take, color, crush, room):
     }
     info = {"hits": hits, "clip_db": top, "lift_db": lift, "lufs_first": lk0, "gr_max": gr_max, "onset": onset,
             "t16": t16, "rendered": sum(1 for h in hits if plan.get(id(h), h) is h), "color": color,
-            "room_draw": draw, "air_db": max(0.0, air)}
+            "room_draw": draw, "air_db": max(0.0, air), "kit": kit if rec is not None else ""}
+    if kit and rec is None:
+        # the request names a recorded kit that could not be had: this is the modelled break, and it says so, so
+        # that the bank does not keep it on disk under a key that names the recordings (bank._obtain)
+        res["stand_in"] = True
     return res, info
 
 

@@ -1,0 +1,29 @@
+{
+ "version": 1,
+ "pack": "wurli",
+ "title": "Greg Sullivan's E-Pianos: Wurlitzer EP200 Electric Piano v1.1 (16-May-1999)",
+ "credits": [
+  "Greg Sullivan's E-Pianos",
+  "This repository contains 3 piano instruments made by Greg Sullivan (http://www.sullivang.net/), with the author permission with the request for attribution.",
+  "Wurlitzer EP200 Electric Piano v1.1 (16-May-1999)",
+  "Mapped by kinwie using sfz format v2 with ARIA extensions in flac format, plus some required fixes listed on the author webpage.",
+  "This work is licensed under a Creative Commons Attribution 3.0 Unported License (http://creativecommons.org/licenses/by/3.0/).",
+  "(Changed for this package: 14 of the 42 recordings of the Wurlitzer are used, the layers the source calls mp and f; each is retuned by the few cents that curation.json lists, high-passed under the note against mains hum, cut to 0.67 to 1.85 seconds and faded out.)"
+ ],
+ "samples": [
+  {"id": "wurli.n051.1.1", "file": "n051_1_1.wav", "sha": "72dac536d43ca72e29b1fd49fb09effc", "pack": "wurli", "kind": "epiano", "art": "n051", "vel": 0.55, "rr": 1, "gain_db": -5.7, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/eb3mp.flac"},
+  {"id": "wurli.n052.2.1", "file": "n052_2_1.wav", "sha": "1a9852888cf1c79aeb208b9bd1d66f1d", "pack": "wurli", "kind": "epiano", "art": "n052", "vel": 0.8, "rr": 1, "gain_db": 0.0, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/e3f.flac"},
+  {"id": "wurli.n056.1.1", "file": "n056_1_1.wav", "sha": "fdd7da63da194fbcfd17be5b5b09e8ef", "pack": "wurli", "kind": "epiano", "art": "n056", "vel": 0.55, "rr": 1, "gain_db": -5.9, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/ab3mp.flac"},
+  {"id": "wurli.n056.2.1", "file": "n056_2_1.wav", "sha": "965f1d704bb6631ce0ddea5a16a43f76", "pack": "wurli", "kind": "epiano", "art": "n056", "vel": 0.8, "rr": 1, "gain_db": -0.9, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/ab3f.flac"},
+  {"id": "wurli.n061.1.1", "file": "n061_1_1.wav", "sha": "14b695268000f0af1ac512156a91399c", "pack": "wurli", "kind": "epiano", "art": "n061", "vel": 0.55, "rr": 1, "gain_db": -6.5, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db4mp.flac"},
+  {"id": "wurli.n061.2.1", "file": "n061_2_1.wav", "sha": "f67900f7009a39c6f92d215b5e290ec6", "pack": "wurli", "kind": "epiano", "art": "n061", "vel": 0.8, "rr": 1, "gain_db": -0.3, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db4f.flac"},
+  {"id": "wurli.n066.1.1", "file": "n066_1_1.wav", "sha": "0dc04151f63d5fc93e736eabf20619f5", "pack": "wurli", "kind": "epiano", "art": "n066", "vel": 0.55, "rr": 1, "gain_db": -7.0, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/gb4mp.flac"},
+  {"id": "wurli.n068.2.1", "file": "n068_2_1.wav", "sha": "92c25022a05b47fea0d08957a53178f6", "pack": "wurli", "kind": "epiano", "art": "n068", "vel": 0.8, "rr": 1, "gain_db": -2.2, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/ab4f.flac"},
+  {"id": "wurli.n073.1.1", "file": "n073_1_1.wav", "sha": "5c421d27ae11ea6bc6cefe0a23d68b1c", "pack": "wurli", "kind": "epiano", "art": "n073", "vel": 0.55, "rr": 1, "gain_db": -8.2, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db5mp.flac"},
+  {"id": "wurli.n073.2.1", "file": "n073_2_1.wav", "sha": "bacd31fd05b2550985fbd16ae3b55534", "pack": "wurli", "kind": "epiano", "art": "n073", "vel": 0.8, "rr": 1, "gain_db": -3.0, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db5f.flac"},
+  {"id": "wurli.n079.1.1", "file": "n079_1_1.wav", "sha": "9f0327f015d15ebda34858da07802bf8", "pack": "wurli", "kind": "epiano", "art": "n079", "vel": 0.55, "rr": 1, "gain_db": -7.3, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/g5mp.flac"},
+  {"id": "wurli.n079.2.1", "file": "n079_2_1.wav", "sha": "6144e9205f0d5eedc40381a1581b0693", "pack": "wurli", "kind": "epiano", "art": "n079", "vel": 0.8, "rr": 1, "gain_db": -3.3, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/g5f.flac"},
+  {"id": "wurli.n085.1.1", "file": "n085_1_1.wav", "sha": "961432bd91b25905415a46172183ae6b", "pack": "wurli", "kind": "epiano", "art": "n085", "vel": 0.55, "rr": 1, "gain_db": -8.3, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db6mp.flac"},
+  {"id": "wurli.n085.2.1", "file": "n085_2_1.wav", "sha": "e9e76d5f4e4112f24c244e02428e041c", "pack": "wurli", "kind": "epiano", "art": "n085", "vel": 0.8, "rr": 1, "gain_db": -2.4, "license": "CC-BY-3.0", "author": "Greg Sullivan", "source": "https://github.com/sfzinstruments/GregSullivan.E-Pianos", "origin": "Wurlitzer EP200/Samples/db6f.flac"}
+ ]
+}
