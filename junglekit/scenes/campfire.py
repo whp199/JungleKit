@@ -50,7 +50,6 @@ from ._gfx3d import (
     draw_capsule_3d,
     draw_ellipsoid_3d,
     draw_line_3d,
-    draw_volumetric_beam_3d,
     normalize3,
     rasterize_triangles,
     tonemap_soft,
@@ -66,6 +65,8 @@ from ._characters import (
 )
 from .campfire_props import (
     CraftStation,
+    SplatCollector,
+    StaticCampProps,
     TeaCorner,
     build_landed_arks,
     draw_sparkler_in_hand,
@@ -78,29 +79,29 @@ from .campfire_props import (
 # -----------------------------------------------------------------------------
 _LOOKS = {
     "lakeside": {
-        "zenith": np.array([0.007, 0.015, 0.050], F32),
-        "horizon": np.array([0.048, 0.078, 0.148], F32),
-        "milky": np.array([0.034, 0.046, 0.092], F32),
-        "moon_col": np.array([0.98, 0.95, 0.86], F32),
-        "moon_halo": np.array([0.64, 0.78, 1.00], F32),
+        "zenith": np.array([0.008, 0.017, 0.058], F32),
+        "horizon": np.array([0.064, 0.095, 0.178], F32),
+        "milky": np.array([0.052, 0.068, 0.130], F32),
+        "moon_col": np.array([0.99, 0.96, 0.87], F32),
+        "moon_halo": np.array([0.66, 0.80, 1.00], F32),
         "moon_dir": normalize3((0.12, 0.162, -0.979)),
-        "moon_radius": 0.068,
-        "moon_sun": normalize3((-0.24, 0.14, 0.96)),  # near-full gibbous
-        "cloud_col": np.array([0.11, 0.16, 0.27], F32),
-        "cloud_amt": 0.65,
-        "far_ridge": np.array([0.016, 0.028, 0.064], F32),
-        "near_ridge": np.array([0.011, 0.022, 0.042], F32),
-        "water_deep": np.array([0.006, 0.018, 0.044], F32),
-        "ground_outer": np.array([0.048, 0.095, 0.056], F32),
-        "ground_inner": np.array([0.148, 0.106, 0.070], F32),
-        "fog_col": np.array([0.024, 0.042, 0.086], F32),
-        "fog_density": 0.011,
-        "moon_light": np.array([0.36, 0.46, 0.76], F32),
-        "amb_sky": np.array([0.088, 0.128, 0.235], F32),
-        "amb_gnd": np.array([0.045, 0.038, 0.055], F32),
-        "tent_col": np.array([0.26, 0.45, 0.48], F32),
-        "tent_trim": np.array([0.82, 0.60, 0.30], F32),
-        "firefly_col": np.array([0.86, 1.00, 0.36], F32),
+        "moon_radius": 0.069,
+        "moon_sun": normalize3((-0.22, 0.14, 0.96)),  # near-full gibbous
+        "cloud_col": np.array([0.13, 0.19, 0.31], F32),
+        "cloud_amt": 0.68,
+        "far_ridge": np.array([0.017, 0.030, 0.068], F32),
+        "near_ridge": np.array([0.012, 0.024, 0.046], F32),
+        "water_deep": np.array([0.006, 0.019, 0.048], F32),
+        "ground_outer": np.array([0.052, 0.104, 0.062], F32),
+        "ground_inner": np.array([0.168, 0.116, 0.074], F32),
+        "fog_col": np.array([0.026, 0.045, 0.092], F32),
+        "fog_density": 0.010,
+        "moon_light": np.array([0.38, 0.48, 0.78], F32),
+        "amb_sky": np.array([0.094, 0.136, 0.248], F32),
+        "amb_gnd": np.array([0.052, 0.042, 0.058], F32),
+        "tent_col": np.array([0.26, 0.47, 0.50], F32),
+        "tent_trim": np.array([0.86, 0.62, 0.32], F32),
+        "firefly_col": np.array([0.88, 1.00, 0.38], F32),
         "firefly_n": 64,
         "has_lake": True,
         "has_ocean": False,
@@ -108,34 +109,34 @@ _LOOKS = {
         "has_palms": False,
         "gemma_outfit": "sailor",
         "neon_outfit": "street",
-        "fire_scale": 1.00,
-        "star_boost": 1.45,
-        "meteor_rate": 0.24,
+        "fire_scale": 1.02,
+        "star_boost": 1.55,
+        "meteor_rate": 0.28,
     },
     "pine_meadow": {
-        "zenith": np.array([0.004, 0.008, 0.036], F32),
-        "horizon": np.array([0.034, 0.056, 0.128], F32),
-        "milky": np.array([0.092, 0.102, 0.205], F32),
-        "moon_col": np.array([0.97, 0.96, 0.90], F32),
-        "moon_halo": np.array([0.58, 0.74, 1.00], F32),
+        "zenith": np.array([0.005, 0.010, 0.044], F32),
+        "horizon": np.array([0.044, 0.068, 0.152], F32),
+        "milky": np.array([0.118, 0.130, 0.245], F32),
+        "moon_col": np.array([0.98, 0.96, 0.90], F32),
+        "moon_halo": np.array([0.60, 0.76, 1.00], F32),
         "moon_dir": normalize3((-0.14, 0.186, -0.972)),
-        "moon_radius": 0.062,
-        "moon_sun": normalize3((0.36, 0.16, 0.92)),   # luminous waxing gibbous
-        "cloud_col": np.array([0.09, 0.13, 0.25], F32),
-        "cloud_amt": 0.38,
-        "far_ridge": np.array([0.017, 0.028, 0.068], F32),
-        "near_ridge": np.array([0.010, 0.020, 0.038], F32),
-        "water_deep": np.array([0.006, 0.012, 0.030], F32),
-        "ground_outer": np.array([0.044, 0.094, 0.060], F32),
-        "ground_inner": np.array([0.138, 0.100, 0.066], F32),
-        "fog_col": np.array([0.022, 0.038, 0.084], F32),
-        "fog_density": 0.010,
-        "moon_light": np.array([0.34, 0.44, 0.80], F32),
-        "amb_sky": np.array([0.082, 0.118, 0.245], F32),
-        "amb_gnd": np.array([0.042, 0.036, 0.058], F32),
-        "tent_col": np.array([0.50, 0.36, 0.22], F32),
-        "tent_trim": np.array([0.88, 0.64, 0.30], F32),
-        "firefly_col": np.array([0.78, 1.00, 0.42], F32),
+        "moon_radius": 0.064,
+        "moon_sun": normalize3((0.34, 0.16, 0.92)),   # luminous waxing gibbous
+        "cloud_col": np.array([0.11, 0.16, 0.29], F32),
+        "cloud_amt": 0.42,
+        "far_ridge": np.array([0.019, 0.032, 0.074], F32),
+        "near_ridge": np.array([0.011, 0.022, 0.042], F32),
+        "water_deep": np.array([0.007, 0.015, 0.038], F32),
+        "ground_outer": np.array([0.048, 0.104, 0.066], F32),
+        "ground_inner": np.array([0.156, 0.110, 0.070], F32),
+        "fog_col": np.array([0.024, 0.041, 0.090], F32),
+        "fog_density": 0.009,
+        "moon_light": np.array([0.36, 0.46, 0.82], F32),
+        "amb_sky": np.array([0.088, 0.126, 0.258], F32),
+        "amb_gnd": np.array([0.048, 0.040, 0.060], F32),
+        "tent_col": np.array([0.52, 0.37, 0.23], F32),
+        "tent_trim": np.array([0.90, 0.66, 0.32], F32),
+        "firefly_col": np.array([0.80, 1.00, 0.44], F32),
         "firefly_n": 92,
         "has_lake": False,
         "has_ocean": False,
@@ -143,44 +144,44 @@ _LOOKS = {
         "has_palms": False,
         "gemma_outfit": "campfire",
         "neon_outfit": "campfire",
-        "fire_scale": 1.04,
-        "star_boost": 1.85,
-        "meteor_rate": 0.56,
+        "fire_scale": 1.06,
+        "star_boost": 1.95,
+        "meteor_rate": 0.60,
     },
     "beach_bonfire": {
-        "zenith": np.array([0.006, 0.019, 0.056], F32),
-        "horizon": np.array([0.052, 0.102, 0.168], F32),
-        "milky": np.array([0.030, 0.050, 0.092], F32),
-        "moon_col": np.array([1.00, 0.96, 0.84], F32),
-        "moon_halo": np.array([0.66, 0.82, 1.00], F32),
-        "moon_dir": normalize3((0.10, 0.160, -0.982)),
-        "moon_radius": 0.070,
+        "zenith": np.array([0.008, 0.022, 0.064], F32),
+        "horizon": np.array([0.076, 0.116, 0.194], F32),
+        "milky": np.array([0.044, 0.066, 0.122], F32),
+        "moon_col": np.array([1.00, 0.96, 0.85], F32),
+        "moon_halo": np.array([0.68, 0.84, 1.00], F32),
+        "moon_dir": normalize3((0.10, 0.162, -0.982)),
+        "moon_radius": 0.071,
         "moon_sun": normalize3((-0.12, 0.08, 0.99)),  # glowing full moon
-        "cloud_col": np.array([0.12, 0.18, 0.29], F32),
-        "cloud_amt": 0.52,
-        "far_ridge": np.array([0.014, 0.028, 0.058], F32),
-        "near_ridge": np.array([0.010, 0.022, 0.044], F32),
-        "water_deep": np.array([0.006, 0.022, 0.050], F32),
-        "ground_outer": np.array([0.215, 0.186, 0.148], F32),
-        "ground_inner": np.array([0.270, 0.215, 0.152], F32),
-        "fog_col": np.array([0.028, 0.054, 0.098], F32),
-        "fog_density": 0.009,
-        "moon_light": np.array([0.40, 0.50, 0.76], F32),
-        "amb_sky": np.array([0.098, 0.150, 0.245], F32),
-        "amb_gnd": np.array([0.070, 0.056, 0.060], F32),
+        "cloud_col": np.array([0.14, 0.21, 0.33], F32),
+        "cloud_amt": 0.56,
+        "far_ridge": np.array([0.015, 0.030, 0.062], F32),
+        "near_ridge": np.array([0.011, 0.024, 0.048], F32),
+        "water_deep": np.array([0.006, 0.024, 0.056], F32),
+        "ground_outer": np.array([0.232, 0.196, 0.154], F32),
+        "ground_inner": np.array([0.295, 0.228, 0.158], F32),
+        "fog_col": np.array([0.030, 0.058, 0.106], F32),
+        "fog_density": 0.008,
+        "moon_light": np.array([0.42, 0.52, 0.78], F32),
+        "amb_sky": np.array([0.104, 0.158, 0.258], F32),
+        "amb_gnd": np.array([0.076, 0.060, 0.062], F32),
         "tent_col": np.array([0.22, 0.52, 0.62], F32),
         "tent_trim": np.array([0.96, 0.68, 0.34], F32),
-        "firefly_col": np.array([1.00, 0.84, 0.38], F32),
-        "firefly_n": 44,
+        "firefly_col": np.array([1.00, 0.86, 0.40], F32),
+        "firefly_n": 48,
         "has_lake": False,
         "has_ocean": True,
         "has_tent": False,
         "has_palms": True,
         "gemma_outfit": "sailor",
         "neon_outfit": "street",
-        "fire_scale": 1.15,
-        "star_boost": 1.35,
-        "meteor_rate": 0.30,
+        "fire_scale": 1.16,
+        "star_boost": 1.45,
+        "meteor_rate": 0.34,
     },
 }
 
@@ -205,9 +206,107 @@ _PARTY_MODES = (
     "moonlit_swim",
 )
 
+# Precomputed RGB / math constants (zero per-frame array allocations!)
+_EARTHSHINE = np.array([0.022, 0.036, 0.072], F32)
+_MOON_WATER_TINT = np.array([0.84, 0.91, 1.00], F32)
+_ARK_WATER_COL = (
+    np.array([0.24, 0.90, 0.60], F32) * F32(0.74)
+    + np.array([0.98, 0.74, 0.32], F32) * F32(0.26)
+).astype(F32)
+_EMBER_BED_COL = np.array([1.18, 0.38, 0.06], F32)
+_TENT_SPILL_COL = np.array([1.00, 0.60, 0.22], F32)
+_TIKI_SPILL_COL = np.array([1.00, 0.56, 0.18], F32)
+_TIKI_OUTER_COL = np.array([1.00, 0.44, 0.08], F32)
+_TIKI_CORE_COL = np.array([1.00, 0.94, 0.68], F32)
+_TENT_DOOR_GLOW = np.array([0.92, 0.52, 0.16], F32)
+_WIRE_COL = np.array([0.08, 0.10, 0.14], F32)
+_HANDLE_COL = np.array([0.62, 0.68, 0.76], F32)
+_SPKR_CONE_COL = np.array([0.06, 0.07, 0.11], F32)
+_STICK_WOOD_COL = np.array([0.48, 0.34, 0.19], F32)
+_MALLOW_RAW = np.array([1.00, 0.97, 0.90], F32)
+_MALLOW_GOLD = np.array([0.96, 0.72, 0.38], F32)
+_MALLOW_CARAMEL = np.array([0.74, 0.44, 0.18], F32)
+_MALLOW_EM = np.array([0.24, 0.15, 0.06], F32)
+_GLOW_WHITE = np.array([0.95, 0.98, 1.00], F32)
+_METEOR_COL = np.array([0.92, 0.96, 1.00], F32)
+_FIRE_HALO_COL = np.array([1.00, 0.46, 0.09], F32)
+_FLAME_CORE_C = np.array([1.30, 1.14, 0.80], F32)
+_FLAME_MID_C = np.array([1.18, 0.56, 0.11], F32)
+_FLAME_TIP_C = np.array([0.98, 0.21, 0.03], F32)
+_FLAME_BLUE_C = np.array([0.26, 0.42, 1.00], F32)
+_SMOKE_WARM_C = np.array([0.48, 0.29, 0.16], F32)
+_SPARK_HOT_C = np.array([1.22, 1.00, 0.58], F32)
+_SPARK_MID_C = np.array([1.12, 0.46, 0.08], F32)
+_SPARK_COOL_C = np.array([0.82, 0.16, 0.03], F32)
+_FF_CORE_TINT = np.array([0.45, 0.45, 0.32], F32)
+_BULB_PAL = np.array(
+    [
+        [1.00, 0.84, 0.44],
+        [1.00, 0.68, 0.32],
+        [1.00, 0.92, 0.66],
+        [1.00, 0.60, 0.54],
+        [0.58, 0.94, 1.00],
+    ],
+    F32,
+)
+
+# Precomputed vectorized campfire flame tongue templates (7 sculptural tongues x 7 vertical nodes = 49!)
+_TONGUE_SPECS = np.array(
+    [
+        [ 0.00,  0.00, 1.08, 0.36, 0.0, 1.00],
+        [-0.19,  0.08, 0.88, 0.26, 1.1, 0.86],
+        [ 0.20,  0.07, 0.90, 0.26, 2.4, 0.86],
+        [-0.13, -0.16, 0.84, 0.25, 3.7, 0.78],
+        [ 0.15, -0.15, 0.86, 0.25, 4.9, 0.78],
+        [-0.27, -0.02, 0.66, 0.21, 0.6, 0.66],
+        [ 0.27,  0.01, 0.68, 0.21, 3.1, 0.66],
+    ],
+    F32,
+)
+_FLAME_NSEG = 7
+_FL_U = np.tile(np.linspace(0.0, 1.0, _FLAME_NSEG, dtype=F32), len(_TONGUE_SPECS))
+_FL_BX = np.repeat(_TONGUE_SPECS[:, 0], _FLAME_NSEG)
+_FL_BZ = np.repeat(_TONGUE_SPECS[:, 1], _FLAME_NSEG)
+_FL_HMUL = np.repeat(_TONGUE_SPECS[:, 2], _FLAME_NSEG)
+_FL_RBASE = np.repeat(_TONGUE_SPECS[:, 3], _FLAME_NSEG)
+_FL_PH = np.repeat(_TONGUE_SPECS[:, 4], _FLAME_NSEG)
+_FL_HOT = np.repeat(_TONGUE_SPECS[:, 5], _FLAME_NSEG)
+_FL_INWARD = (F32(1.0) - F32(0.55) * _FL_U).astype(F32)
+_FL_PROF = (np.sin(F32(math.pi) * np.power(_FL_U, F32(0.72))) * F32(0.86) + F32(0.24) * (F32(1.0) - _FL_U)).astype(F32)
+_FL_RAD_BASE = np.maximum(F32(0.055), _FL_RBASE * _FL_PROF).astype(F32)
+
+# Precompute base flame color LUT per node (hot cream core -> golden amber -> deep crimson tips + blue base!)
+def _build_flame_colors() -> np.ndarray:
+    n = len(_FL_U)
+    cols = np.empty((n, 3), F32)
+    for idx in range(n):
+        u = float(_FL_U[idx])
+        hot = float(_FL_HOT[idx])
+        if u < 0.09 and hot > 0.8:
+            c = _FLAME_MID_C * F32(0.68) + _FLAME_BLUE_C * F32(0.42)
+        elif u < 0.40:
+            w_core = (1.0 - u / 0.40) * hot
+            c = _FLAME_MID_C * F32(1.0 - w_core) + _FLAME_CORE_C * F32(w_core)
+        else:
+            w_tip = min(1.0, (u - 0.40) / 0.60)
+            c = _FLAME_MID_C * F32(1.0 - w_tip) + _FLAME_TIP_C * F32(w_tip)
+        gain = (1.0 - 0.42 * (u ** 1.55)) * (0.86 + 0.26 * hot)
+        cols[idx] = c * F32(gain)
+    return cols
+
+
+_FL_BASE_COL = _build_flame_colors()
+_SMOKE_IDX = np.arange(12, dtype=F32)
+_SMOKE_INV_N = F32(1.0 / 12.0)
+
+# Static ground shadow LUT bounds: x in [-7, 7], z in [-6, 4]
+_SH_X0, _SH_X1 = -7.0, 7.0
+_SH_Z0, _SH_Z1 = -6.0, 4.0
+_SH_N = 128
+
 
 # -----------------------------------------------------------------------------
-# Procedural textures & geometry builders (run once, ultra-lean RAM < 150 KB)
+# Procedural textures & geometry builders (run once, ultra-lean RAM < 180 KB)
 # -----------------------------------------------------------------------------
 def _build_moon_albedo(n: int = 64) -> np.ndarray:
     """Near-side lunar surface map: dark maria + highland grain + bright ray craters."""
@@ -300,7 +399,7 @@ def _build_tent_mesh(
 
     roof_dark = tent_col * F32(0.84)
     front_col = tent_col * F32(0.95) + trim_col * F32(0.14)
-    glow_door = np.array([1.00, 0.72, 0.30], F32)
+    glow_door = np.array([1.00, 0.74, 0.32], F32)
     flap_col = trim_col * F32(0.88)
 
     colors = np.array(
@@ -313,13 +412,13 @@ def _build_tent_mesh(
     )
     emissive = np.array(
         [
-            [0.14, 0.08, 0.02], [0.14, 0.08, 0.02],
-            [0.14, 0.08, 0.02], [0.14, 0.08, 0.02],
+            [0.15, 0.08, 0.02], [0.15, 0.08, 0.02],
+            [0.15, 0.08, 0.02], [0.15, 0.08, 0.02],
             [0.06, 0.03, 0.01],
-            [0.22, 0.12, 0.03], [0.20, 0.11, 0.03],
-            [0.22, 0.12, 0.03], [0.20, 0.11, 0.03],
-            [0.95, 0.56, 0.18],
-            [0.32, 0.18, 0.05], [0.32, 0.18, 0.05],
+            [0.24, 0.13, 0.03], [0.22, 0.12, 0.03],
+            [0.24, 0.13, 0.03], [0.22, 0.12, 0.03],
+            [1.00, 0.60, 0.20],
+            [0.34, 0.19, 0.05], [0.34, 0.19, 0.05],
         ],
         F32,
     )
@@ -334,38 +433,6 @@ def _build_tent_mesh(
     return verts, tris, colors, emissive, mats
 
 
-def _build_box_mesh(
-    center: tuple[float, float, float],
-    half_extents: tuple[float, float, float],
-    yaw: float,
-    face_colors: list[np.ndarray],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Axis-aligned box rotated by `yaw` (CCW outward faces)."""
-    hx, hy, hz = half_extents
-    vl = np.array(
-        [
-            [-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz],
-            [-hx, -hy, -hz], [hx, -hy, -hz], [hx, hy, -hz], [-hx, hy, -hz],
-        ],
-        F32,
-    )
-    R = _rot_y(yaw)
-    verts = (vl @ R.T) + v3(center)
-    tris = np.array(
-        [
-            [0, 1, 2], [0, 2, 3],
-            [5, 4, 7], [5, 7, 6],
-            [4, 0, 3], [4, 3, 7],
-            [1, 5, 6], [1, 6, 2],
-            [3, 2, 6], [3, 6, 7],
-            [4, 5, 1], [4, 1, 0],
-        ],
-        I32,
-    )
-    cols = np.repeat(np.asarray(face_colors, F32), 2, axis=0)
-    return verts, tris, cols
-
-
 def _build_pine_forest(
     rng: np.random.Generator,
     specs: list[tuple[float, float, float, float]],
@@ -373,9 +440,9 @@ def _build_pine_forest(
     """Build 3D pine/cedar trunks + consolidated Z-buffered foliage disc cloud."""
     trunks = []
     pts_l, nrm_l, rad_l, col_l, sway_l, ph_l = [], [], [], [], [], []
-    base_dark = np.array([0.045, 0.115, 0.072], F32)
-    base_mid = np.array([0.068, 0.165, 0.095], F32)
-    base_tip = np.array([0.095, 0.215, 0.125], F32)
+    base_dark = np.array([0.050, 0.132, 0.082], F32)
+    base_mid = np.array([0.078, 0.188, 0.108], F32)
+    base_tip = np.array([0.110, 0.245, 0.142], F32)
 
     for tx, tz, h, rad in specs:
         lean_x = float(rng.uniform(-0.12, 0.12))
@@ -448,8 +515,8 @@ def _build_palm_grove(
     """Build graceful curved 3D beach palms: segmented trunks + arching frond fans."""
     trunks = []
     pts_l, nrm_l, rad_l, col_l, sway_l, ph_l = [], [], [], [], [], []
-    frond_dark = np.array([0.055, 0.145, 0.068], F32)
-    frond_tip = np.array([0.115, 0.235, 0.105], F32)
+    frond_dark = np.array([0.062, 0.165, 0.078], F32)
+    frond_tip = np.array([0.132, 0.265, 0.118], F32)
 
     for tx, tz, h, lx, lz in specs:
         p0 = np.array([tx, 0.0, tz], F32)
@@ -465,26 +532,29 @@ def _build_palm_grove(
         for fi in range(n_fronds):
             az = tree_ph + (2.0 * math.pi * fi) / n_fronds + float(rng.uniform(-0.14, 0.14))
             ca, sa = math.cos(az), math.sin(az)
-            flen = float(rng.uniform(1.85, 2.55))
-            elev0 = float(rng.uniform(0.45, 0.78))
-            n_steps = 8
+            flen = float(rng.uniform(1.75, 2.35))
+            elev0 = float(rng.uniform(0.42, 0.72))
+            n_steps = 7
             for s in range(1, n_steps + 1):
                 u = s / n_steps
                 dist = flen * u
-                arc_y = math.sin(elev0) * dist - 0.58 * flen * (u ** 1.85)
+                arc_y = math.sin(elev0) * dist - 0.56 * flen * (u ** 1.85)
                 px = p3[0] + ca * dist
                 py = p3[1] + arc_y
                 pz = p3[2] + sa * dist
+                # Keep the central moon vista crystal-clear (no stray frond pixel overlapping the moon!)
+                if -1.05 < px < 3.15 and py > 1.95 and pz < -0.4:
+                    continue
                 nx = ca * 0.55
                 ny = 0.78 - 0.35 * u
                 nz = sa * 0.55
                 nl = math.sqrt(nx * nx + ny * ny + nz * nz)
                 pts_l.append([px, py, pz])
                 nrm_l.append([nx / nl, ny / nl, nz / nl])
-                rad_l.append(0.32 * (1.0 - 0.52 * u) * (0.75 + 0.4 * math.sin(u * math.pi)))
+                rad_l.append(0.30 * (1.0 - 0.50 * u) * (0.76 + 0.4 * math.sin(u * math.pi)))
                 c = frond_dark * (1.0 - u) + frond_tip * u
                 col_l.append(c * float(rng.uniform(0.88, 1.14)))
-                sway_l.append(0.14 + 0.32 * (u ** 1.3))
+                sway_l.append(0.14 + 0.30 * (u ** 1.3))
                 ph_l.append(tree_ph + fi * 0.7)
 
     cloud = {
@@ -498,11 +568,11 @@ def _build_palm_grove(
     return trunks, cloud
 
 
-def _build_grass_tufts(rng: np.random.Generator, n: int = 185) -> dict[str, np.ndarray]:
+def _build_grass_tufts(rng: np.random.Generator, n: int = 165) -> dict[str, np.ndarray]:
     """Low wild grass & pebble tufts around the outer clearing ring."""
     pts, nrms, rads, cols, sways, phs = [], [], [], [], [], []
-    c_a = np.array([0.055, 0.135, 0.068], F32)
-    c_b = np.array([0.095, 0.185, 0.088], F32)
+    c_a = np.array([0.058, 0.148, 0.072], F32)
+    c_b = np.array([0.105, 0.205, 0.095], F32)
     for _ in range(n):
         ang = float(rng.uniform(-math.pi, math.pi))
         dist = float(rng.uniform(2.55, 6.2))
@@ -528,6 +598,75 @@ def _build_grass_tufts(rng: np.random.Generator, n: int = 185) -> dict[str, np.n
         "sway": np.asarray(sways, F32),
         "ph": np.asarray(phs, F32),
     }
+
+
+def _precompute_foliage_lighting(cloud: dict[str, np.ndarray], look: dict) -> dict[str, np.ndarray]:
+    """Precompute static moon/ambient, warm inner fire-bounce & cool moonlight rim per foliage disc!"""
+    pos = cloud["pos"]
+    nrm = cloud["nrm"]
+    col = cloud["col"]
+    if len(pos) == 0:
+        return {}
+    mdir = look["moon_dir"]
+    ndl = np.maximum(nrm @ mdir, F32(0.0))
+    hemi = F32(0.5) * (nrm[:, 1] + F32(1.0))
+    amb = look["amb_gnd"] * (F32(1.0) - hemi[:, None]) + look["amb_sky"] * hemi[:, None]
+    # Cool moonlight top-rim gives lush silver depth to dark outer pine/palm boughs!
+    moon_rim = np.maximum(F32(0.0), nrm[:, 1] - F32(0.25)) * F32(0.32)
+    moon_term = col * (look["moon_light"] * (ndl * F32(1.05))[:, None]) + look["moon_halo"] * (moon_rim * F32(0.16))[:, None]
+    amb_term = col * amb
+
+    # Static warm firelight bounce factor (trees sit 5-9m away; slight sway barely alters distance!)
+    fire_ref = np.array([0.0, 0.78, 0.0], F32)
+    dv = fire_ref[None, :] - pos
+    d2 = np.sum(dv * dv, axis=-1)
+    dist = np.sqrt(np.maximum(d2, F32(0.25)))
+    ndf = np.maximum(np.sum(nrm * (dv / dist[:, None]), axis=-1), F32(0.0))
+    att = (F32(1.0) / (F32(1.0) + d2 / F32(18.0))) * np.clip(F32(1.0) - dist / F32(16.5), F32(0.0), F32(1.0))
+    # Boost warm amber bounce on clearing-facing boughs so surrounding forest feels warmly firelit!
+    fire_w = col * ((F32(0.36) + F32(0.95) * ndf) * att * F32(1.25))[:, None]
+
+    # Approximate Claude warm terracotta spill near right-back trees
+    c_ref = np.array([0.96, 1.28, -0.92], F32)
+    dvc = c_ref[None, :] - pos
+    d2c = np.sum(dvc * dvc, axis=-1)
+    claude_w = col * ((F32(1.0) / (F32(1.0) + d2c / F32(3.2))) * F32(0.34))[:, None]
+
+    return {
+        "amb": amb_term.astype(F32),
+        "moon": moon_term.astype(F32),
+        "fire_w": fire_w.astype(F32),
+        "claude_w": claude_w.astype(F32),
+    }
+
+
+def _build_static_shadow_lut(has_tent: bool, tent_pos: tuple[float, float, float], craft_pos: tuple[float, float, float]) -> np.ndarray:
+    """Precompute static ground contact shadows (sitting logs, benches, stumps, tent) into a 128x128 LUT."""
+    xs = np.linspace(_SH_X0, _SH_X1, _SH_N, dtype=F32)[None, :]
+    zs = np.linspace(_SH_Z0, _SH_Z1, _SH_N, dtype=F32)[:, None]
+    sh = np.ones((_SH_N, _SH_N), F32)
+    sh *= F32(1.0) - F32(0.48) * np.exp(-(((xs + F32(2.02)) / F32(0.86)) ** 2 + ((zs - F32(0.24)) / F32(0.56)) ** 2))
+    sh *= F32(1.0) - F32(0.48) * np.exp(-(((xs - F32(2.04)) / F32(0.86)) ** 2 + ((zs - F32(0.28)) / F32(0.56)) ** 2))
+    sh *= F32(1.0) - F32(0.44) * np.exp(-(((xs - F32(craft_pos[0])) / F32(0.58)) ** 2 + ((zs - F32(craft_pos[2])) / F32(0.40)) ** 2))
+    sh *= F32(1.0) - F32(0.42) * np.exp(-(((xs - F32(2.74)) / F32(0.38)) ** 2 + ((zs - F32(0.24)) / F32(0.38)) ** 2))
+    sh *= F32(1.0) - F32(0.48) * np.exp(-(((xs - F32(1.50)) / F32(0.44)) ** 2 + ((zs + F32(1.38)) / F32(0.44)) ** 2))
+    if has_tent:
+        sh *= F32(1.0) - F32(0.58) * np.exp(-(((xs - F32(tent_pos[0])) / F32(1.42)) ** 2 + ((zs - F32(tent_pos[2])) / F32(1.42)) ** 2))
+    return sh.astype(F32)
+
+
+def _build_stone_ray_lut(stones: list, n_bins: int = 256) -> np.ndarray:
+    """Precompute angular boulder occlusion LUT (256 bins) for warm dancing firelight rays through stone gaps!"""
+    angs = np.linspace(-math.pi, math.pi, n_bins, endpoint=False, dtype=F32)
+    trans = np.ones(n_bins, F32)
+    for cen, rad, _, _ in stones:
+        sa = math.atan2(float(cen[2]), float(cen[0]))
+        sr = math.hypot(float(cen[0]), float(cen[2]))
+        half_ang = math.atan2(max(float(rad[0]), float(rad[2])) * 0.92, max(sr, 0.25))
+        da = np.arctan2(np.sin(angs - F32(sa)), np.cos(angs - F32(sa)))
+        occ = np.exp(-np.square(da / F32(max(half_ang, 0.08))) * F32(1.8))
+        trans *= (F32(1.0) - F32(0.46) * occ)
+    return trans.astype(F32)
 
 
 def _catenary_points(
@@ -565,8 +704,9 @@ class CampfireScene(Scene):
         self._fb: FrameBuffer3D | None = None
         self._cam = Camera3D(pos=(0.0, 2.05, 5.75), target=(0.0, 1.08, -0.85), fov_deg=50.0, W=140, H=88)
         self._held = None
+        self._splats = SplatCollector()
 
-        # Precomputed lightweight textures (~80 KB total)
+        # Precomputed lightweight textures (~85 KB total)
         self._moon_alb = _build_moon_albedo(64)
         self._cloud_tex = periodic_noise(128, 128, beta=2.7, seed=int(rng.integers(1 << 30)))
         self._gnd_tex = periodic_noise(128, 128, beta=1.8, seed=int(rng.integers(1 << 30)))
@@ -579,7 +719,7 @@ class CampfireScene(Scene):
         mwn = normalize3((0.66, 0.58, -0.48))
         self._mwn = mwn
         smag = (rng.uniform(0.0, 1.0, n_stars) ** 2.1 * 0.92 + 0.24).astype(F32)
-        smag[:65] = rng.uniform(0.85, 1.45, 65).astype(F32)
+        smag[:65] = rng.uniform(0.88, 1.50, 65).astype(F32)
         smag *= (1.0 + 1.35 * np.exp(-((sdir @ mwn) / 0.22) ** 2)).astype(F32)
         tint = rng.uniform(0.0, 1.0, (n_stars, 1)).astype(F32)
         scol = (
@@ -615,9 +755,10 @@ class CampfireScene(Scene):
             rx = float(rng.uniform(0.24, 0.32))
             ry = float(rng.uniform(0.14, 0.20))
             rz = float(rng.uniform(0.20, 0.28))
-            sh = float(rng.uniform(0.78, 1.18))
-            col = np.array([0.28, 0.27, 0.29], F32) * sh
+            sh = float(rng.uniform(0.82, 1.22))
+            col = np.array([0.32, 0.30, 0.33], F32) * sh
             self._stones.append((np.array([sx, ry * 0.65, sz], F32), (rx, ry, rz), _rot_y(ang), col))
+        self._stone_ray_lut = _build_stone_ray_lut(self._stones, 256)
 
         # Crossed charred campfire logs (4 logs stacked in a cozy teepee/cradle)
         self._fire_logs = [
@@ -626,9 +767,10 @@ class CampfireScene(Scene):
             (v3(-0.10, 0.08, -0.64), v3(0.06, 0.48, 0.14), 0.090, 0.068),
             (v3(-0.44, 0.10, -0.40), v3(0.26, 0.38, 0.22), 0.080, 0.065),
         ]
+        self._fire_log_tips = np.stack([p1 for _, p1, _, _ in self._fire_logs], axis=0).astype(F32)
 
         # Glowing coal ember bed particles
-        n_coals = 38
+        n_coals = 36
         c_ang = rng.uniform(0.0, 2.0 * math.pi, n_coals)
         c_r = np.sqrt(rng.uniform(0.0, 1.0, n_coals)) * 0.62
         self._coal_pos = np.stack(
@@ -637,7 +779,7 @@ class CampfireScene(Scene):
         self._coal_rad = rng.uniform(0.08, 0.17, n_coals).astype(F32)
         self._coal_ph = rng.uniform(0.0, 6.28, n_coals).astype(F32)
 
-        # 3D Pine forests & Beach Palms
+        # 3D Pine forests & gracefully framing Beach Palms (moon vista 100% clear!)
         pine_specs_lake = [
             (-6.3, 0.7, 6.2, 1.60),
             (-7.0, -2.4, 7.0, 1.82),
@@ -656,26 +798,45 @@ class CampfireScene(Scene):
             (-6.2, -14.8, 4.8, 1.38),
         ]
         palm_specs_beach = [
-            (-4.9, 0.5, 3.65, 1.15, -0.25),
-            (-6.1, -2.1, 4.25, 1.40, 0.35),
-            (-4.8, -4.4, 3.55, 0.95, 0.50),
-            (4.9, 0.7, 3.70, -1.20, -0.25),
-            (6.0, -1.9, 4.20, -1.38, 0.40),
-            (4.7, -4.3, 3.50, -0.95, 0.48),
+            (-5.4,  0.6, 3.85,  1.05, -0.22),
+            (-6.5, -2.2, 4.45,  1.25,  0.32),
+            (-5.5, -4.5, 3.70,  0.80,  0.48),
+            ( 5.5,  0.8, 3.90, -1.05, -0.22),
+            ( 6.6, -2.0, 4.40, -1.20,  0.38),
+            ( 5.6, -4.4, 3.65, -0.82,  0.46),
         ]
-        self._pines_lake = _build_pine_forest(rng, pine_specs_lake)
-        self._pines_meadow = _build_pine_forest(rng, pine_specs_meadow)
-        self._palms_beach = _build_palm_grove(rng, palm_specs_beach)
-        self._grass = _build_grass_tufts(rng, 185)
+        trunks_lake, cloud_lake = _build_pine_forest(rng, pine_specs_lake)
+        trunks_meadow, cloud_meadow = _build_pine_forest(rng, pine_specs_meadow)
+        trunks_beach, cloud_beach = _build_palm_grove(rng, palm_specs_beach)
+        self._grass = _build_grass_tufts(rng, 165)
 
-        # Wave 3: Landed StasisKit Space Ark (per variant) + Craft Workbench + Tea Corner
+        self._foliage_clouds = {
+            "lakeside": cloud_lake,
+            "pine_meadow": cloud_meadow,
+            "beach_bonfire": cloud_beach,
+        }
+        # Precompute static moon/ambient/fire-bounce lighting per foliage cloud & variant!
+        self._foliage_lit = {
+            k: _precompute_foliage_lighting(self._foliage_clouds[k], _LOOKS[k])
+            for k in _LOOKS
+        }
+        self._grass_lit = {
+            k: _precompute_foliage_lighting(self._grass, _LOOKS[k])
+            for k in _LOOKS
+            if not _LOOKS[k]["has_palms"]
+        }
+
+        # Wave 3: Landed StasisKit Space Ark + Craft Workbench + Tea Corner
         self._arks = build_landed_arks()
-        self._craft_station = CraftStation()
-        self._tea_corner = TeaCorner()
+        self._craft_pos = (-3.22, 0.0, 0.56)
+        self._craft_yaw = 0.42
+        self._craft_station = CraftStation(center=self._craft_pos, yaw=self._craft_yaw)
+        self._tea_pos = (2.74, 0.0, 0.24)
+        self._tea_corner = TeaCorner(center=self._tea_pos)
 
-        # Cozy glowing camping tent cleanly visible to the left of Gemma-chan
-        self._tent_pos = (-4.42, 0.0, -1.65)
-        self._tent_yaw = 0.74
+        # Cozy glowing camping tent positioned cleanly left-behind craft bench (zero overlap!)
+        self._tent_pos = (-4.68, 0.0, -2.25)
+        self._tent_yaw = 0.66
         self._tent_meshes = {
             k: _build_tent_mesh(self._tent_pos, self._tent_yaw, look["tent_col"], look["tent_trim"])
             for k, look in _LOOKS.items()
@@ -684,45 +845,89 @@ class CampfireScene(Scene):
         R_t = _rot_y(self._tent_yaw)
         self._tent_door_pos = v3(self._tent_pos) + (R_t @ v3(0.0, 0.52, 1.38))
 
+        # Precomputed 128x128 static ground contact-shadow LUTs (replaces 6 per-pixel np.exp calls!)
+        self._sh_lut_tent = _build_static_shadow_lut(True, self._tent_pos, self._craft_pos)
+        self._sh_lut_beach = _build_static_shadow_lut(False, self._tent_pos, self._craft_pos)
+
         # Beach tiki torch positions
         self._tiki_posts = [
-            v3(-3.35, 0.0, -0.80),
-            v3(3.45, 0.0, -0.90),
-            v3(-4.45, 0.0, -3.25),
-            v3(4.35, 0.0, -3.30),
+            v3(-3.55, 0.0, -0.88),
+            v3( 3.55, 0.0, -0.92),
+            v3(-4.65, 0.0, -3.35),
+            v3( 4.55, 0.0, -3.35),
         ]
+        self._tiki_tops = np.stack([tp + v3(0.0, 1.88, 0.0) for tp in self._tiki_posts], axis=0).astype(F32)
+        self._tiki_idx = np.arange(len(self._tiki_posts), dtype=F32)
 
         # Retro portable boombox on tree stump slightly right-back of Claude, reachable by Neon!
         self._boom_stump_pos = v3(1.50, 0.0, -1.38)
         self._boom_yaw = -0.44
         self._boom_center = v3(1.50, 0.74, -1.38)
-        self._boom_box = _build_box_mesh(
-            tuple(self._boom_center),
-            (0.44, 0.20, 0.14),
-            self._boom_yaw,
-            [
-                np.array([0.20, 0.23, 0.30], F32),
-                np.array([0.14, 0.16, 0.21], F32),
-                np.array([0.17, 0.19, 0.24], F32),
-                np.array([0.17, 0.19, 0.24], F32),
-                np.array([0.30, 0.33, 0.40], F32),
-                np.array([0.12, 0.13, 0.16], F32),
-            ],
-        )
+        self._boom_R = _rot_y(self._boom_yaw)
+        # Precompute static boombox handle endpoints
+        bcen = self._boom_center
+        Rb = self._boom_R
+        hl = bcen + Rb @ v3(-0.29, 0.29, 0.0)
+        hr = bcen + Rb @ v3(0.29, 0.29, 0.0)
+        self._boom_h_p0 = np.stack((bcen + Rb @ v3(-0.29, 0.19, 0.0), hl, hr), axis=0).astype(F32)
+        self._boom_h_p1 = np.stack((hl, hr, bcen + Rb @ v3(0.29, 0.19, 0.0)), axis=0).astype(F32)
+        # Precompute speaker glow base positions (baked dark speaker cones live in StaticCampProps!)
+        self._spkr_glow_base = np.stack(
+            (bcen + Rb @ v3(-0.27, -0.01, 0.175), bcen + Rb @ v3(0.27, -0.01, 0.175)),
+            axis=0,
+        ).astype(F32)
+        self._spkr_fwd = (Rb @ v3(0.0, 0.0, 1.0)).astype(F32)
+        self._spkr_cols = np.stack((NEON["cyan"], NEON["pink"]), axis=0).astype(F32)
+        # Precompute boombox EQ bar colors & base offsets
+        n_bars = 5
+        self._eq_base = np.stack(
+            [bcen + Rb @ v3(((bi / max(1, n_bars - 1)) - 0.5) * 0.21, -0.10, 0.165) for bi in range(n_bars)],
+            axis=0,
+        ).astype(F32)
+        self._eq_up = (Rb @ v3(0.0, 1.0, 0.0)).astype(F32)
+        self._eq_cols = np.stack(
+            [NEON["cyan"] * F32(1.0 - bi / (n_bars - 1)) + NEON["pink"] * F32(bi / (n_bars - 1)) for bi in range(n_bars)],
+            axis=0,
+        ).astype(F32)
 
-        # Festive string fairy light catenaries
-        self._strands_forest = [
-            _catenary_points((-6.2, 3.65, 0.55), (-4.2, 2.95, -2.55), sag=0.46, n_pts=10),
-            _catenary_points((-5.8, 3.05, -4.45), (-3.8, 2.75, -2.95), sag=0.32, n_pts=8),
-            _catenary_points((5.4, 3.65, 0.55), (4.6, 2.95, -3.65), sag=0.52, n_pts=11),
+        # Bake ALL static 3D wooden/stone/metal campsite props per variant into ONE single mesh!
+        trunks_by_var = {
+            "lakeside": trunks_lake,
+            "pine_meadow": trunks_meadow,
+            "beach_bonfire": trunks_beach,
+        }
+        self._static_props = {
+            k: StaticCampProps(
+                trunks=trunks_by_var[k],
+                is_beach=_LOOKS[k]["has_palms"],
+                stones=self._stones,
+                fire_logs=self._fire_logs,
+                boom_stump_pos=self._boom_stump_pos,
+                boom_center=self._boom_center,
+                boom_yaw=self._boom_yaw,
+                craft_center=self._craft_pos,
+                craft_yaw=self._craft_yaw,
+                tea_center=self._tea_pos,
+                tiki_posts=self._tiki_posts if _LOOKS[k]["has_palms"] else None,
+            )
+            for k in _LOOKS
+        }
+
+        # Festive string fairy light catenaries (precomputed sine sway profiles & bulb palette colors!)
+        strands_forest = [
+            _catenary_points((-6.2, 3.65, 0.55), (-4.2, 2.95, -2.55), sag=0.46, n_pts=9),
+            _catenary_points((-5.8, 3.05, -4.45), (-3.8, 2.75, -2.95), sag=0.32, n_pts=7),
+            _catenary_points((5.4, 3.65, 0.55), (4.6, 2.95, -3.65), sag=0.52, n_pts=10),
             _catenary_points((4.6, 2.95, -3.65), (6.5, 3.45, -1.80), sag=0.30, n_pts=7),
         ]
-        self._strands_beach = [
-            _catenary_points((-4.6, 3.15, 0.35), (-3.35, 1.92, -0.80), sag=0.36, n_pts=9),
-            _catenary_points((-3.35, 1.92, -0.80), (-4.45, 1.92, -3.25), sag=0.32, n_pts=8),
-            _catenary_points((4.6, 3.15, 0.50), (3.45, 1.92, -0.90), sag=0.36, n_pts=9),
-            _catenary_points((3.45, 1.92, -0.90), (4.35, 1.92, -3.30), sag=0.32, n_pts=8),
+        strands_beach = [
+            _catenary_points((-5.1, 3.35, 0.45), (-3.55, 1.96, -0.88), sag=0.36, n_pts=8),
+            _catenary_points((-3.55, 1.96, -0.88), (-4.65, 1.96, -3.35), sag=0.32, n_pts=7),
+            _catenary_points((5.2, 3.35, 0.55), (3.55, 1.96, -0.92), sag=0.36, n_pts=8),
+            _catenary_points((3.55, 1.96, -0.92), (4.55, 1.96, -3.35), sag=0.32, n_pts=7),
         ]
+        self._strand_data_forest = self._pack_strands(strands_forest)
+        self._strand_data_beach = self._pack_strands(strands_beach)
 
         # Stateful rising campfire embers / sparks (64 sparks for lush stoke bursts!)
         n_sparks = 64
@@ -761,18 +966,18 @@ class CampfireScene(Scene):
 
         self._cloud_u = float(rng.uniform(0.0, 128.0))
         self._cloud_v = float(rng.uniform(0.0, 128.0))
-        self._cloud_veil = 0.55          # live dynamic cloud density factor (0.15 .. 1.35)
-        self._moon_cloud_dim = 1.0       # how much passing clouds soften moonlight (0.68 .. 1.08)
-        self._sky_rot = 0.0              # slow celestial dome drift
+        self._cloud_veil = 0.55
+        self._moon_cloud_dim = 1.0
+        self._sky_rot = 0.0
 
-        # Stochastic summer breeze gusts (lean flames, smoke, trees, fairy lights & trigger firefly flurries!)
+        # Stochastic summer breeze gusts
         self._gust_timer = float(rng.uniform(5.5, 12.0))
-        self._gust_active = 0.0          # remaining gust seconds
+        self._gust_active = 0.0
         self._gust_dur = 3.5
         self._gust_dir = 1.0
-        self._gust_strength = 0.0        # smoothed 0..1 gust intensity
-        self._wind_x = 0.15              # signed live horizontal breeze (-1.5 .. +1.5)
-        self._flurry_energy = 0.0        # firefly flurry boost on gusts / pads
+        self._gust_strength = 0.0
+        self._wind_x = 0.15
+        self._flurry_energy = 0.0
 
         # Procedural non-repeating camera framing director
         self._cam_mode = "hearth_wide"
@@ -785,8 +990,6 @@ class CampfireScene(Scene):
         self._cam_fov = 50.0
 
         # ---- Wave 3 Coordinated 5-Activity Procedural Storytelling Director ----
-        # Shuffled non-repeating bag guarantees crafting, partying, dancing, tea,
-        # and moonlit swimming all emerge organically across every night!
         bag_init = list(_PARTY_MODES)
         rng.shuffle(bag_init)
         self._party_mode = bag_init.pop(0)
@@ -794,12 +997,12 @@ class CampfireScene(Scene):
         self._party_t = float(rng.uniform(11.0, 14.5))
         self._party_elapsed = 0.0
         self._swimmer = "gemma" if rng.random() < 0.55 else "neon"
-        self._craft_count = 2  # starts with 2 hanging handmade lanterns, grows up to 4!
+        self._craft_count = 2
 
         # Gemma-chan: smooth world pose + cozy hearth micro-beats
         self._gemma_act = "roast"
         self._gemma_t = float(rng.uniform(7.5, 11.5))
-        self._mallow_toast = float(rng.uniform(0.15, 0.45))  # 0=white, 1=golden-caramel
+        self._mallow_toast = float(rng.uniform(0.15, 0.45))
         self._stoke_boost = 0.0
         self._stoke_sparked = False
         self._gemma_pos = np.array([-2.02, 0.08, 0.24], F32)
@@ -816,7 +1019,7 @@ class CampfireScene(Scene):
         self._neon_pitch_cur = 0.0
         self._boom_tweak_glow = 0.0
 
-        # Stick-body Claude: "dj_bop", "hearth_drift", "jam_hype", "chat_gemma"
+        # Stick-body Claude
         self._claude_act = "dj_bop"
         self._claude_t = float(rng.uniform(7.0, 12.0))
         self._claude_xz = np.array([0.96, -1.00], F32)
@@ -841,13 +1044,50 @@ class CampfireScene(Scene):
         self._energy_s = 0.4
         self._fire_flicker = 1.0
 
+    @staticmethod
+    def _pack_strands(strands: list[np.ndarray]) -> dict[str, np.ndarray]:
+        """Pre-pack catenary wire endpoints & bulb indices for 1 vectorized draw call."""
+        all_pts = []
+        all_sin_u = []
+        all_sidx = []
+        seg0 = []
+        seg1 = []
+        bulb_idx = []
+        bulb_col = []
+        bulb_ph = []
+        off = 0
+        for s_idx, pts in enumerate(strands):
+            n_p = len(pts)
+            u = np.linspace(0.0, 1.0, n_p, dtype=F32)
+            all_pts.append(pts)
+            all_sin_u.append(np.sin(u * F32(math.pi)))
+            all_sidx.append(np.full(n_p, s_idx, F32))
+            for k in range(0, n_p - 1, 2):
+                seg0.append(off + k)
+                seg1.append(off + min(k + 2, n_p - 1))
+            for bi in range(1, n_p - 1):
+                bulb_idx.append(off + bi)
+                bulb_col.append(_BULB_PAL[(s_idx * 3 + bi) % len(_BULB_PAL)])
+                bulb_ph.append(s_idx * 2.1 + bi * 1.3)
+            off += n_p
+        return {
+            "pts": np.concatenate(all_pts, axis=0).astype(F32),
+            "sin_u": np.concatenate(all_sin_u, axis=0).astype(F32),
+            "sidx": np.concatenate(all_sidx, axis=0).astype(F32),
+            "seg0": np.asarray(seg0, I32),
+            "seg1": np.asarray(seg1, I32),
+            "bidx": np.asarray(bulb_idx, I32),
+            "bcol": np.asarray(bulb_col, F32),
+            "bph": np.asarray(bulb_ph, F32),
+        }
+
     def _respawn_spark(self, idx: int, init_age: float = 0.0, boost: float = 0.0) -> None:
         rng = self.rng
         ang = float(rng.uniform(0.0, 2.0 * math.pi))
         r = float(rng.uniform(0.03, 0.34))
-        vy = float(rng.uniform(0.75, 1.65)) + boost * 0.65
-        vx = math.cos(ang) * float(rng.uniform(0.05, 0.26))
-        vz = math.sin(ang) * float(rng.uniform(0.05, 0.26))
+        vy = float(rng.uniform(0.82, 1.78)) + boost * 0.65
+        vx = math.cos(ang) * float(rng.uniform(0.05, 0.28))
+        vz = math.sin(ang) * float(rng.uniform(0.05, 0.28))
         self._spark_pos[idx] = [
             math.cos(ang) * r + vx * init_age,
             0.28 + vy * init_age,
@@ -855,7 +1095,7 @@ class CampfireScene(Scene):
         ]
         self._spark_vel[idx] = [vx, vy, vz]
         self._spark_age[idx] = F32(init_age)
-        self._spark_life[idx] = F32(rng.uniform(1.6, 3.3))
+        self._spark_life[idx] = F32(rng.uniform(1.6, 3.4))
 
     def _spawn_spark_burst(self, count: int = 12, boost: float = 1.05) -> None:
         order = np.argsort(self._spark_age)[::-1]
@@ -897,6 +1137,7 @@ class CampfireScene(Scene):
             self._fb.release()
             self._fb = None
         self._held = None
+        self._splats.clear()
 
     def _var_key(self) -> str:
         return self.variants[self.variant % len(self.variants)]
@@ -912,7 +1153,6 @@ class CampfireScene(Scene):
         if look["has_ocean"]:
             z_sh = -4.45 + 0.48 * math.sin(x * 0.22) + 0.18 * math.cos(x * 0.55)
             return max(0.0, min(1.0, (z_sh - z) / 0.85))
-        # Pine meadow moonlit alpine spring pond
         rx = 3.15 + 0.24 * math.sin(z * 1.1)
         rz = 1.90 + 0.18 * math.cos(x * 0.95)
         r = math.hypot((x + 1.65) / rx, (z + 5.15) / rz)
@@ -923,32 +1163,29 @@ class CampfireScene(Scene):
         """Return target (g_pos3, g_yaw, g_pitch, g_seated, n_pos3, n_yaw, n_pitch, n_seated)."""
         pm = self._party_mode
         if pm == "craft_tea":
-            # Gemma stands behind the glowing craft workbench facing 3/4 toward camera & bench!
-            g_p = (-3.38, 0.0, -0.34)
-            g_yaw, g_pit, g_seat = 0.46, 0.08, False
-            # Neon relaxes on the right sitting log sipping steaming moonlit tea!
+            g_p = (-3.44, 0.0, 0.08)
+            g_yaw, g_pit, g_seat = 0.44, 0.08, False
             n_p = (2.04, 0.08, 0.28)
             n_yaw, n_pit, n_seat = -0.52, -0.02, True
         elif pm == "party_sparklers":
-            # Both companions stand hyped by the roaring campfire waving sparklers & glowsticks!
             g_p = (-1.72, 0.0, 0.84)
-            g_yaw, g_pit, g_seat = 0.42, 0.0, False
+            g_yaw, g_pit, g_seat = 0.40, 0.0, False
             n_p = (1.72, 0.0, 0.82)
-            n_yaw, n_pit, n_seat = -0.42, 0.0, False
+            n_yaw, n_pit, n_seat = -0.40, 0.0, False
         elif pm == "dance_floor":
-            # Beat-synced firelit clearing dance (framed wide so Stick-Body Claude shines cleanly too!)
+            # Playful front/3-4 beat-synced hip-sway dance with crisp snappy pirouettes!
             sw = 0.18 * math.sin(t * 2.4)
             sz = 0.12 * math.cos(t * 2.4)
-            spin_phase = (t * 0.22) % 1.0
-            twirl_g = (2.0 * math.pi * ((spin_phase - 0.82) / 0.18)) if spin_phase > 0.82 else 0.0
-            spin_n = ((t * 0.22 + 0.5) % 1.0)
-            twirl_n = (2.0 * math.pi * ((spin_n - 0.82) / 0.18)) if spin_n > 0.82 else 0.0
+            hip_yaw = 0.26 * math.sin(t * 2.6)
+            spin_phase = (t * 0.14) % 1.0
+            twirl_g = (2.0 * math.pi * ((spin_phase - 0.90) / 0.10)) if spin_phase > 0.90 else 0.0
+            spin_n = ((t * 0.14 + 0.5) % 1.0)
+            twirl_n = (2.0 * math.pi * ((spin_n - 0.90) / 0.10)) if spin_n > 0.90 else 0.0
             g_p = (-1.70 + sw, 0.0, 1.08 + sz)
-            g_yaw, g_pit, g_seat = 0.32 + twirl_g, 0.0, False
+            g_yaw, g_pit, g_seat = 0.30 + hip_yaw + twirl_g, 0.0, False
             n_p = (1.72 - sw, 0.0, 1.06 - sz)
-            n_yaw, n_pit, n_seat = -0.32 - twirl_n, 0.0, False
+            n_yaw, n_pit, n_seat = -0.30 - hip_yaw - twirl_n, 0.0, False
         elif pm == "moonlit_swim":
-            # One companion glides in the moonlit lake/pond/surf while the other waves from shore!
             swim_z0 = -5.45 if look["has_ocean"] else (-4.85 if look["has_lake"] else -5.05)
             sx = -1.65 + 0.62 * math.sin(t * 0.62)
             sz = swim_z0 + 0.28 * math.cos(t * 0.52)
@@ -960,12 +1197,11 @@ class CampfireScene(Scene):
                 n_p = (1.92, 0.0, 0.78)
                 n_yaw, n_pit, n_seat = -0.46, 0.0, False
             else:
-                # Shore companion always waves from the open right shore so the left-center swim vista is 100% clear!
                 g_p = (1.92, 0.0, 0.78)
                 g_yaw, g_pit, g_seat = -0.46, 0.0, False
                 n_p = (sx, -0.95 * 1.26, sz)
                 n_yaw, n_pit, n_seat = s_yaw, 0.04, False
-        else:  # "tea_party" (cozy seated moonlit tea & marshmallow roasting!)
+        else:  # "tea_party"
             g_p = (-2.02, 0.08, 0.24)
             g_yaw = 0.64 if self._gemma_act == "tease" else (0.56 if self._gemma_act == "stoke" else 0.48)
             g_pit = 0.14 if self._gemma_act == "stoke" else (-0.06 if self._gemma_act == "admire" else 0.0)
@@ -1070,7 +1306,6 @@ class CampfireScene(Scene):
         self._gust_strength += (target_g - self._gust_strength) * min(1.0, dt * 2.8)
         self._wind_x = base_wind + self._gust_dir * 0.95 * self._gust_strength
         self._flurry_energy = max(0.0, self._flurry_energy - dt * 0.28)
-        # Subtle moonlight softening when heavy cloud cover sweeps over the moon
         self._moon_cloud_dim = float(np.clip(1.06 - 0.22 * max(0.0, self._cloud_veil - 0.55), 0.76, 1.06))
 
         # 2. Wave 3 Coordinated 5-Activity Procedural Vignette Director!
@@ -1096,7 +1331,6 @@ class CampfireScene(Scene):
                 self._swimmer = "neon" if self._swimmer == "gemma" else "gemma"
             elif self._party_mode == "party_sparklers":
                 self._spawn_spark_burst(count=14, boost=1.20)
-            # Align camera framing organically with the new campsite vignette!
             cam_pools = {
                 "craft_tea":       ("craft_focus", "gemma_tent"),
                 "moonlit_swim":    ("lakeside_swim",),
@@ -1108,7 +1342,7 @@ class CampfireScene(Scene):
             self._cam_mode = cpool[int(rng.integers(0, len(cpool)))]
             self._cam_mode_t = float(rng.uniform(9.5, 16.0))
 
-        # 2B. Procedural Camera Framing Director (smooth non-repeating shifts!)
+        # 2B. Procedural Camera Framing Director
         self._cam_mode_t -= dt
         if self._cam_mode_t <= 0.0 or bd_edge or drop_edge or track_changed:
             if self._party_mode == "moonlit_swim":
@@ -1161,7 +1395,6 @@ class CampfireScene(Scene):
                 self._gemma_t = 2.8 if self._gemma_act == "stoke" else float(rng.uniform(6.5, 11.0))
                 self._stoke_sparked = False
             else:
-                # Weighted procedural choice so roasting, teasing, vibing, and stoking all shine
                 choices = ["roast", "tease", "clap_vibe", "stoke"]
                 if self._gemma_act in choices:
                     choices.remove(self._gemma_act)
@@ -1216,7 +1449,6 @@ class CampfireScene(Scene):
             self._claude_act = choices[int(rng.integers(0, len(choices)))]
             self._claude_t = float(rng.uniform(6.5, 11.5))
 
-        # Smoothly glide Claude's ground position & facing (always cleanly right of the campfire flames!)
         c_targets = {
             "dj_bop":       (0.96, -1.00, -0.22),
             "hearth_drift": (0.86, -0.68, -0.56),
@@ -1239,7 +1471,6 @@ class CampfireScene(Scene):
         g_y_t = g_land_y * (1.0 - g_wd) + (-0.95 * 1.26) * g_wd
         self._gemma_pos[1] += F32((g_y_t - float(self._gemma_pos[1])) * min(1.0, dt * 5.0))
         self._gemma_seated = g_seat and (math.hypot(float(self._gemma_pos[0]) - g_p[0], float(self._gemma_pos[2]) - g_p[2]) < 0.28)
-        # Allow clean fast spin in dance_floor without laggy angle wrapping
         if self._party_mode == "dance_floor":
             self._gemma_yaw_cur = g_yaw_t
         else:
@@ -1293,13 +1524,13 @@ class CampfireScene(Scene):
         # Organic multi-sine campfire flicker + stoke flare + musical pulse
         wave = (
             0.055 * math.sin(t * 2.1 + 0.3)
-            + 0.040 * math.sin(t * 5.7 + 1.4)
-            + 0.025 * math.sin(t * 11.3 + 2.7)
-            + 0.015 * math.sin(t * 17.9 + 0.8)
+            + 0.042 * math.sin(t * 5.7 + 1.4)
+            + 0.026 * math.sin(t * 11.3 + 2.7)
+            + 0.016 * math.sin(t * 17.9 + 0.8)
         )
         self._fire_flicker = (
-            0.96 + wave + 0.22 * self._kick_s + 0.14 * self._bass_s
-            + 0.10 * self._snare_s + 0.32 * self._stoke_boost
+            0.98 + wave + 0.24 * self._kick_s + 0.15 * self._bass_s
+            + 0.11 * self._snare_s + 0.34 * self._stoke_boost
         )
 
         # Update spiraling campfire sparks (pushed downwind by passing summer breeze gusts!)
@@ -1330,7 +1561,6 @@ class CampfireScene(Scene):
             self._last_kick_hits = int(telem.kick_hits)
             self._last_snare_hits = int(telem.snare_hits)
 
-            # Firefly downwind flurry drift during gusts (relaxes gently back to home)
             ff_target_x = F32(self._wind_x * 0.85 * self._flurry_energy)
             ff_target_y = F32(0.45 * self._flurry_energy)
             self._ff_flurry_off[:, 0] += (ff_target_x - self._ff_flurry_off[:, 0]) * F32(min(1.0, dt * 1.6))
@@ -1362,7 +1592,7 @@ class CampfireScene(Scene):
     ) -> None:
         H, W = fb.H, fb.W
         t = self.t
-        soft = F32(0.76 if mode == "ascii" else 1.0)
+        soft = F32(0.78 if mode == "ascii" else 1.0)
         moon_vis = F32(self._moon_cloud_dim)
 
         rx, ry, rz = cam.ray_dirs()
@@ -1370,73 +1600,89 @@ class CampfireScene(Scene):
         mdir = look["moon_dir"]
         mx, my, mz = float(mdir[0]), float(mdir[1]), float(mdir[2])
 
-        # ---- 1. Sky gradient + moon halo + Milky Way + evolving clouds ----
-        cosm = np.clip(rx * F32(mx) + ry * F32(my) + rz * F32(mz), F32(-1.0), F32(1.0))
-        g1 = np.exp((cosm - F32(1.0)) * F32(11.0))
-        g2 = np.exp((cosm - F32(1.0)) * F32(130.0))
-
-        el = np.clip(ry, F32(0.0), F32(1.0))
-        hz_k = np.exp(-el * F32(4.6))
-        sky = look["zenith"] + (look["horizon"] - look["zenith"]) * hz_k[..., None]
-        sky = sky + ((F32(0.095) * g1 + F32(0.32) * g2) * soft * moon_vis)[..., None] * look["moon_halo"]
-
-        # Galactic Milky Way diagonal band (brighter when cloud veil clears!)
-        dm = rx * self._mwn[0] + ry * self._mwn[1] + rz * self._mwn[2]
-        band = np.exp(-np.square(dm * F32(5.8))) * (F32(0.74) + F32(0.26) * np.sin(rx * F32(8.5) + ry * F32(12.0)))
-        mw_clear = F32(np.clip(1.22 - 0.42 * self._cloud_veil, 0.55, 1.25))
-        band *= np.clip(el * F32(5.5), F32(0.0), F32(1.0)) * (F32(1.0) - F32(0.70) * np.minimum(F32(1.0), g1 * F32(1.8))) * mw_clear
-        sky = sky + (band * soft)[..., None] * look["milky"]
-
-        # Subtle diagonal silver moonlight shafts near the moon
-        beam_u = (rx - F32(mx)) * F32(0.84) + (ry - F32(my)) * F32(0.54)
-        beam_v = -(rx - F32(mx)) * F32(0.54) + (ry - F32(my)) * F32(0.84)
-        shafts = (
-            (F32(0.5) + F32(0.5) * np.sin(beam_u * F32(32.0) + F32(t * 0.14))) ** 2
-            * np.exp(-np.square(beam_u * F32(3.8)))
-            * np.clip(F32(1.0) + beam_v * F32(2.6), F32(0.0), F32(1.0))
-            * np.clip(el * F32(6.0), F32(0.0), F32(1.0))
-        )
-        sky = sky + (shafts * F32(0.042) * soft * moon_vis)[..., None] * look["moon_halo"]
-
-        # Drifting silvery translucent clouds driven by procedural Drift cover & advection!
-        iy = F32(1.0) / np.maximum(ry, F32(0.042))
-        uc = (rx * iy * F32(22.0) + F32(self._cloud_u)) % F32(128.0)
-        vc = (rz * iy * F32(22.0) + F32(self._cloud_v)) % F32(128.0)
-        ctex = self._cloud_tex
-        n1 = ctex[vc.astype(I32) & 127, uc.astype(I32) & 127]
-        n2 = ctex[((vc * F32(2.3) + F32(37.0)).astype(I32)) & 127, ((uc * F32(2.3) + F32(71.0)).astype(I32)) & 127]
-        c_thresh = F32(0.68 - 0.20 * self._cloud_veil)
-        cdens = np.clip((n1 * F32(0.68) + n2 * F32(0.32) - c_thresh) * F32(2.6), F32(0.0), F32(1.0))
-        cdens *= np.clip(ry * F32(7.5) - F32(0.18), F32(0.0), F32(1.0)) * F32(look["cloud_amt"] * min(1.25, 0.55 + 0.65 * self._cloud_veil))
-        ccol = (
-            look["cloud_col"]
-            + (F32(0.26) * g1 + F32(0.46) * g2)[..., None] * look["moon_col"]
-        ) * soft
-        sky = sky + (ccol - sky * F32(0.45)) * cdens[..., None]
-
-        fb.rgb[:] = sky
         fb.zbuf.fill(F32(1e6))
         fb.matbuf.fill(U8(MAT_SKY))
 
-        # ---- 2. Twinkling multi-tinted stars (with gentle slow celestial drift) ----
+        # Horizon-row slicing: ONLY compute sky/Milky Way/clouds/ridges on rows above the horizon!
+        sky_row_mask = (uy >= F32(-0.025)).any(axis=1)
+        if sky_row_mask.any():
+            y_sky_end = int(np.flatnonzero(sky_row_mask)[-1]) + 1
+        else:
+            y_sky_end = H
+
+        rx_s = rx[:y_sky_end]
+        ry_s = ry[:y_sky_end]
+        rz_s = rz[:y_sky_end]
+
+        # ---- 1. Sky gradient + moon halo + Milky Way + diagonal moonlight shafts + clouds ----
+        cosm = np.clip(rx_s * F32(mx) + ry_s * F32(my) + rz_s * F32(mz), F32(-1.0), F32(1.0))
+        cm1 = cosm - F32(1.0)
+        g1 = np.exp(cm1 * F32(10.5))
+        g2 = np.exp(cm1 * F32(120.0))
+
+        el = np.maximum(ry_s, F32(0.0))
+        hz_k = np.exp(-el * F32(4.4))
+        sky = look["zenith"] + (look["horizon"] - look["zenith"]) * hz_k[..., None]
+        sky += ((F32(0.115) * g1 + F32(0.36) * g2) * soft * moon_vis)[..., None] * look["moon_halo"]
+
+        # Galactic Milky Way diagonal band (brighter when cloud veil clears!)
+        dm = rx_s * self._mwn[0] + ry_s * self._mwn[1] + rz_s * self._mwn[2]
+        band = np.exp(-np.square(dm * F32(5.4))) * (F32(0.74) + F32(0.26) * np.sin(rx_s * F32(8.5) + ry_s * F32(12.0)))
+        mw_clear = F32(np.clip(1.25 - 0.40 * self._cloud_veil, 0.58, 1.28))
+        band *= np.minimum(el * F32(5.5), F32(1.0)) * (F32(1.0) - F32(0.68) * np.minimum(F32(1.0), g1 * F32(1.8))) * mw_clear
+        sky += (band * soft)[..., None] * look["milky"]
+
+        # Ethereal diagonal silver moonlight shafts fanning gently from the moon (folded in sky pass!)
+        beam_u = (rx_s - F32(mx)) * F32(0.84) + (ry_s - F32(my)) * F32(0.54)
+        beam_v = -(rx_s - F32(mx)) * F32(0.54) + (ry_s - F32(my)) * F32(0.84)
+        s_wave = F32(0.5) + F32(0.5) * np.sin(beam_u * F32(28.0) + F32(t * 0.14))
+        shafts = (
+            (s_wave * s_wave)
+            * np.exp(-np.square(beam_u * F32(3.4)))
+            * np.clip(F32(1.0) + beam_v * F32(2.5), F32(0.0), F32(1.0))
+            * np.minimum(el * F32(6.0), F32(1.0))
+        )
+        sky += (shafts * F32(0.056) * soft * moon_vis)[..., None] * look["moon_halo"]
+
+        # Drifting moonlit translucent clouds driven by procedural Drift cover & advection!
+        iy = F32(1.0) / np.maximum(ry_s, F32(0.042))
+        uc = rx_s * iy * F32(22.0) + F32(self._cloud_u)
+        vc = rz_s * iy * F32(22.0) + F32(self._cloud_v)
+        ctex = self._cloud_tex
+        n1 = ctex[vc.astype(I32) & 127, uc.astype(I32) & 127]
+        n2 = ctex[((vc * F32(2.3) + F32(37.0)).astype(I32)) & 127, ((uc * F32(2.3) + F32(71.0)).astype(I32)) & 127]
+        c_thresh = F32(0.66 - 0.20 * self._cloud_veil)
+        cdens = np.clip((n1 * F32(0.68) + n2 * F32(0.32) - c_thresh) * F32(2.6), F32(0.0), F32(1.0))
+        cdens *= np.clip(ry_s * F32(7.5) - F32(0.18), F32(0.0), F32(1.0)) * F32(look["cloud_amt"] * min(1.25, 0.55 + 0.65 * self._cloud_veil))
+        ccol = (
+            look["cloud_col"]
+            + (F32(0.28) * g1 + F32(0.50) * g2)[..., None] * look["moon_col"]
+        ) * soft
+        sky += (ccol - sky * F32(0.45)) * cdens[..., None]
+
+        fb.rgb[:y_sky_end] = sky
+        if y_sky_end < H:
+            fb.rgb[y_sky_end:] = look["fog_col"]
+
+        # ---- 2. Twinkling multi-tinted stars + delicate 4-point cross glints on brightest stars ----
         cs_r, sn_r = F32(math.cos(self._sky_rot)), F32(math.sin(self._sky_rot))
         s_x = self._sdir[:, 0] * cs_r - self._sdir[:, 2] * sn_r
         s_z = self._sdir[:, 0] * sn_r + self._sdir[:, 2] * cs_r
         st_pts = cam.pos[None, :] + np.stack((s_x, self._sdir[:, 1], s_z), axis=1) * F32(240.0)
-        sx_s, sy_s, sd_s, ok_s = cam.project(st_pts)
+        sx_s, sy_s, _, ok_s = cam.project(st_pts)
         ix_s = np.rint(sx_s - F32(0.5)).astype(I32)
         iy_s = np.rint(sy_s - F32(0.5)).astype(I32)
-        vis_s = ok_s & (ix_s >= 0) & (ix_s < W) & (iy_s >= 0) & (iy_s < H)
+        vis_s = ok_s & (ix_s >= 0) & (ix_s < W) & (iy_s >= 0) & (iy_s < y_sky_end)
         if vis_s.any():
             si = np.flatnonzero(vis_s)
             px_s, py_s = ix_s[si], iy_s[si]
-            above_hor = ry[py_s, px_s] > F32(0.015)
+            above_hor = ry_s[py_s, px_s] > F32(0.015)
             si = si[above_hor]
             px_s, py_s = px_s[above_hor], py_s[above_hor]
             if len(si):
                 tw = F32(0.68) + F32(0.32) * np.sin(F32(t) * self._sfreq[si] + self._sph[si])
                 att = (F32(1.0) - F32(0.75) * cdens[py_s, px_s]) * np.clip(
-                    F32(1.0) - F32(0.85) * g1[py_s, px_s], F32(0.12), F32(1.0)
+                    F32(1.0) - F32(0.82) * g1[py_s, px_s], F32(0.14), F32(1.0)
                 )
                 mag = self._smag[si] * tw * att * F32(look["star_boost"])
                 keep = mag > F32(0.05)
@@ -1445,9 +1691,27 @@ class CampfireScene(Scene):
                     py_k, px_k = py_s[ki], px_s[ki]
                     sc = self._scol[si[ki]] * mag[ki, None]
                     np.add.at(fb.rgb, (py_k, px_k), sc)
-                    bright_st = mag[ki] > F32(0.26)
+                    bright_st = mag[ki] > F32(0.28)
                     if bright_st.any():
                         fb.matbuf[py_k[bright_st], px_k[bright_st]] = U8(MAT_STAR)
+                    # Delicate 4-point twinkling starlight glints on hero stars!
+                    hero = mag[ki] > F32(0.95)
+                    if hero.any():
+                        hi = np.flatnonzero(hero)
+                        hy, hx = py_k[hi], px_k[hi]
+                        hc = sc[hi] * F32(0.26)
+                        m_l = hx > 0
+                        if m_l.any():
+                            np.add.at(fb.rgb, (hy[m_l], hx[m_l] - 1), hc[m_l])
+                        m_r = hx + 1 < W
+                        if m_r.any():
+                            np.add.at(fb.rgb, (hy[m_r], hx[m_r] + 1), hc[m_r])
+                        m_u = hy > 0
+                        if m_u.any():
+                            np.add.at(fb.rgb, (hy[m_u] - 1, hx[m_u]), hc[m_u])
+                        m_d = hy + 1 < y_sky_end
+                        if m_d.any():
+                            np.add.at(fb.rgb, (hy[m_d] + 1, hx[m_d]), hc[m_d])
 
         # ---- 3. Shooting stars ----
         for m_dir0, m_vel, m_age, m_life in self._meteors:
@@ -1461,80 +1725,92 @@ class CampfireScene(Scene):
             p_tail = cam.pos + d_tail * F32(220.0)
             draw_line_3d(
                 fb, cam, p_tail, p_head,
-                v3(0.90, 0.95, 1.00) * F32(0.90 * fade),
+                _METEOR_COL * F32(0.95 * fade),
                 width_px=1.05, mat_id=MAT_STAR, additive=True, glow=0.55,
             )
 
-        # ---- 4. Cratered Full/Gibbous Moon (veiled organically by passing clouds!) ----
+        # ---- 4. Cratered Full/Gibbous Moon (masked to disc pixels only!) ----
         m_world = cam.pos + mdir * F32(240.0)
-        msx, msy, md, mok = cam.project(m_world)
+        msx, msy, _, mok = cam.project(m_world)
         if bool(mok):
             msxf, msyf = float(msx), float(msy)
             R_px = max(3.2, float(look["moon_radius"]) * float(cam.f))
-            x0 = max(0, int(math.floor(msxf - R_px - 2.0)))
-            x1 = min(W, int(math.ceil(msxf + R_px + 2.0)))
-            y0 = max(0, int(math.floor(msyf - R_px - 2.0)))
-            y1 = min(H, int(math.ceil(msyf + R_px + 2.0)))
+            x0 = max(0, int(math.floor(msxf - R_px - 1.5)))
+            x1 = min(W, int(math.ceil(msxf + R_px + 1.5)))
+            y0 = max(0, int(math.floor(msyf - R_px - 1.5)))
+            y1 = min(y_sky_end, int(math.ceil(msyf + R_px + 1.5)))
             if x0 < x1 and y0 < y1:
-                yy, xx = np.mgrid[y0:y1, x0:x1].astype(F32)
-                mu = (xx + F32(0.5) - F32(msxf)) / F32(R_px)
-                mv = (F32(msyf) - (yy + F32(0.5))) / F32(R_px)
-                r2 = mu * mu + mv * mv
-                cov = np.clip((F32(1.0) - np.sqrt(r2)) * F32(R_px) + F32(0.5), F32(0.0), F32(1.0))
-                mw = np.sqrt(np.clip(F32(1.0) - r2, F32(0.0), F32(1.0)))
-                ca, sa = F32(0.95), F32(0.31)
-                tu = mu * ca - mv * sa
-                tv = mu * sa + mv * ca
-                n_a = self._moon_alb.shape[0]
-                fu = np.clip((tu + F32(1.0)) * F32(0.5 * n_a) - F32(0.5), F32(0.0), F32(n_a - 1.001))
-                fv = np.clip((F32(1.0) - tv) * F32(0.5 * n_a) - F32(0.5), F32(0.0), F32(n_a - 1.001))
-                iu, iv = fu.astype(I32), fv.astype(I32)
-                fu, fv = fu - iu, fv - iv
-                tex = self._moon_alb
-                alb = (
-                    (tex[iv, iu] * (F32(1.0) - fu) + tex[iv, iu + 1] * fu) * (F32(1.0) - fv)
-                    + (tex[iv + 1, iu] * (F32(1.0) - fu) + tex[iv + 1, iu + 1] * fu) * fv
-                )
-                msun = look["moon_sun"]
-                lit = np.clip((mu * msun[0] + mv * msun[1] + mw * msun[2]) * F32(3.6) + F32(0.18), F32(0.0), F32(1.0))
-                shade = alb * (lit * (F32(0.76) + F32(0.24) * mw) + F32(0.045))
-                earthshine = np.array([0.020, 0.032, 0.064], F32)
-                mcol = shade[..., None] * look["moon_col"] * F32(1.06) + ((F32(1.0) - lit) * alb)[..., None] * earthshine
-                reg = fb.rgb[y0:y1, x0:x1]
-                veil = F32(1.0) - cdens[y0:y1, x0:x1] * F32(0.38)
-                fb.rgb[y0:y1, x0:x1] = reg * (F32(1.0) - cov[..., None] * F32(0.92)) + mcol * (cov * veil)[..., None]
-                disc_m = cov > F32(0.45)
-                if disc_m.any():
-                    fb.matbuf[y0:y1, x0:x1] = np.where(disc_m, U8(MAT_GLOW), fb.matbuf[y0:y1, x0:x1])
+                xs_m = (np.arange(x0, x1, dtype=F32) + F32(0.5) - F32(msxf)) / F32(R_px)
+                ys_m = (F32(msyf) - (np.arange(y0, y1, dtype=F32) + F32(0.5))) / F32(R_px)
+                mu2 = xs_m[None, :]
+                mv2 = ys_m[:, None]
+                r2 = mu2 * mu2 + mv2 * mv2
+                in_m = r2 <= F32(1.18)
+                if in_m.any():
+                    my_i, mx_i = np.nonzero(in_m)
+                    mu = xs_m[mx_i]
+                    mv = ys_m[my_i]
+                    r2_v = r2[my_i, mx_i]
+                    cov = np.clip((F32(1.0) - np.sqrt(r2_v)) * F32(R_px) + F32(0.5), F32(0.0), F32(1.0))
+                    mw = np.sqrt(np.maximum(F32(1.0) - r2_v, F32(0.0)))
+                    ca, sa = F32(0.95), F32(0.31)
+                    tu = mu * ca - mv * sa
+                    tv = mu * sa + mv * ca
+                    n_a = self._moon_alb.shape[0]
+                    fu = np.clip((tu + F32(1.0)) * F32(0.5 * n_a) - F32(0.5), F32(0.0), F32(n_a - 1.001))
+                    fv = np.clip((F32(1.0) - tv) * F32(0.5 * n_a) - F32(0.5), F32(0.0), F32(n_a - 1.001))
+                    iu, iv = fu.astype(I32), fv.astype(I32)
+                    fu, fv = fu - iu, fv - iv
+                    tex = self._moon_alb
+                    alb = (
+                        (tex[iv, iu] * (F32(1.0) - fu) + tex[iv, iu + 1] * fu) * (F32(1.0) - fv)
+                        + (tex[iv + 1, iu] * (F32(1.0) - fu) + tex[iv + 1, iu + 1] * fu) * fv
+                    )
+                    msun = look["moon_sun"]
+                    lit = np.clip((mu * msun[0] + mv * msun[1] + mw * msun[2]) * F32(3.6) + F32(0.18), F32(0.0), F32(1.0))
+                    shade = alb * (lit * (F32(0.76) + F32(0.24) * mw) + F32(0.05))
+                    mcol = shade[:, None] * look["moon_col"] * F32(1.08) + ((F32(1.0) - lit) * alb)[:, None] * _EARTHSHINE
+                    gy_m, gx_m = my_i + y0, mx_i + x0
+                    veil = F32(1.0) - cdens[gy_m, gx_m] * F32(0.36)
+                    fb.rgb[gy_m, gx_m] = fb.rgb[gy_m, gx_m] * (F32(1.0) - cov[:, None] * F32(0.92)) + mcol * (cov * veil)[:, None]
+                    disc_m = cov > F32(0.45)
+                    if disc_m.any():
+                        fb.matbuf[gy_m[disc_m], gx_m[disc_m]] = U8(MAT_GLOW)
 
-        # ---- 5. Layered Distant Mountain Ridges & Far Pine Treeline ----
-        az_ray = np.arctan2(rx, -rz)
-        rid_idx = ((az_ray * F32(512.0 / (2.0 * math.pi))) % F32(512.0)).astype(I32) & 511
-        if look["has_ocean"]:
-            headland = np.clip((np.abs(az_ray) - F32(0.38)) * F32(1.8), F32(0.0), F32(1.0))
-            far_h = self._ridge_far[rid_idx] * headland * F32(0.75)
-            near_h = self._ridge_near[rid_idx] * headland * F32(0.55)
-        elif look["has_lake"]:
-            far_h = self._ridge_far[rid_idx]
-            near_h = self._ridge_near[rid_idx]
-        else:
-            far_h = self._ridge_alp[rid_idx]
-            near_h = self._ridge_near[rid_idx] * F32(1.45)
+        # ---- 5. Layered Distant Mountain Ridges & Far Pine Treeline (horizon band only!) ----
+        rid_rows = (ry_s < F32(0.20)) & (ry_s > F32(-0.025))
+        rid_row_any = rid_rows.any(axis=1)
+        if rid_row_any.any():
+            r_idx_y = np.flatnonzero(rid_row_any)
+            yr0, yr1 = int(r_idx_y[0]), int(r_idx_y[-1]) + 1
+            rx_r, ry_r, rz_r = rx_s[yr0:yr1], ry_s[yr0:yr1], rz_s[yr0:yr1]
+            az_ray = np.arctan2(rx_r, -rz_r)
+            rid_idx = (az_ray * F32(512.0 / (2.0 * math.pi))).astype(I32) & 511
+            if look["has_ocean"]:
+                headland = np.clip((np.abs(az_ray) - F32(0.38)) * F32(1.8), F32(0.0), F32(1.0))
+                far_h = self._ridge_far[rid_idx] * headland * F32(0.75)
+                near_h = self._ridge_near[rid_idx] * headland * F32(0.55)
+            elif look["has_lake"]:
+                far_h = self._ridge_far[rid_idx]
+                near_h = self._ridge_near[rid_idx]
+            else:
+                far_h = self._ridge_alp[rid_idx]
+                near_h = self._ridge_near[rid_idx] * F32(1.45)
 
-        px_step = F32(1.0 / max(float(cam.f), 1.0))
-        far_cov = np.clip((far_h - ry) / (px_step * F32(1.3)) + F32(0.5), F32(0.0), F32(1.0)) * (ry > F32(-0.02))
-        if far_cov.any():
-            rim_f = np.exp(-np.square((ry - far_h) / (px_step * F32(2.6)))) * (far_h > F32(0.01))
-            f_col = look["far_ridge"] + (rim_f * F32(0.045) * (F32(0.4) + g1) * moon_vis)[..., None] * look["moon_halo"]
-            fb.rgb[:] = fb.rgb * (F32(1.0) - far_cov[..., None]) + f_col * far_cov[..., None]
-            fb.matbuf[far_cov > F32(0.55)] = U8(MAT_TERRAIN)
+            px_step = F32(1.0 / max(float(cam.f), 1.0))
+            far_cov = np.clip((far_h - ry_r) / (px_step * F32(1.3)) + F32(0.5), F32(0.0), F32(1.0)) * (ry_r > F32(-0.02))
+            if far_cov.any():
+                rim_f = np.exp(-np.square((ry_r - far_h) / (px_step * F32(2.6)))) * (far_h > F32(0.01))
+                f_col = look["far_ridge"] + (rim_f * F32(0.055) * (F32(0.4) + g1[yr0:yr1]) * moon_vis)[..., None] * look["moon_halo"]
+                fb.rgb[yr0:yr1] = fb.rgb[yr0:yr1] * (F32(1.0) - far_cov[..., None]) + f_col * far_cov[..., None]
+                fb.matbuf[yr0:yr1][far_cov > F32(0.55)] = U8(MAT_TERRAIN)
 
-        near_cov = np.clip((near_h - ry) / (px_step * F32(1.2)) + F32(0.5), F32(0.0), F32(1.0)) * (ry > F32(-0.02))
-        if near_cov.any():
-            fb.rgb[:] = fb.rgb * (F32(1.0) - near_cov[..., None]) + look["near_ridge"] * near_cov[..., None]
-            fb.matbuf[near_cov > F32(0.55)] = U8(MAT_FOLIAGE)
+            near_cov = np.clip((near_h - ry_r) / (px_step * F32(1.2)) + F32(0.5), F32(0.0), F32(1.0)) * (ry_r > F32(-0.02))
+            if near_cov.any():
+                fb.rgb[yr0:yr1] = fb.rgb[yr0:yr1] * (F32(1.0) - near_cov[..., None]) + look["near_ridge"] * near_cov[..., None]
+                fb.matbuf[yr0:yr1][near_cov > F32(0.55)] = U8(MAT_FOLIAGE)
 
-        # ---- 6. Analytic 3D Ground Clearing & Moonlit Lake / Ocean Water ----
+        # ---- 6. Analytic 3D Ground Clearing & Organic Moonlit Lake / Ocean Water ----
         g_mask = uy < F32(-1e-4)
         if not g_mask.any():
             return
@@ -1559,7 +1835,6 @@ class CampfireScene(Scene):
             z_shore = F32(-4.45) + F32(0.48) * np.sin(wx * F32(0.22)) + F32(0.18) * np.cos(wx * F32(0.55))
             is_water = wz < z_shore
         else:
-            # Pine meadow: glowing moonlit alpine spring pond nestled in the back-left clearing!
             pond_rx = F32(3.15) + F32(0.24) * np.sin(wz * F32(1.1))
             pond_rz = F32(1.90) + F32(0.18) * np.cos(wx * F32(0.95))
             pond_r = np.sqrt(((wx + F32(1.65)) / pond_rx) ** 2 + ((wz + F32(5.15)) / pond_rz) ** 2)
@@ -1569,105 +1844,123 @@ class CampfireScene(Scene):
         out_rgb = np.empty((len(wx), 3), F32)
         out_mat = np.full(len(wx), U8(MAT_TERRAIN), U8)
 
-        # ---- 6A. Shimmering Moonlit Lake / Midnight Ocean Breakers ----
+        # ---- 6A. Organic Shimmering Moonlit Lake / Midnight Ocean Breakers ----
         if is_water.any():
             wi = np.flatnonzero(is_water)
             x_w, z_w, t_w = wx[wi], wz[wi], tg[wi]
             vx_w, vy_w, vz_w = vx[wi], vy[wi], vz[wi]
 
             lod = np.clip(F32(1.0) / (F32(1.0) + t_w * F32(0.055)), F32(0.16), F32(1.0))
-            sx_n = np.zeros_like(x_w)
-            sz_n = np.zeros_like(x_w)
-
+            bass_rip = F32(1.0 + 0.18 * self._bass_s + 0.18 * self._gust_strength)
+            # 3 cross-angled swell octaves -> organic 2D diamond wavelets (NO uniform zebra stripes!)
             if look["has_ocean"]:
                 swells = (
-                    (0.42, 0.05, 0.99, 0.115, 1.85),
-                    (0.75, -0.22, 0.97, 0.074, 2.40),
-                    (1.35, 0.34, 0.94, 0.048, 3.10),
-                    (2.30, -0.45, 0.89, 0.028, 4.00),
+                    (0.45,  0.10, 0.99, 0.115, 1.85),
+                    (0.95, -0.42, 0.91, 0.068, 2.55),
+                    (1.95,  0.58, 0.81, 0.042, 3.45),
                 )
             else:
                 swells = (
-                    (0.78, 0.18, 0.98, 0.072, 1.35),
-                    (1.45, -0.32, 0.94, 0.052, 1.95),
-                    (2.45, 0.44, 0.90, 0.036, 2.65),
-                    (3.90, -0.18, 0.98, 0.024, 3.35),
+                    (0.88,  0.26, 0.96, 0.072, 1.35),
+                    (1.75, -0.52, 0.85, 0.050, 2.05),
+                    (3.15,  0.64, 0.77, 0.032, 2.85),
                 )
-
-            bass_rip = F32(1.0 + 0.18 * self._bass_s + 0.18 * self._gust_strength)
+            sx_n = np.zeros_like(x_w)
+            sz_n = np.zeros_like(x_w)
+            amp_scale = lod * bass_rip
             for k, dx_s, dz_s, amp, om in swells:
                 ph = F32(k) * (F32(dx_s) * x_w + F32(dz_s) * z_w) + F32(om * t)
-                s = np.sin(ph) * F32(amp) * lod * bass_rip
+                s = np.sin(ph) * (F32(amp) * amp_scale)
                 sx_n += s * F32(dx_s)
                 sz_n += s * F32(dz_s)
 
-            nlen = np.sqrt(sx_n * sx_n + F32(1.0) + sz_n * sz_n)
-            nx_w, ny_w, nz_w = sx_n / nlen, F32(1.0) / nlen, sz_n / nlen
+            inv_nlen = F32(1.0) / np.sqrt(sx_n * sx_n + F32(1.0) + sz_n * sz_n)
+            nx_w, ny_w, nz_w = sx_n * inv_nlen, inv_nlen, sz_n * inv_nlen
 
             vn = vx_w * nx_w + vy_w * ny_w + vz_w * nz_w
-            rx_w = vx_w - F32(2.0) * vn * nx_w
-            ry_w = np.maximum(vy_w - F32(2.0) * vn * ny_w, F32(0.005))
-            rz_w = vz_w - F32(2.0) * vn * nz_w
+            two_vn = F32(2.0) * vn
+            rx_w = vx_w - two_vn * nx_w
+            ry_w = np.maximum(vy_w - two_vn * ny_w, F32(0.005))
+            rz_w = vz_w - two_vn * nz_w
 
-            fres = F32(0.08) + F32(0.92) * np.power(F32(1.0) - np.clip(-vn, F32(0.0), F32(1.0)), F32(3.8))
+            # Fast Fresnel (4th power = 2 multiplies, zero pow() transcendental!)
+            f1 = F32(1.0) - np.clip(-vn, F32(0.0), F32(1.0))
+            f2 = f1 * f1
+            fres = F32(0.08) + F32(0.92) * (f2 * f2)
+            # Secluded forest spring pond (pine_meadow) sits under tall pines -> softer, deeper canopy reflection!
+            sky_ref_scale = F32(0.42 if (not look["has_lake"] and not look["has_ocean"]) else 1.0)
+
             ref_sky = (
-                look["zenith"] * F32(1.10)
-                + (look["horizon"] * F32(1.22) - look["zenith"]) * np.exp(-ry_w * F32(4.0))[..., None]
-            )
+                look["zenith"] * F32(1.12)
+                + (look["horizon"] * F32(1.24) - look["zenith"]) * np.exp(-ry_w * F32(4.0))[:, None]
+            ) * sky_ref_scale
             rcosm = np.clip(rx_w * F32(mx) + ry_w * F32(my) + rz_w * F32(mz), F32(-1.0), F32(1.0))
-            az_diff = np.arctan2(rx_w, -rz_w) - F32(math.atan2(mx, -mz))
-            ripple_gate = np.power(
-                np.clip(F32(0.5) + F32(0.5) * np.sin(z_w * F32(3.4) + F32(t * 2.1) + sx_n * F32(14.0)), F32(0.0), F32(1.0)),
-                F32(2.4),
-            )
+            # Fast azimuth alignment without arctan2! Cross-z of horizontal reflected ray vs moon dir
+            h_inv = F32(1.0) / np.sqrt(np.maximum(rx_w * rx_w + rz_w * rz_w, F32(1e-5)))
+            m_h_inv = F32(1.0 / math.hypot(mx, mz))
+            az_sin = (rx_w * F32(-mz * m_h_inv) - (-rz_w) * F32(mx * m_h_inv)) * h_inv
+
+            # 2D broken organic sparkle facets (x-warped wavelets -> sparkling silver-moon glitter, NOT flat bars!)
+            w_noise = self._gnd_tex[
+                ((z_w * F32(3.8) + F32(t * 2.4)).astype(I32)) & 127,
+                ((x_w * F32(4.4) + F32(t * 1.1)).astype(I32)) & 127,
+            ]
+            facet_w = np.clip(
+                F32(0.5) + F32(0.5) * np.sin(z_w * F32(2.9) + np.sin(x_w * F32(1.35) + F32(t * 0.9)) * F32(1.7) + F32(t * 2.0) + sx_n * F32(12.0)),
+                F32(0.0), F32(1.0),
+            ) * (F32(0.45) + F32(0.75) * w_noise)
+            ripple_gate = np.clip(facet_w * facet_w, F32(0.0), F32(1.0))
+
             col_shimmer = (
-                np.exp(-np.square(az_diff / F32(0.072)))
+                np.exp(-np.square(az_sin / F32(0.088)))
                 * ripple_gate
-                * np.clip(F32(1.0) - np.abs(ry_w - F32(my)) * F32(2.5), F32(0.0), F32(1.0))
+                * np.clip(F32(1.0) - np.abs(ry_w - F32(my)) * F32(2.4), F32(0.0), F32(1.0))
             )
+            rm1 = rcosm - F32(1.0)
             moon_glint = (
-                np.exp((rcosm - F32(1.0)) * F32(34.0)) * F32(0.18)
-                + np.exp((rcosm - F32(1.0)) * F32(220.0)) * F32(0.62) * (F32(0.35) + F32(0.65) * ripple_gate)
-                + col_shimmer * F32(0.46)
+                np.exp(rm1 * F32(32.0)) * F32(0.20)
+                + np.exp(rm1 * F32(200.0)) * F32(0.70) * (F32(0.28) + F32(0.72) * ripple_gate)
+                + col_shimmer * F32(0.52)
             ) * moon_vis
-            moon_tint = look["moon_col"] * np.array([0.82, 0.90, 1.00], F32)
+            moon_tint = look["moon_col"] * _MOON_WATER_TINT
             wcol = (
                 look["water_deep"] * (F32(1.0) - fres[:, None])
                 + ref_sky * fres[:, None]
-                + moon_glint[:, None] * moon_tint * (F32(0.42) + F32(0.58) * fres[:, None])
+                + moon_glint[:, None] * moon_tint * (F32(0.44) + F32(0.56) * fres[:, None])
             )
 
-            # Warm dancing orange firelight reflection on the near lake / ocean
+            # Warm dancing orange firelight reflection on the near lake / pond / ocean!
             f_dx = fire_pos[0] - x_w
             f_dy = F32(0.95)
             f_dz = fire_pos[2] - z_w
             f_dist = np.sqrt(f_dx * f_dx + f_dy * f_dy + f_dz * f_dz)
-            f_inv = F32(1.0) / np.maximum(f_dist, F32(0.5))
-            f_cos = np.clip((rx_w * f_dx + ry_w * f_dy + rz_w * f_dz) * f_inv, F32(0.0), F32(1.0))
-            fire_att = np.exp(-f_dist * F32(0.088))
-            f_col_align = np.exp(-np.square((x_w - fire_pos[0]) / F32(2.45))) * np.exp(-np.maximum(z_shore[wi] - z_w, F32(0.0)) * F32(0.095))
-            rip_flick = np.power(
-                np.clip(F32(0.5) + F32(0.5) * np.sin(z_w * F32(3.8) - F32(t * 4.2) + sx_n * F32(16.0)), F32(0.0), F32(1.0)),
-                F32(1.9),
-            )
-            fire_ref = (
-                np.power(f_cos, F32(10.0)) * F32(0.38)
-                + np.power(f_cos, F32(48.0)) * F32(0.85)
-                + f_col_align * (F32(0.18) + F32(0.82) * rip_flick) * F32(0.82)
-            ) * fire_att
-            wcol = wcol + fire_ref[:, None] * fire_col * F32(0.72)
+            f_cos = np.clip((rx_w * f_dx + ry_w * f_dy + rz_w * f_dz) / np.maximum(f_dist, F32(0.5)), F32(0.0), F32(1.0))
+            # Fast integer powers for f_cos^8 and f_cos^32 (zero pow()!)
+            fc2 = f_cos * f_cos
+            fc4 = fc2 * fc2
+            fc8 = fc4 * fc4
+            fc32 = (fc8 * fc8) * (fc8 * fc8)
 
-            # Subtle shimmering emerald-gold Hydroponics Dome reflection of the Landed Space Ark!
+            fire_att = np.exp(-f_dist * F32(0.082))
+            dist_shore = z_shore[wi] - z_w
+            f_col_align = np.exp(-np.square((x_w - fire_pos[0]) / F32(2.65))) * np.exp(-np.maximum(dist_shore, F32(0.0)) * F32(0.090))
+            rf_wave = np.clip(
+                F32(0.5) + F32(0.5) * np.sin(z_w * F32(3.6) - F32(t * 4.0) + np.cos(x_w * F32(1.8)) * F32(1.3) + sx_n * F32(14.0)),
+                F32(0.0), F32(1.0),
+            )
+            rip_flick = rf_wave * rf_wave * (F32(0.55) + F32(0.65) * w_noise)
+            fire_ref = (fc8 * F32(0.36) + fc32 * F32(0.82) + f_col_align * (F32(0.22) + F32(0.78) * rip_flick) * F32(0.92)) * fire_att
+            wcol += fire_ref[:, None] * fire_col * F32(0.82)
+
+            # Shimmering emerald-gold Hydroponics Dome reflection of the Landed Space Ark!
             ark = self._arks[self._var_key()]
             ark_x = float(ark.dome_center[0])
             ark_z = float(ark.dome_center[2])
             ark_align = np.exp(-np.square((x_w - F32(ark_x)) / F32(3.4)))
             ark_zfade = np.exp(-np.maximum(F32(0.0), z_w - F32(ark_z)) * F32(0.052))
-            ark_ref = ark_align * ark_zfade * (F32(0.32) + F32(0.68) * ripple_gate) * F32(0.34 + 0.14 * self._pad_s)
-            ark_col = np.array([0.24, 0.88, 0.58], F32) * F32(0.74) + np.array([0.96, 0.72, 0.30], F32) * F32(0.26)
-            wcol = wcol + ark_ref[:, None] * ark_col
+            ark_ref = ark_align * ark_zfade * (F32(0.32) + F32(0.68) * ripple_gate) * F32(0.38 + 0.14 * self._pad_s)
+            wcol += ark_ref[:, None] * _ARK_WATER_COL
 
-            dist_shore = z_shore[wi] - z_w
             if look["has_ocean"]:
                 foam = np.zeros_like(x_w)
                 lace = self._gnd_tex[
@@ -1687,24 +1980,26 @@ class CampfireScene(Scene):
                 swash_z = F32(0.35) + F32(0.28) * np.sin(F32(t * 1.15)) + F32(0.14) * np.sin(x_w * F32(1.4))
                 swash = np.exp(-np.square((dist_shore - swash_z) / F32(0.26))) * F32(0.68)
                 foam = np.clip(np.maximum(foam, swash), F32(0.0), F32(1.0))
-                foam_col = (
-                    look["moon_col"] * F32(0.62) * moon_vis
-                    + fire_col * (fire_att * F32(0.38))[:, None]
-                )
+                foam_col = look["moon_col"] * F32(0.64) * moon_vis + fire_col * (fire_att * F32(0.40))[:, None]
                 wcol = wcol * (F32(1.0) - foam[:, None] * F32(0.72)) + foam_col * foam[:, None] * F32(0.82)
             else:
-                lap = np.exp(-np.square(dist_shore / F32(0.28))) * F32(0.22)
-                wcol = wcol + lap[:, None] * (look["moon_halo"] * F32(0.28) * moon_vis + fire_col * (fire_att * F32(0.35))[:, None])
+                lap = np.exp(-np.square(dist_shore / F32(0.26))) * F32(0.24)
+                wcol += lap[:, None] * (look["moon_halo"] * F32(0.30) * moon_vis + fire_col * (fire_att * F32(0.38))[:, None])
+                # Soft grassy bank fade for pine_meadow's alpine spring pond!
+                if not look["has_lake"]:
+                    bank_blend = np.clip(dist_shore * F32(2.4), F32(0.0), F32(1.0))
+                    wcol = look["ground_outer"] * F32(0.28) * (F32(1.0) - bank_blend[:, None]) + wcol * bank_blend[:, None]
 
             out_rgb[wi] = wcol
             out_mat[wi] = U8(MAT_WATER)
 
-        # ---- 6B. Dual-Source Lit 3D Campsite Ground Clearing ----
+        # ---- 6B. Dual-Source Lit 3D Campsite Ground Clearing with Stone-Gap Firelight Rays! ----
         is_gnd = ~is_water
         if is_gnd.any():
             gi = np.flatnonzero(is_gnd)
             x_g, z_g = wx[gi], wz[gi]
-            r_fire = np.sqrt(x_g * x_g + z_g * z_g)
+            r2_fire = x_g * x_g + z_g * z_g
+            r_fire = np.sqrt(r2_fire)
 
             gtex = self._gnd_tex[
                 ((z_g * F32(14.0)).astype(I32)) & 127,
@@ -1714,92 +2009,103 @@ class CampfireScene(Scene):
                 ((z_g * F32(4.5) + F32(43.0)).astype(I32)) & 127,
                 ((x_g * F32(4.5) + F32(19.0)).astype(I32)) & 127,
             ]
-            inner_w = np.clip((F32(3.15) - r_fire + (gtex2 - F32(0.5)) * F32(0.95)) * F32(0.62), F32(0.0), F32(1.0))
-            albedo = (
-                look["ground_outer"] * (F32(1.0) - inner_w[:, None])
-                + look["ground_inner"] * inner_w[:, None]
-            )
-            albedo = albedo * (F32(0.76) + F32(0.46) * gtex[:, None])
+            inner_w = np.clip((F32(3.25) - r_fire + (gtex2 - F32(0.5)) * F32(0.95)) * F32(0.62), F32(0.0), F32(1.0))
+            albedo = look["ground_outer"] * (F32(1.0) - inner_w[:, None]) + look["ground_inner"] * inner_w[:, None]
+            albedo *= (F32(0.76) + F32(0.46) * gtex[:, None])
 
             if look["has_ocean"]:
                 wet = np.clip((F32(1.35) - (z_g - z_shore[gi])) / F32(1.35), F32(0.0), F32(1.0))
-                albedo = albedo * (F32(1.0) - wet[:, None] * F32(0.42))
+                albedo *= (F32(1.0) - wet[:, None] * F32(0.42))
 
-            g_lit = albedo * (look["amb_sky"] * F32(0.68) + look["moon_light"] * F32(max(my, 0.0) * 0.72) * moon_vis)
+            g_lit = albedo * (look["amb_sky"] * F32(0.70) + look["moon_light"] * F32(max(my, 0.0) * 0.76) * moon_vis)
 
-            # Primary warm flickering campfire point light on the clearing ground
+            # Primary warm flickering campfire point light + dancing radial stone-gap rays!
             dx_f = fire_pos[0] - x_g
             dy_f = fire_pos[1]
             dz_f = fire_pos[2] - z_g
             d2_f = dx_f * dx_f + dy_f * dy_f + dz_f * dz_f
             df = np.sqrt(np.maximum(d2_f, F32(0.15)))
             ndf = dy_f / df
-            ring_sh = F32(1.0) - F32(0.32) * np.exp(-np.square((r_fire - F32(1.18)) / F32(0.28)))
-            att_f = (F32(1.0) / (F32(1.0) + d2_f / F32(9.5))) * np.clip(F32(1.0) - df / F32(13.5), F32(0.0), F32(1.0))
-            g_lit = g_lit + albedo * fire_col * ((F32(0.30) + F32(0.70) * ndf) * att_f * ring_sh * F32(1.25))[:, None]
 
-            # Warm ember ash bed glow inside the stone ring
-            in_pit = np.clip((F32(0.84) - r_fire) / F32(0.22), F32(0.0), F32(1.0))
+            # Angular stone-gap firelight rays streaming outward past the boulder ring (0.95m .. 4.5m)!
+            ang_f = np.arctan2(z_g, x_g)
+            sway_ang = F32(0.045 * math.sin(t * 5.2) + 0.03 * self._wind_x)
+            ray_bin = (((ang_f + F32(math.pi) + sway_ang) * F32(256.0 / (2.0 * math.pi))).astype(I32)) & 255
+            stone_ray = self._stone_ray_lut[ray_bin]
+            ray_fade = np.clip((r_fire - F32(0.88)) * F32(2.6), F32(0.0), F32(1.0)) * np.clip((F32(4.6) - r_fire) * F32(0.45), F32(0.0), F32(1.0))
+            ring_sh = F32(1.0) - (F32(1.0) - stone_ray) * ray_fade
+
+            att_f = (F32(1.0) / (F32(1.0) + d2_f / F32(11.0))) * np.clip(F32(1.0) - df / F32(14.5), F32(0.0), F32(1.0))
+            g_lit += albedo * fire_col * ((F32(0.32) + F32(0.72) * ndf) * att_f * ring_sh * F32(1.38))[:, None]
+
+            # Warm glowing ember ash bed inside the stone ring
+            in_pit = np.clip((F32(0.86) - r_fire) / F32(0.22), F32(0.0), F32(1.0))
             if in_pit.any():
-                coal_flick = F32(0.78 + 0.25 * self._bass_s + 0.25 * self._stoke_boost) * (F32(0.65) + F32(0.75) * gtex)
-                ember_c = np.array([1.05, 0.34, 0.05], F32) * coal_flick[:, None]
-                g_lit = g_lit * (F32(1.0) - in_pit[:, None] * F32(0.65)) + ember_c * (in_pit * F32(0.88))[:, None]
+                coal_flick = F32(0.82 + 0.25 * self._bass_s + 0.28 * self._stoke_boost) * (F32(0.65) + F32(0.75) * gtex)
+                ember_c = _EMBER_BED_COL * coal_flick[:, None]
+                g_lit = g_lit * (F32(1.0) - in_pit[:, None] * F32(0.68)) + ember_c * (in_pit * F32(0.92))[:, None]
 
             # Claude's warm terracotta light pool beneath him
             d2_c = (x_g - claude_pos[0]) ** 2 + (z_g - claude_pos[2]) ** 2 + F32(1.4)
-            att_c = F32(1.0) / (F32(1.0) + d2_c / F32(2.4))
-            g_lit = g_lit + albedo * claude_col * (att_c * F32(0.52))[:, None]
+            g_lit += albedo * claude_col * (F32(0.52) / (F32(1.0) + d2_c * F32(1.0 / 2.4)))[:, None]
 
-            # Warm tent lantern spill or beach tiki torch pools
+            # Warm tent lantern spill or beach wet-sand shimmer + tiki torch pools
             if look["has_tent"]:
                 d2_t = (x_g - self._tent_door_pos[0]) ** 2 + (z_g - self._tent_door_pos[2]) ** 2 + F32(0.35)
-                att_t = F32(1.0) / (F32(1.0) + d2_t / F32(2.4))
-                g_lit = g_lit + albedo * np.array([1.00, 0.58, 0.20], F32) * (att_t * F32(0.85))[:, None]
+                g_lit += albedo * _TENT_SPILL_COL * (F32(0.92) / (F32(1.0) + d2_t * F32(1.0 / 2.6)))[:, None]
             elif look["has_ocean"]:
-                wet = np.clip((F32(1.35) - (z_g - z_shore[gi])) / F32(1.35), F32(0.0), F32(1.0))
-                g_lit = g_lit + (wet * F32(0.18))[:, None] * (look["moon_halo"] * F32(0.42) * moon_vis + fire_col * att_f[:, None] * F32(0.55))
+                g_lit += (wet * F32(0.20))[:, None] * (look["moon_halo"] * F32(0.46) * moon_vis + fire_col * att_f[:, None] * F32(0.60))
                 for tp in self._tiki_posts:
                     d2_tk = (x_g - tp[0]) ** 2 + (z_g - tp[2]) ** 2 + F32(2.2)
-                    att_tk = F32(1.0) / (F32(1.0) + d2_tk / F32(2.8))
-                    g_lit = g_lit + albedo * np.array([1.00, 0.56, 0.18], F32) * (att_tk * F32(0.52))[:, None]
+                    g_lit += albedo * _TIKI_SPILL_COL * (F32(0.54) / (F32(1.0) + d2_tk * F32(1.0 / 2.8)))[:, None]
 
-            # Grounded soft contact shadows under logs, craft bench, tea stump, moving companions & tent!
+            # Ultra-fast static prop contact shadows from 128x128 precomputed LUT!
+            sh_lut = self._sh_lut_tent if look["has_tent"] else self._sh_lut_beach
+            in_lut = (x_g >= F32(_SH_X0)) & (x_g < F32(_SH_X1)) & (z_g >= F32(_SH_Z0)) & (z_g < F32(_SH_Z1))
             sh = np.ones(len(x_g), F32)
-            sh *= F32(1.0) - F32(0.46) * np.exp(-(((x_g + F32(2.02)) / F32(0.86)) ** 2 + ((z_g - F32(0.24)) / F32(0.56)) ** 2))
-            sh *= F32(1.0) - F32(0.46) * np.exp(-(((x_g - F32(2.04)) / F32(0.86)) ** 2 + ((z_g - F32(0.28)) / F32(0.56)) ** 2))
-            sh *= F32(1.0) - F32(0.44) * np.exp(-(((x_g + F32(3.16)) / F32(0.58)) ** 2 + ((z_g - F32(0.14)) / F32(0.40)) ** 2))
-            sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - F32(2.74)) / F32(0.38)) ** 2 + ((z_g - F32(0.24)) / F32(0.38)) ** 2))
-            if float(self._gemma_pos[1]) > -0.25:
-                sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._gemma_pos[0]) / F32(0.44)) ** 2 + ((z_g - self._gemma_pos[2]) / F32(0.40)) ** 2))
-            if float(self._neon_pos[1]) > -0.25:
-                sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._neon_pos[0]) / F32(0.44)) ** 2 + ((z_g - self._neon_pos[2]) / F32(0.40)) ** 2))
-            sh *= F32(1.0) - F32(0.42) * np.exp(-(((x_g - self._claude_xz[0]) / F32(0.36)) ** 2 + ((z_g - self._claude_xz[1]) / F32(0.32)) ** 2))
-            sh *= F32(1.0) - F32(0.48) * np.exp(-(((x_g - F32(1.50)) / F32(0.44)) ** 2 + ((z_g + F32(1.38)) / F32(0.44)) ** 2))
-            if look["has_tent"]:
-                sh *= F32(1.0) - F32(0.58) * np.exp(-(((x_g + F32(4.42)) / F32(1.45)) ** 2 + ((z_g + F32(1.65)) / F32(1.45)) ** 2))
-            g_lit *= sh[:, None]
+            if in_lut.any():
+                li = np.flatnonzero(in_lut)
+                ix_l = ((x_g[li] - F32(_SH_X0)) * F32((_SH_N - 1) / (_SH_X1 - _SH_X0))).astype(I32)
+                iz_l = ((z_g[li] - F32(_SH_Z0)) * F32((_SH_N - 1) / (_SH_Z1 - _SH_Z0))).astype(I32)
+                sh[li] = sh_lut[iz_l, ix_l]
 
+            # Tight-bbox dynamic contact shadows under moving Gemma, Neon & Claude (culls 97% of pixels!)
+            dyn_sh = [
+                (float(self._claude_xz[0]), float(self._claude_xz[1]), 0.36, 0.32, 0.42),
+            ]
+            if float(self._gemma_pos[1]) > -0.25:
+                dyn_sh.append((float(self._gemma_pos[0]), float(self._gemma_pos[2]), 0.44, 0.40, 0.44))
+            if float(self._neon_pos[1]) > -0.25:
+                dyn_sh.append((float(self._neon_pos[0]), float(self._neon_pos[2]), 0.44, 0.40, 0.44))
+            for cx_s, cz_s, rx_s, rz_s, amp_s in dyn_sh:
+                m_s = (np.abs(x_g - F32(cx_s)) < F32(rx_s * 2.5)) & (np.abs(z_g - F32(cz_s)) < F32(rz_s * 2.5))
+                if m_s.any():
+                    mi = np.flatnonzero(m_s)
+                    sh[mi] *= F32(1.0) - F32(amp_s) * np.exp(
+                        -(((x_g[mi] - F32(cx_s)) * F32(1.0 / rx_s)) ** 2 + ((z_g[mi] - F32(cz_s)) * F32(1.0 / rz_s)) ** 2)
+                    )
+
+            g_lit *= sh[:, None]
             out_rgb[gi] = g_lit
             if not look["has_ocean"]:
                 out_mat[gi] = np.where(inner_w < F32(0.35), U8(MAT_FOLIAGE), U8(MAT_TERRAIN))
 
-        mist_t = F32(1.0) - np.exp(-np.square(tg * F32(0.0155)))
-        out_rgb = out_rgb + (look["fog_col"] - out_rgb) * mist_t[:, None]
+        mist_t = F32(1.0) - np.exp(-np.square(tg * F32(0.0150)))
+        out_rgb += (look["fog_col"] - out_rgb) * mist_t[:, None]
 
         fb.rgb[gy, gx] = out_rgb
         fb.zbuf[gy, gx] = tg
         fb.matbuf[gy, gx] = out_mat
 
-    # -- 3D forest / palms / grass -----------------------------------------
+    # -- 3D forest / palms / grass (precomputed static lighting -> 4x faster!) --
     def _draw_foliage_cloud(
         self,
         fb: FrameBuffer3D,
         cam: Camera3D,
         cloud: dict[str, np.ndarray],
+        lit_cache: dict[str, np.ndarray],
         look: dict,
-        fire_pos: np.ndarray,
         fire_col: np.ndarray,
-        claude_pos: np.ndarray,
         claude_col: np.ndarray,
         wind: float,
         mat_id: int = MAT_FOLIAGE,
@@ -1809,7 +2115,6 @@ class CampfireScene(Scene):
         if len(pos) == 0:
             return
         t = self.t
-        # Steady breeze sway + passing directional summer wind gusts!
         gust_lean = F32(self._wind_x * 0.65)
         sway = cloud["sway"] * (np.sin(F32(t * 1.25) + cloud["ph"]) * F32(wind) + gust_lean)
         p = pos.copy()
@@ -1819,37 +2124,28 @@ class CampfireScene(Scene):
         sx, sy, depth, valid = cam.project(p)
         if not valid.any():
             return
-        idx = np.flatnonzero(valid)
-        p_v = p[idx]
-        n_v = cloud["nrm"][idx]
-        c_v = cloud["col"][idx]
+        # Early screen-bounds cull BEFORE lighting math!
+        rad_all = cam.pixel_radius(cloud["rad"], depth)
+        W, H = fb.W, fb.H
+        vis = valid & (sx + rad_all >= F32(0.0)) & (sx - rad_all < F32(W)) & (sy + rad_all >= F32(0.0)) & (sy - rad_all < F32(H))
+        if not vis.any():
+            return
+        idx = np.flatnonzero(vis)
         d_v = depth[idx]
-        rad_px = cam.pixel_radius(cloud["rad"][idx], d_v)
 
-        mdir = look["moon_dir"]
-        ndl = np.maximum(n_v @ mdir, F32(0.0))
-        hemi = F32(0.5) * (n_v[:, 1] + F32(1.0))
-        amb = look["amb_gnd"] * (F32(1.0) - hemi[:, None]) + look["amb_sky"] * hemi[:, None]
-        lit = c_v * (amb + look["moon_light"] * F32(self._moon_cloud_dim) * (ndl * F32(0.95))[:, None])
+        # Ultra-fast linear blend of precomputed ambient, moon, warm fire-bounce & Claude spill!
+        lit = (
+            lit_cache["amb"][idx]
+            + lit_cache["moon"][idx] * F32(self._moon_cloud_dim)
+            + lit_cache["fire_w"][idx] * fire_col[None, :]
+            + lit_cache["claude_w"][idx] * claude_col[None, :]
+        )
+        ft = F32(1.0) - np.exp(-np.square(d_v * F32(0.017)))
+        lit += (look["fog_col"] - lit) * ft[:, None]
 
-        dv = fire_pos[None, :] - p_v
-        d2 = np.sum(dv * dv, axis=-1)
-        dist = np.sqrt(np.maximum(d2, F32(0.25)))
-        ndf = np.maximum(np.sum(n_v * (dv / dist[:, None]), axis=-1), F32(0.0))
-        att = (F32(1.0) / (F32(1.0) + d2 / F32(13.5))) * np.clip(F32(1.0) - dist / F32(15.0), F32(0.0), F32(1.0))
-        lit = lit + c_v * fire_col[None, :] * ((F32(0.28) + F32(0.72) * ndf) * att * F32(0.95))[:, None]
+        fb.get_stamper().stamp_discs(fb, sx[idx], sy[idx], d_v, rad_all[idx], lit, mat_id=mat_id, dome=dome)
 
-        dvc = claude_pos[None, :] - p_v
-        d2c = np.sum(dvc * dvc, axis=-1)
-        att_c = F32(1.0) / (F32(1.0) + d2c / F32(3.0))
-        lit = lit + c_v * claude_col[None, :] * (att_c * F32(0.32))[:, None]
-
-        ft = F32(1.0) - np.exp(-np.square(d_v * F32(0.018)))
-        lit = lit + (look["fog_col"] - lit) * ft[:, None]
-
-        fb.get_stamper().stamp_discs(fb, sx[idx], sy[idx], d_v, rad_px, lit, mat_id=mat_id, dome=dome)
-
-    # -- 3D props: tent, tiki torches, boombox, string lights, logs --------
+    # -- 3D props: Ark, unified static camp mesh, tent, boombox EQ, fairy lights --
     def _draw_props(
         self,
         fb: FrameBuffer3D,
@@ -1857,295 +2153,139 @@ class CampfireScene(Scene):
         look: dict,
         telem: Telemetry,
         point_lights: list,
-        fire_pos: np.ndarray,
         fire_col: np.ndarray,
-        claude_pos: np.ndarray,
         claude_col: np.ndarray,
     ) -> None:
         t = self.t
+        vkey = self._var_key()
         mdir = look["moon_dir"]
         lcol = look["moon_light"] * F32(self._moon_cloud_dim)
         asky = look["amb_sky"]
         agnd = look["amb_gnd"]
         fcol = look["fog_col"]
-        bark_a = np.array([0.22, 0.14, 0.09], F32)
-        bark_b = np.array([0.16, 0.10, 0.07], F32)
-        wood_cut = np.array([0.52, 0.36, 0.21], F32)
         fire_only = point_lights[:1]
+        splats = self._splats
 
         # 0. Monumental Landed StasisKit Space Ark resting on far moonlit shore/plateau!
-        # Drawn before foreground trees/props so pines, palms & companions Z-occlude it cleanly.
-        self._arks[self._var_key()].draw(fb, cam, look, t, self._pad_s, self._moon_cloud_dim)
+        self._arks[vkey].draw(fb, cam, look, t, self._pad_s, self._moon_cloud_dim, splats=splats)
 
-        # 1. Trees (Pines or Beach Palms) — matte bark (spec=0.0) + fire_only for crisp speed
+        # 1. ALL static campsite geometry (trunks, boulders, fire logs, sitting logs, firewood,
+        #    boombox stump/chassis, craft bench, tea stump/tray, surfboard, tiki posts) in ONE draw call!
+        ember_gain = 0.90 + 0.24 * self._bass_s + 0.26 * self._stoke_boost + 0.14 * self._kick_s
+        self._static_props[vkey].draw(fb, cam, look, fire_only, ember_gain, self._moon_cloud_dim)
+
+        # 2. Foliage clouds (pines/grass or beach palms) with precomputed fire-bounce & moon-rim!
         if look["has_palms"]:
-            trunks, cloud = self._palms_beach
-            trunk_col = np.array([0.29, 0.21, 0.14], F32)
-            for p0, p1, r0, r1 in trunks:
-                draw_capsule_3d(
-                    fb, cam, p0, p1, r0, trunk_col, r1=r1, color_b=bark_a,
-                    mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol,
-                    amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-                )
             self._draw_foliage_cloud(
-                fb, cam, cloud, look, fire_pos, fire_col, claude_pos, claude_col,
+                fb, cam, self._foliage_clouds[vkey], self._foliage_lit[vkey],
+                look, fire_col, claude_col,
                 wind=0.95 + 0.45 * self._gust_strength, mat_id=MAT_FOLIAGE, dome=0.26,
             )
+            # Vectorized tiki torch flames queued straight into shared SplatCollector!
+            tk_pts = self._tiki_tops + np.stack(
+                (
+                    F32(0.03) * np.sin(F32(t * 7.5) + self._tiki_idx * F32(1.9)) + F32(0.06 * self._wind_x),
+                    F32(0.24) + F32(0.035) * np.sin(F32(t * 11.0) + self._tiki_idx),
+                    np.zeros(len(self._tiki_idx), F32),
+                ),
+                axis=1,
+            )
+            tk_g = F32(0.92 + 0.18 * self._kick_s) + F32(0.16) * np.sin(F32(t * 9.5) + self._tiki_idx * F32(2.3))
+            splats.add(tk_pts, 0.30, _TIKI_OUTER_COL[None, :] * (F32(0.50) * tk_g)[:, None], min_px=1.2, max_px=3.6, z_bias=0.0, mat_id=MAT_FLAME)
+            splats.add(tk_pts, 0.13, _TIKI_CORE_COL[None, :] * (F32(1.12) * tk_g)[:, None], min_px=0.8, max_px=1.9, z_bias=0.05, mat_id=MAT_FLAME)
         else:
-            trunks, cloud = self._pines_lake if look["has_lake"] else self._pines_meadow
-            for p0, p1, r0, r1 in trunks:
-                draw_capsule_3d(
-                    fb, cam, p0, p1, r0, bark_a, r1=r1, color_b=bark_b,
-                    mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol,
-                    amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-                )
             self._draw_foliage_cloud(
-                fb, cam, cloud, look, fire_pos, fire_col, claude_pos, claude_col,
+                fb, cam, self._foliage_clouds[vkey], self._foliage_lit[vkey],
+                look, fire_col, claude_col,
                 wind=0.65 + 0.42 * self._gust_strength, mat_id=MAT_FOLIAGE, dome=0.32,
             )
             self._draw_foliage_cloud(
-                fb, cam, self._grass, look, fire_pos, fire_col, claude_pos, claude_col,
+                fb, cam, self._grass, self._grass_lit[vkey],
+                look, fire_col, claude_col,
                 wind=0.75 + 0.35 * self._gust_strength, mat_id=MAT_FOLIAGE, dome=0.22,
             )
 
-        # 2. Cozy Glowing Camping Tent OR Beach Surfboard + 4 Tiki Torches
+        # 3. Cozy Glowing Camping Tent (only on lakeside & pine_meadow)
         if look["has_tent"]:
-            key = self.variants[self.variant % len(self.variants)]
-            tv, tt, tc, tem, tm = self._tent_meshes[key]
+            tv, tt, tc, tem, tm = self._tent_meshes[vkey]
             t_flick = F32(0.92 + 0.08 * math.sin(t * 3.4 + 0.8) + 0.08 * self._pad_s)
             rasterize_triangles(
                 fb, cam, tv, tt, tc, mat_ids=tm, light_dir=mdir, light_col=lcol,
-                amb_sky=asky, amb_gnd=agnd, point_lights=point_lights,
+                amb_sky=asky, amb_gnd=agnd, point_lights=fire_only,
                 fog_col=fcol, fog_dist=42.0, cull_back=False, emissive=tem * t_flick, spec_strength=0.05,
             )
-            dsx, dsy, ddep, dok = cam.project(self._tent_door_pos)
-            if bool(dok):
-                fb.get_stamper().soft_splat(
-                    fb, dsx, dsy, ddep - F32(0.15), cam.pixel_radius(0.68, ddep),
-                    np.array([0.85, 0.48, 0.14], F32) * F32(0.45 * t_flick),
-                    additive=True, mat_id=MAT_GLOW, depth_test=True,
-                )
-        else:
-            sb_c = v3(-4.15, 0.92, -1.55)
-            R_sb = _rot_y(0.62)
-            draw_ellipsoid_3d(
-                fb, cam, sb_c, (0.30, 1.06, 0.075), np.array([0.24, 0.78, 0.90], F32), rot=R_sb,
-                mat_id=MAT_METAL, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-                point_lights=fire_only, spec=0.45, rim_color=look["moon_halo"], rim_strength=0.24,
+            splats.add(
+                self._tent_door_pos, 0.72, _TENT_DOOR_GLOW * F32(0.48 * float(t_flick)),
+                min_px=1.8, max_px=7.0, z_bias=0.15, mat_id=MAT_GLOW,
             )
-            draw_capsule_3d(
-                fb, cam, v3(-4.12, 0.12, -1.50), v3(-4.12, 1.82, -1.50), 0.065,
-                np.array([0.98, 0.62, 0.28], F32), mat_id=MAT_CHAR,
-                light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd, point_lights=fire_only,
-            )
-            bamboo = np.array([0.46, 0.34, 0.18], F32)
-            cup_c = np.array([0.32, 0.22, 0.11], F32)
-            st = fb.get_stamper()
-            tk_fl_pts = np.empty((len(self._tiki_posts), 3), F32)
-            tk_fl_g = np.empty(len(self._tiki_posts), F32)
-            for ti, tp in enumerate(self._tiki_posts):
-                top = tp + v3(0.0, 1.88, 0.0)
-                draw_capsule_3d(
-                    fb, cam, tp, top, 0.046, bamboo, r1=0.040, mat_id=MAT_WOOD,
-                    light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-                )
-                draw_ellipsoid_3d(
-                    fb, cam, top + v3(0.0, 0.06, 0.0), (0.10, 0.12, 0.10), cup_c,
-                    mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-                    point_lights=fire_only, spec=0.0,
-                )
-                tk_fl_pts[ti] = top + v3(
-                    0.03 * math.sin(t * 7.5 + ti * 1.9) + 0.06 * self._wind_x,
-                    0.22 + 0.035 * math.sin(t * 11.0 + ti),
-                    0.0,
-                )
-                tk_fl_g[ti] = F32(0.88 + 0.16 * math.sin(t * 9.5 + ti * 2.3) + 0.18 * self._kick_s)
-            fx, fy, fd, fok = cam.project(tk_fl_pts)
-            if fok.any():
-                fi = np.flatnonzero(fok)
-                st.soft_splat(
-                    fb, fx[fi], fy[fi], fd[fi], np.minimum(F32(3.6), cam.pixel_radius(0.28, fd[fi])),
-                    np.array([1.0, 0.44, 0.08], F32)[None, :] * (F32(0.46) * tk_fl_g[fi])[:, None],
-                    additive=True, mat_id=MAT_FLAME,
-                )
-                st.soft_splat(
-                    fb, fx[fi], fy[fi], fd[fi] - F32(0.05), np.minimum(F32(1.8), cam.pixel_radius(0.12, fd[fi])),
-                    np.array([1.0, 0.92, 0.64], F32)[None, :] * (F32(1.05) * tk_fl_g[fi])[:, None],
-                    additive=True, mat_id=MAT_FLAME,
-                )
 
-        # 3. Retro Portable Boombox / Synth Deck on a Rustic Tree Stump
-        stump_top = self._boom_stump_pos + v3(0.0, 0.52, 0.0)
-        draw_capsule_3d(
-            fb, cam, self._boom_stump_pos, stump_top, 0.29, bark_a, r1=0.26, color_b=bark_b,
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-            point_lights=fire_only, spec=0.05,
-        )
-        draw_ellipsoid_3d(
-            fb, cam, stump_top + v3(0.0, 0.02, 0.0), (0.27, 0.045, 0.27), wood_cut,
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-            point_lights=fire_only, spec=0.06,
-        )
-        bv, bt, bc = self._boom_box
-        rasterize_triangles(
-            fb, cam, bv, bt, bc, mat_ids=MAT_METAL, light_dir=mdir, light_col=lcol,
-            amb_sky=asky, amb_gnd=agnd, point_lights=point_lights[:2],
-            fog_col=fcol, fog_dist=48.0, spec_strength=0.35,
-        )
-        Rb = _rot_y(self._boom_yaw)
-        bcen = self._boom_center
-        hl = bcen + Rb @ v3(-0.29, 0.29, 0.0)
-        hr = bcen + Rb @ v3(0.29, 0.29, 0.0)
-        h_p0 = np.stack((bcen + Rb @ v3(-0.29, 0.19, 0.0), hl, hr), axis=0)
-        h_p1 = np.stack((hl, hr, bcen + Rb @ v3(0.29, 0.19, 0.0)), axis=0)
-        draw_line_3d(fb, cam, h_p0, h_p1, v3(0.62, 0.68, 0.76), width_px=1.1, mat_id=MAT_METAL)
+        # 4. Dynamic Boombox details (chrome handle, thumping glowing speaker rings & live VU equalizer bars!)
+        draw_line_3d(fb, cam, self._boom_h_p0, self._boom_h_p1, _HANDLE_COL, width_px=1.1, mat_id=MAT_METAL)
 
-        thump = 0.020 * self._kick_s + 0.012 * self._bass_s + 0.012 * self._boom_tweak_glow
-        for sx_sp in (-0.27, 0.27):
-            sp_c = bcen + Rb @ v3(sx_sp, -0.01, 0.145 + thump)
-            draw_ellipsoid_3d(
-                fb, cam, sp_c, (0.12 + thump * 0.4, 0.12 + thump * 0.4, 0.04),
-                v3(0.06, 0.07, 0.11), rot=Rb, mat_id=MAT_METAL,
-                light_dir=mdir, light_col=lcol, point_lights=fire_only, spec=0.4,
-            )
-            ring_col = NEON["cyan"] if sx_sp < 0 else NEON["pink"]
-            draw_ellipsoid_3d(
-                fb, cam, sp_c + Rb @ v3(0.0, 0.0, 0.022), (0.048, 0.048, 0.025),
-                ring_col, rot=Rb, mat_id=MAT_GLOW, light_dir=mdir,
-                emissive=0.48 + 0.45 * self._kick_s + 0.50 * self._boom_tweak_glow,
-            )
+        thump = 0.022 * self._kick_s + 0.012 * self._bass_s + 0.012 * self._boom_tweak_glow
+        spkr_em = F32(0.95 + 0.55 * self._kick_s + 0.50 * self._boom_tweak_glow)
+        sp_pts = self._spkr_glow_base + F32(thump) * self._spkr_fwd[None, :]
+        splats.add(sp_pts, 0.085 + thump * 0.6, self._spkr_cols * spkr_em, min_px=0.95, max_px=2.2, z_bias=0.05, mat_id=MAT_GLOW)
+
         fft = np.asarray(telem.fft_bands, F32).ravel()
-        n_bars = 5
-        p0_bars = np.empty((n_bars, 3), F32)
-        p1_bars = np.empty((n_bars, 3), F32)
-        c_bars = np.empty((n_bars, 3), F32)
-        for bi in range(n_bars):
-            u = (bi / max(1, n_bars - 1)) - 0.5
-            lv = self._safe_f(fft[min(bi * 3, len(fft) - 1)] if len(fft) else 0.4, 0.12, 1.0, 0.35)
-            bh = 0.03 + 0.19 * lv
-            lx = u * 0.21
-            p0_bars[bi] = bcen + Rb @ v3(lx, -0.10, 0.165)
-            p1_bars[bi] = bcen + Rb @ v3(lx, -0.10 + bh, 0.165)
-            c_bars[bi] = NEON["cyan"] * F32(1.0 - bi / (n_bars - 1)) + NEON["pink"] * F32(bi / (n_bars - 1))
-        draw_line_3d(fb, cam, p0_bars, p1_bars, c_bars * F32(0.82 + 0.25 * self._boom_tweak_glow),
-                     width_px=1.05, mat_id=MAT_GLOW, additive=True, glow=0.14)
+        n_fft = len(fft)
+        bh = np.empty(5, F32)
+        for bi in range(5):
+            lv = self._safe_f(fft[min(bi * 3, n_fft - 1)] if n_fft else 0.4, 0.14, 1.0, 0.35)
+            bh[bi] = F32(0.035 + 0.20 * lv)
+        p1_bars = self._eq_base + bh[:, None] * self._eq_up[None, :]
+        draw_line_3d(
+            fb, cam, self._eq_base, p1_bars,
+            self._eq_cols * F32(0.88 + 0.25 * self._boom_tweak_glow),
+            width_px=1.1, mat_id=MAT_GLOW, additive=True, glow=0.14,
+        )
 
-        # 4. Festive Warm String Fairy Lights (swaying with live breeze gusts!)
-        strands = self._strands_beach if look["has_palms"] else self._strands_forest
-        bulb_pal = (
-            np.array([1.00, 0.84, 0.46], F32),
-            np.array([1.00, 0.68, 0.34], F32),
-            np.array([1.00, 0.90, 0.64], F32),
-            np.array([1.00, 0.62, 0.52], F32),
-            np.array([0.62, 0.92, 1.00], F32),
-        )
-        wire_col = np.array([0.08, 0.10, 0.14], F32)
-        st = fb.get_stamper()
-        bulb_pts = []
-        bulb_cols = []
-        for s_idx, pts_base in enumerate(strands):
-            n_p = len(pts_base)
-            u = np.linspace(0.0, 1.0, n_p, dtype=F32)
-            sway_amp = 0.09 * math.sin(t * 1.45 + s_idx * 1.4) + 0.16 * self._wind_x
-            sway_s = F32(sway_amp) * np.sin(u * F32(math.pi))
-            pts = pts_base.copy()
-            pts[:, 2] += sway_s
-            pts[:, 0] += sway_s * F32(0.42)
-            draw_line_3d(fb, cam, pts[:-1], pts[1:], wire_col, width_px=0.80, mat_id=MAT_WOOD, alpha=0.65)
-            for bi in range(1, n_p - 1):
-                tw = 0.72 + 0.28 * math.sin(t * 3.8 + s_idx * 2.1 + bi * 1.3) + 0.30 * self._hat_s + 0.20 * self._lead_s
-                bulb_pts.append(pts[bi])
-                bulb_cols.append(bulb_pal[(s_idx * 3 + bi) % len(bulb_pal)] * F32(tw))
+        # 5. Festive Warm String Fairy Lights (ALL 4 strands batched in 1 draw_line_3d + SplatCollector!)
+        sd = self._strand_data_beach if look["has_palms"] else self._strand_data_forest
+        sway_amp = F32(0.09) * np.sin(F32(t * 1.45) + sd["sidx"] * F32(1.4)) + F32(0.16 * self._wind_x)
+        sway_s = sway_amp * sd["sin_u"]
+        pts = sd["pts"].copy()
+        pts[:, 2] += sway_s
+        pts[:, 0] += sway_s * F32(0.42)
+        draw_line_3d(fb, cam, pts[sd["seg0"]], pts[sd["seg1"]], _WIRE_COL, width_px=0.80, mat_id=MAT_WOOD, alpha=0.62)
 
-        if bulb_pts:
-            bp = np.asarray(bulb_pts, F32)
-            bc_arr = np.asarray(bulb_cols, F32)
-            bsx, bsy, bdep, bok = cam.project(bp)
-            if bok.any():
-                bi = np.flatnonzero(bok)
-                r_halo = np.clip(cam.pixel_radius(0.17, bdep[bi]), F32(1.1), F32(3.2))
-                r_core = np.clip(cam.pixel_radius(0.07, bdep[bi]), F32(0.55), F32(1.3))
-                st.soft_splat(fb, bsx[bi], bsy[bi], bdep[bi], r_halo, bc_arr[bi] * F32(0.32), additive=True, mat_id=MAT_GLOW)
-                st.soft_splat(fb, bsx[bi], bsy[bi], bdep[bi] - F32(0.05), r_core, bc_arr[bi] * F32(1.02), additive=True, mat_id=MAT_GLOW)
+        b_pts = pts[sd["bidx"]]
+        tw = F32(0.76 + 0.30 * self._hat_s + 0.20 * self._lead_s) + F32(0.28) * np.sin(F32(t * 3.8) + sd["bph"])
+        b_cols = sd["bcol"] * tw[:, None]
+        splats.add(b_pts, 0.18, b_cols * F32(0.36), min_px=1.1, max_px=3.2, z_bias=0.0, mat_id=MAT_GLOW)
+        splats.add(b_pts, 0.075, b_cols * F32(1.10), min_px=0.60, max_px=1.35, z_bias=0.05, mat_id=MAT_GLOW)
 
-        # 5. Sitting Logs (Left under Gemma, Right under Neon) + Firewood Stack
-        log_bark = np.array([0.28, 0.18, 0.11], F32)
-        log_dark = np.array([0.19, 0.12, 0.08], F32)
-        l0, l1 = v3(-2.62, 0.23, 0.78), v3(-1.44, 0.23, -0.32)
-        draw_capsule_3d(
-            fb, cam, l0, l1, 0.23, log_bark, r1=0.22, color_b=log_dark,
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-            point_lights=fire_only, spec=0.0,
-        )
-        draw_ellipsoid_3d(
-            fb, cam, l0, (0.20, 0.20, 0.08), wood_cut, rot=_rot_y(0.75),
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-        )
-        r0, r1 = v3(1.46, 0.23, -0.24), v3(2.66, 0.23, 0.82)
-        draw_capsule_3d(
-            fb, cam, r0, r1, 0.22, log_dark, r1=0.23, color_b=log_bark,
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-            point_lights=fire_only, spec=0.0,
-        )
-        draw_ellipsoid_3d(
-            fb, cam, r1, (0.20, 0.20, 0.08), wood_cut, rot=_rot_y(-0.75),
-            mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-        )
-        for fy_off, fx_off in ((0.09, -0.10), (0.20, -0.02)):
-            draw_capsule_3d(
-                fb, cam, v3(-1.45 + fx_off, fy_off, -1.65), v3(-0.92 + fx_off, fy_off, -1.95),
-                0.095, log_bark, mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol,
-                amb_sky=asky, amb_gnd=agnd, point_lights=fire_only, spec=0.0,
-            )
-
-        # 5B. Cozy Craft Workbench (+ hanging paper lanterns) & Moonlit Tea Corner!
+        # 6. Cozy Craft Workbench dynamics (+ hanging paper lanterns) & Moonlit Tea Corner!
         self._craft_station.draw(
             fb, cam, look, fire_only, t,
             active=(self._party_mode == "craft_tea"),
             craft_count=self._craft_count,
             wind_x=self._wind_x,
+            splats=splats,
         )
         self._tea_corner.draw(
             fb, cam, look, fire_only, t,
             active=(self._party_mode in ("tea_party", "craft_tea")),
             wind_x=self._wind_x,
+            splats=splats,
         )
 
-        # 6. Hero Campfire Ring Boulders, Glowing Coal Bed & Crossed Charred Timber Logs
-        for cen, rad, rot, col in self._stones:
-            draw_ellipsoid_3d(
-                fb, cam, cen, rad, col, rot=rot, mat_id=MAT_TERRAIN,
-                light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-                point_lights=fire_only, spec=0.0, rim_color=look["moon_halo"], rim_strength=0.14,
-            )
-
+        # 7. Glowing Coal Ember Bed & Hot Timber Log Tips
         csx, csy, cdep, cok = cam.project(self._coal_pos)
         if cok.any():
             ci = np.flatnonzero(cok)
-            pulse = F32(0.76 + 0.24 * np.sin(F32(t * 4.2) + self._coal_ph[ci]) + 0.30 * self._bass_s + 0.22 * self._stoke_boost)
+            pulse = F32(0.80 + 0.30 * self._bass_s + 0.25 * self._stoke_boost) + F32(0.24) * np.sin(F32(t * 4.2) + self._coal_ph[ci])
             c_rgb = np.stack(
-                [F32(1.05) * pulse, F32(0.32 + 0.16 * self._kick_s) * pulse, F32(0.04) * pulse], axis=-1
+                [F32(1.12) * pulse, F32(0.35 + 0.16 * self._kick_s) * pulse, F32(0.04) * pulse], axis=-1
             )
-            st.stamp_discs(fb, csx[ci], csy[ci], cdep[ci], cam.pixel_radius(self._coal_rad[ci], cdep[ci]),
-                           c_rgb, mat_id=MAT_FLAME, dome=0.25)
+            fb.get_stamper().stamp_discs(
+                fb, csx[ci], csy[ci], cdep[ci],
+                cam.pixel_radius(self._coal_rad[ci], cdep[ci]),
+                c_rgb, mat_id=MAT_FLAME, dome=0.25,
+            )
 
-        char_col = np.array([0.13, 0.08, 0.06], F32)
-        ember_tip = np.array([0.96, 0.36, 0.06], F32) * F32(0.85 + 0.25 * self._bass_s + 0.25 * self._stoke_boost)
-        tip_pts = np.empty((len(self._fire_logs), 3), F32)
-        for li, (p0, p1, r0, r1) in enumerate(self._fire_logs):
-            draw_capsule_3d(
-                fb, cam, p0, p1, r0, char_col, r1=r1, color_b=ember_tip,
-                mat_id=MAT_WOOD, light_dir=mdir, light_col=lcol, amb_sky=asky, amb_gnd=agnd,
-                point_lights=fire_only, spec=0.08,
-            )
-            tip_pts[li] = p1
-        tx, ty, td, tok = cam.project(tip_pts)
-        if tok.any():
-            ti = np.flatnonzero(tok)
-            st.soft_splat(
-                fb, tx[ti], ty[ti], td[ti] - F32(0.05), cam.pixel_radius(0.14, td[ti]),
-                ember_tip * F32(0.75), additive=True, mat_id=MAT_FLAME,
-            )
+        ember_tip_glow = np.array([1.05, 0.40, 0.06], F32) * F32(0.75 * ember_gain)
+        splats.add(self._fire_log_tips, 0.15, ember_tip_glow, min_px=0.9, max_px=2.8, z_bias=0.05, mat_id=MAT_FLAME)
 
     # -- The 3 AI Companions (Reference Gemma-chan, Sleek Neon-chan, Stick-Body Claude!)
     def _draw_companions(
@@ -2155,7 +2295,6 @@ class CampfireScene(Scene):
         look: dict,
         telem: Telemetry,
         char_lights: list,
-        claude_pos: np.ndarray,
         fire_col: np.ndarray,
     ) -> None:
         t = self.t
@@ -2165,6 +2304,7 @@ class CampfireScene(Scene):
         is_drop = bool(telem.is_drop) or self._energy_s > 0.68
         bob = 0.028 * self._kick_s + 0.015 * math.sin(beat_ph * 2.0 * math.pi)
         sway_h = 0.09 * math.sin(t * 2.1) + 0.12 * self._snare_s + 0.14 * self._wind_x
+        splats = self._splats
 
         blink_g = (t % 4.3) > 4.14
         blink_n = ((t + 1.9) % 5.1) > 4.94
@@ -2176,7 +2316,7 @@ class CampfireScene(Scene):
         g_sc = 1.26 if g_swimming else 1.22
         g_hop = 0.0
         if pm == "dance_floor" and not g_swimming:
-            g_hop = 0.065 * self._kick_s + 0.045 * abs(math.sin(beat_ph * math.pi))
+            g_hop = 0.068 * self._kick_s + 0.048 * abs(math.sin(beat_ph * math.pi))
         elif pm == "party_sparklers" and not g_swimming:
             g_hop = 0.032 * self._kick_s
         elif g_swimming:
@@ -2216,7 +2356,6 @@ class CampfireScene(Scene):
             g_expr = "happy" if self._lead_s > 0.60 else "smug"
 
         Rg = _rot_y(g_yaw)
-        # Seated slender white tights & glossy black Mary Janes ONLY when seated on her log!
         if g_seated:
             for sx in (-1.0, 1.0):
                 knee = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.11, 0.30, 0.28))
@@ -2224,14 +2363,13 @@ class CampfireScene(Scene):
                 shoe = g_pos + F32(g_sc) * (Rg @ v3(sx * 0.12, 0.025, 0.40))
                 draw_capsule_3d(
                     fb, cam, knee, ankle, 0.048 * g_sc, GEMMA["tights"], r1=0.040 * g_sc, color_b=GEMMA["tights_sh"],
-                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.10,
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.08,
                 )
                 draw_ellipsoid_3d(
                     fb, cam, shoe, (0.054 * g_sc, 0.042 * g_sc, 0.088 * g_sc), GEMMA["shoe"], rot=Rg,
-                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.45,
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.35,
                 )
 
-        # Expressive multi-activity arm choreography for Gemma-chan!
         show_stick = False
         show_teacup_g = False
         show_sparkler_g = False
@@ -2247,7 +2385,7 @@ class CampfireScene(Scene):
             show_sparkler_g = True
         elif pm == "moonlit_swim":
             g_arm_l, g_arm_r = "wave", "hip"
-        else:  # "tea_party" (steaming teacup + classic roasting/teasing micro-beats!)
+        else:
             show_teacup_g = g_seated
             g_arm_l = "tea" if g_seated else "hip"
             if g_act in ("roast", "admire", "stoke") and g_seated:
@@ -2266,27 +2404,23 @@ class CampfireScene(Scene):
             outfit=look["gemma_outfit"], expr=g_expr, arm_l=g_arm_l, arm_r=g_arm_r,
             head_bob=bob, hair_sway=sway_h, light_dir=mdir, point_lights=char_lights,
             glowstick=None, t=t, seated=g_seated, backpack=False,
-            lod=0 if g_swimming else 1,
+            lod=0,
         )
 
-        # Concentric glowing silver moonlit water ripples & splash droplets when Gemma swims!
         if g_swimming:
-            draw_swim_ripples(fb, cam, float(g_pos[0]), float(g_pos[2]), t, look["moon_col"], fire_col)
+            draw_swim_ripples(fb, cam, float(g_pos[0]), float(g_pos[2]), t, look["moon_col"], fire_col, splats=splats)
 
-        # Gemma's steaming porcelain teacup in her left hand!
         if show_teacup_g:
             y_off_g = -0.34 if g_seated else 0.0
             hnd_l = g_pos + F32(g_sc) * (Rg @ v3(-0.135, 1.13 + y_off_g + 0.04 * math.sin(t * 2.2), 0.29))
-            draw_teacup_in_hand(fb, cam, hnd_l, mdir, char_lights, t, cup_col=(0.98, 0.95, 0.88))
+            draw_teacup_in_hand(fb, cam, hnd_l, mdir, char_lights, t, cup_col=(0.98, 0.95, 0.88), splats=splats)
 
-        # Gemma's blazing golden fizzing summer sparkler!
         if show_sparkler_g:
             y_off_g = -0.34 if g_seated else 0.0
             sw_l = 0.10 * math.sin(t * 7.5 - 1.0)
             hnd_l = g_pos + F32(g_sc) * (Rg @ v3(-(0.405 + sw_l), 1.48 + y_off_g, 0.21))
-            draw_sparkler_in_hand(fb, cam, hnd_l, Rg, g_sc, t, side=-1)
+            draw_sparkler_in_hand(fb, cam, hnd_l, Rg, g_sc, t, side=-1, splats=splats)
 
-        # Gemma's 3D wooden marshmallow roasting stick (smoothly browns as she roasts, then lifts!)
         if show_stick:
             sw_r = 0.025 * math.sin(t * 2.8)
             if g_act == "admire":
@@ -2297,32 +2431,26 @@ class CampfireScene(Scene):
                 stoke_dip = -0.18 if g_act == "stoke" else 0.0
                 m_bob = 0.04 * math.sin(t * 2.8) + 0.025 * self._kick_s
                 stick_tip = v3(-0.62, 0.82 + m_bob + stoke_dip, 0.18)
-            draw_capsule_3d(
-                fb, cam, hand_r, stick_tip, 0.015, v3(0.48, 0.34, 0.19), r1=0.010,
-                mat_id=MAT_WOOD, light_dir=mdir, point_lights=char_lights, spec=0.05,
-            )
+            draw_line_3d(fb, cam, hand_r, stick_tip, _STICK_WOOD_COL, width_px=1.05, mat_id=MAT_WOOD)
             if g_act != "stoke":
                 tc_w = float(self._mallow_toast)
-                m_raw = np.array([1.00, 0.97, 0.90], F32)
-                m_gold = np.array([0.96, 0.72, 0.38], F32)
-                m_caramel = np.array([0.74, 0.44, 0.18], F32)
                 m_col = (
-                    m_raw * F32(1.0 - tc_w * 2.0) + m_gold * F32(tc_w * 2.0)
+                    _MALLOW_RAW * F32(1.0 - tc_w * 2.0) + _MALLOW_GOLD * F32(tc_w * 2.0)
                     if tc_w < 0.5
-                    else m_gold * F32(2.0 - tc_w * 2.0) + m_caramel * F32(tc_w * 2.0 - 1.0)
+                    else _MALLOW_GOLD * F32(2.0 - tc_w * 2.0) + _MALLOW_CARAMEL * F32(tc_w * 2.0 - 1.0)
                 )
                 draw_ellipsoid_3d(
-                    fb, cam, stick_tip, (0.066, 0.056, 0.066), m_col,
+                    fb, cam, stick_tip, (0.068, 0.058, 0.068), m_col,
                     mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights,
-                    emissive=np.array([0.22, 0.14, 0.06], F32), spec=0.12,
+                    emissive=_MALLOW_EM, spec=0.12,
                 )
 
         if show_glowstick_g:
             sw_r = 0.10 * math.sin(t * 7.5 + 1.0)
             hand_r = g_pos + F32(g_sc) * (Rg @ v3(0.405 + sw_r, 1.14, 0.21))
             gtip = hand_r + F32(g_sc) * (Rg @ v3(0.08, 0.25, 0.06))
-            draw_line_3d(fb, cam, hand_r, gtip, GEMMA["accent"], width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.32)
-            draw_line_3d(fb, cam, hand_r, gtip, v3(0.95, 0.98, 1.0), width_px=0.65, mat_id=MAT_GLOW, additive=True)
+            draw_line_3d(fb, cam, hand_r, gtip, GEMMA["accent"], width_px=1.25, mat_id=MAT_GLOW, additive=True, glow=0.28)
+            draw_line_3d(fb, cam, hand_r, gtip, _GLOW_WHITE, width_px=0.65, mat_id=MAT_GLOW, additive=True)
 
         # ---- 2. Sleek Upgraded Neon-chan (All 5 Procedural Activities!) ----
         n_wd = self._water_depth_at(float(self._neon_pos[0]), float(self._neon_pos[2]), look)
@@ -2331,7 +2459,7 @@ class CampfireScene(Scene):
         n_sc = 1.26 if n_swimming else 1.20
         n_hop = 0.0
         if pm == "dance_floor" and not n_swimming:
-            n_hop = 0.060 * self._kick_s + 0.042 * abs(math.cos(beat_ph * math.pi))
+            n_hop = 0.062 * self._kick_s + 0.044 * abs(math.cos(beat_ph * math.pi))
         elif pm == "party_sparklers" and not n_swimming:
             n_hop = 0.028 * self._kick_s
         elif n_swimming:
@@ -2367,7 +2495,6 @@ class CampfireScene(Scene):
             n_expr = "idle"
 
         Rn = _rot_y(n_yaw)
-        # Seated lower legs & glowing cyan/pink-soled midnight boots ONLY when seated!
         if n_seated:
             for sx in (-1.0, 1.0):
                 knee = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.12, 0.30, 0.35))
@@ -2375,12 +2502,12 @@ class CampfireScene(Scene):
                 toe = n_pos + F32(n_sc) * (Rn @ v3(sx * 0.13, 0.03, 0.50))
                 draw_capsule_3d(
                     fb, cam, knee, ankle, 0.050 * n_sc, NEON["jacket"], r1=0.046 * n_sc, color_b=NEON["outline"],
-                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.32,
+                    mat_id=MAT_CHAR, light_dir=mdir, point_lights=char_lights, spec=0.25,
                 )
                 sole = NEON["cyan"] if sx < 0 else NEON["pink"]
                 draw_ellipsoid_3d(
                     fb, cam, toe, (0.056 * n_sc, 0.042 * n_sc, 0.090 * n_sc), sole, rot=Rn,
-                    mat_id=MAT_GLOW, light_dir=mdir, point_lights=char_lights, emissive=0.45,
+                    mat_id=MAT_GLOW, light_dir=mdir, emissive=0.52, spec=0.0,
                 )
 
         show_teacup_n = False
@@ -2392,14 +2519,14 @@ class CampfireScene(Scene):
             n_arm_l, n_arm_r = "dance", "dance"
         elif pm == "party_sparklers":
             n_arm_l, n_arm_r = "wave", "wave"
-            show_glowstick_n = True
             show_sparkler_n = True
+            show_glowstick_n = True
         elif pm == "moonlit_swim":
             n_arm_l, n_arm_r = "wave", "hip"
         elif pm == "craft_tea":
             n_arm_l, n_arm_r = "tea", "hip"
             show_teacup_n = n_seated
-        else:  # "tea_party"
+        else:
             if n_act == "boombox" and n_seated:
                 n_arm_l, n_arm_r = "decks", "hip"
             elif n_act == "stargaze" and n_seated:
@@ -2413,27 +2540,33 @@ class CampfireScene(Scene):
             fb, cam, n_pos, yaw=n_yaw, pitch=n_pitch, roll=n_roll, scale=n_sc,
             outfit=look["neon_outfit"], expr=n_expr, arm_l=n_arm_l, arm_r=n_arm_r,
             head_bob=bob * 0.85, hair_sway=-sway_h * 0.9, light_dir=mdir, point_lights=char_lights,
-            glowstick=True if show_glowstick_n else None,
+            glowstick=None,
             t=t, seated=n_seated,
-            lod=0 if n_swimming else 1,
+            lod=0,
         )
 
-        # Concentric glowing silver moonlit water ripples & splash droplets when Neon swims!
         if n_swimming:
-            draw_swim_ripples(fb, cam, float(n_pos[0]), float(n_pos[2]), t, look["moon_col"], fire_col)
+            draw_swim_ripples(fb, cam, float(n_pos[0]), float(n_pos[2]), t, look["moon_col"], fire_col, splats=splats)
 
-        # Neon's steaming celadon-rimmed porcelain teacup in her left hand!
         if show_teacup_n:
             y_off_n = -0.34 if n_seated else 0.0
             hnd_ln = n_pos + F32(n_sc) * (Rn @ v3(-0.135, 1.17 + y_off_n + 0.04 * math.sin(t * 2.2), 0.29))
-            draw_teacup_in_hand(fb, cam, hnd_ln, mdir, char_lights, t, cup_col=(0.86, 0.97, 0.95))
+            draw_teacup_in_hand(fb, cam, hnd_ln, mdir, char_lights, t, cup_col=(0.86, 0.97, 0.95), splats=splats)
 
-        # Neon's blazing golden fizzing summer sparkler in her right hand!
+        # Crisp balanced cyan glowstick in Neon's left hand & dazzling golden sparkler in her right hand!
+        if show_glowstick_n:
+            y_off_n = -0.34 if n_seated else 0.0
+            sw_ln = 0.10 * math.sin(t * 7.5 - 1.0)
+            hnd_ln = n_pos + F32(n_sc) * (Rn @ v3(-(0.405 + sw_ln), 1.52 + y_off_n, 0.21))
+            gtip_n = hnd_ln + F32(n_sc) * (Rn @ v3(-0.08, 0.26, 0.06))
+            draw_line_3d(fb, cam, hnd_ln, gtip_n, NEON["cyan"], width_px=1.2, mat_id=MAT_GLOW, additive=True, glow=0.25)
+            draw_line_3d(fb, cam, hnd_ln, gtip_n, _GLOW_WHITE, width_px=0.60, mat_id=MAT_GLOW, additive=True)
+
         if show_sparkler_n:
             y_off_n = -0.34 if n_seated else 0.0
             sw_rn = 0.10 * math.sin(t * 7.5 + 1.0)
             hnd_rn = n_pos + F32(n_sc) * (Rn @ v3(0.405 + sw_rn, 1.52 + y_off_n, 0.21))
-            draw_sparkler_in_hand(fb, cam, hnd_rn, Rn, n_sc, t, side=+1)
+            draw_sparkler_in_hand(fb, cam, hnd_rn, Rn, n_sc, t, side=+1, splats=splats)
 
         # ---- 3. Expressive Stick-Body Claude Bopping by the Boombox & Fire! ----
         c_act = self._claude_act
@@ -2447,7 +2580,7 @@ class CampfireScene(Scene):
         c_feet = v3(float(self._claude_xz[0]), hop, float(self._claude_xz[1]))
         c_yaw = self._claude_yaw_cur + 0.14 * math.sin(t * 0.9)
         c_roll = 0.08 * math.sin(beat_ph * 2.0 * math.pi) if c_act in ("dj_bop", "jam_hype") else 0.03 * math.sin(t * 1.4)
-        c_pulse = min(1.2, 0.42 * self._lead_s + 0.38 * self._pad_s + 0.30 * self._kick_s)
+        c_pulse = min(1.2, 0.45 * self._lead_s + 0.38 * self._pad_s + 0.32 * self._kick_s)
 
         if c_act == "jam_hype":
             c_arm_l, c_arm_r, c_expr = "wave", "wave", "happy"
@@ -2455,20 +2588,22 @@ class CampfireScene(Scene):
             c_arm_l, c_arm_r, c_expr = (0.95, 0.10, 0.55), (0.95, 0.10, 0.55), "happy"
         elif c_act == "chat_gemma":
             c_arm_l, c_arm_r, c_expr = "wave", "bob", "happy"
-        else:  # "dj_bop"
+        else:
             c_arm_l = "wave" if int(t * 1.2) % 2 == 0 else "bob"
             c_arm_r = "bob" if int(t * 1.2) % 2 == 0 else "wave"
             c_expr = "happy" if (is_drop or self._lead_s > 0.45) else "idle"
 
+        # Claude is self-luminous terracotta -> lod=0 & point_lights=() cuts 40% of his CPU cost cleanly!
         draw_claude_3d(
             fb, cam, c_feet, yaw=c_yaw, roll=c_roll, scale=0.92,
-            pulse=c_pulse, energy=0.45 + 0.55 * self._energy_s,
+            pulse=c_pulse, energy=0.50 + 0.55 * self._energy_s,
             light_dir=mdir, t=t, visor=False, expr=c_expr,
             stick_body=True, seated=False, arm_l=c_arm_l, arm_r=c_arm_r,
-            drumsticks=False, sweat=0.0, point_lights=char_lights[:1],
+            drumsticks=False, sweat=0.0, point_lights=(),
+            lod=0,
         )
 
-    # -- Volumetric 3D campfire flames, sparks, smoke & summer fireflies ---
+    # -- Volumetric 3D campfire flames, smoke, trailing sparks & summer fireflies ---
     def _draw_fire_and_particles(
         self,
         fb: FrameBuffer3D,
@@ -2478,168 +2613,105 @@ class CampfireScene(Scene):
     ) -> None:
         t = self.t
         st = fb.get_stamper()
-        fsc = float(look["fire_scale"])
-        surge = 1.0 + 0.24 * self._kick_s + 0.15 * self._bass_s + 0.14 * self._snare_s + 0.28 * self._stoke_boost
-        flame_h = 1.38 * fsc * surge
-        wind_lean = self._wind_x * 0.26
+        splats = self._splats
+        fsc = F32(look["fire_scale"])
+        surge = F32(1.0 + 0.25 * self._kick_s + 0.16 * self._bass_s + 0.15 * self._snare_s + 0.30 * self._stoke_boost)
+        flame_h = F32(1.42) * fsc * surge
+        wind_lean = F32(self._wind_x * 0.28)
 
         # 1. Warm volumetric airlight campfire glow around the hearth
-        f_mid = v3(wind_lean * 0.35, 0.62 * fsc, 0.0)
-        fsx, fsy, fdep, fok = cam.project(f_mid)
-        if bool(fok):
-            halo_gain = F32(0.24 if mode == "ascii" else 0.34) * F32(self._fire_flicker)
-            st.soft_splat(
-                fb, fsx, fsy, fdep + F32(0.35),
-                min(F32(15.5), cam.pixel_radius(1.65 * fsc, fdep)),
-                np.array([1.00, 0.44, 0.08], F32) * halo_gain,
-                additive=True, mat_id=None, depth_test=True,
-            )
+        f_mid = v3(float(wind_lean) * 0.35, 0.64 * float(fsc), 0.0)
+        halo_gain = F32((0.26 if mode == "ascii" else 0.38) * self._fire_flicker)
+        splats.add(f_mid, 1.75 * float(fsc), _FIRE_HALO_COL * halo_gain, min_px=3.0, max_px=15.0, z_bias=-0.35, mat_id=None)
 
-        # 2. Multi-layered sculptural 3D procedural flame tongues (leaning organically in breeze gusts!)
-        tongue_specs = (
-            (0.00, 0.00, 1.06, 0.34, 0.0, 1.00),
-            (-0.18, 0.08, 0.86, 0.25, 1.1, 0.85),
-            (0.19, 0.07, 0.88, 0.25, 2.4, 0.85),
-            (-0.12, -0.16, 0.82, 0.24, 3.7, 0.78),
-            (0.14, -0.15, 0.84, 0.24, 4.9, 0.78),
-            (-0.26, -0.02, 0.64, 0.20, 0.6, 0.65),
-            (0.26, 0.01, 0.66, 0.20, 3.1, 0.65),
+        # 2. Vectorized Multi-Layered Sculptural 3D Flame Tongues (ZERO Python loops!)
+        th = flame_h * _FL_HMUL * (F32(0.92) + F32(0.14) * np.sin(F32(t * 5.6) + _FL_PH))
+        u = _FL_U
+        u2 = u * u
+        curl_x = (
+            (F32(0.08) + F32(0.24) * u2) * np.sin(F32(t * 6.2) - u * F32(4.8) + _FL_PH)
+            + F32(0.07) * u * np.sin(F32(t * 11.4) - u * F32(7.2) + _FL_PH * F32(1.7))
+            + (F32(0.06) + wind_lean) * u2
         )
-        n_seg = 12
-        n_tot = len(tongue_specs) * n_seg
-        f_pts = np.empty((n_tot, 3), F32)
-        f_rad = np.empty(n_tot, F32)
-        f_col = np.empty((n_tot, 3), F32)
+        curl_z = (F32(0.06) + F32(0.16) * u2) * np.cos(F32(t * 5.4) - u * F32(4.2) + _FL_PH * F32(1.3))
+        f_pts = np.stack(
+            (
+                _FL_BX * _FL_INWARD * fsc + curl_x * fsc,
+                F32(0.16) + u * th,
+                _FL_BZ * _FL_INWARD * fsc + curl_z * fsc,
+            ),
+            axis=1,
+        )
+        f_rad = _FL_RAD_BASE * fsc
+        mode_gain = F32(0.56 if mode == "ascii" else 0.64)
+        f_col = _FL_BASE_COL * mode_gain
 
-        core_c = np.array([1.22, 1.08, 0.76], F32)
-        mid_c = np.array([1.15, 0.56, 0.12], F32)
-        tip_c = np.array([0.96, 0.22, 0.03], F32)
-        blue_c = np.array([0.26, 0.38, 1.00], F32)
-
-        idx = 0
-        for bx, bz, h_mul, r_base, ph, hot in tongue_specs:
-            th = flame_h * h_mul * (0.92 + 0.14 * math.sin(t * 5.6 + ph))
-            for k in range(n_seg):
-                u = k / (n_seg - 1)
-                curl_x = (
-                    (0.08 + 0.22 * u * u) * math.sin(t * 6.2 - u * 4.8 + ph)
-                    + 0.07 * u * math.sin(t * 11.4 - u * 7.2 + ph * 1.7)
-                    + (0.06 + wind_lean) * u * u
-                )
-                curl_z = (0.06 + 0.16 * u * u) * math.cos(t * 5.4 - u * 4.2 + ph * 1.3)
-                inward = 1.0 - 0.55 * u
-                f_pts[idx, 0] = bx * inward * fsc + curl_x * fsc
-                f_pts[idx, 1] = 0.16 + u * th
-                f_pts[idx, 2] = bz * inward * fsc + curl_z * fsc
-
-                prof = math.sin(math.pi * (u ** 0.72)) * 0.85 + 0.22 * (1.0 - u)
-                f_rad[idx] = max(0.05, r_base * fsc * prof)
-
-                if u < 0.08 and hot > 0.8:
-                    c = mid_c * F32(0.70) + blue_c * F32(0.38)
-                elif u < 0.38:
-                    w_core = (1.0 - u / 0.38) * hot
-                    c = mid_c * F32(1.0 - w_core) + core_c * F32(w_core)
-                else:
-                    w_tip = min(1.0, (u - 0.38) / 0.62)
-                    c = mid_c * F32(1.0 - w_tip) + tip_c * F32(w_tip)
-                gain = (0.52 if mode == "ascii" else 0.58) * (1.0 - 0.45 * (u ** 1.6)) * (0.85 + 0.25 * hot)
-                f_col[idx] = c * F32(gain)
-                idx += 1
-
+        # Crisp opaque/dome inner flame sculpture via fast DiscStamper + glowing additive aura via SplatCollector!
         sx, sy, dep, ok = cam.project(f_pts)
         if ok.any():
             vi = np.flatnonzero(ok)
             rad_px = cam.pixel_radius(f_rad[vi], dep[vi])
-            st.soft_splat(
-                fb, sx[vi], sy[vi], dep[vi], rad_px * F32(1.05),
-                f_col[vi] * F32(0.55), additive=False, mat_id=MAT_FLAME, depth_test=True,
+            st.stamp_discs(
+                fb, sx[vi], sy[vi], dep[vi],
+                rad_px * F32(0.86), f_col[vi] * F32(0.92),
+                mat_id=MAT_FLAME, alpha=0.82, dome=0.26,
             )
-            st.soft_splat(
-                fb, sx[vi], sy[vi], dep[vi] - F32(0.08), rad_px * F32(0.78),
-                f_col[vi] * F32(0.88), additive=True, mat_id=MAT_FLAME, depth_test=True,
-            )
+        splats.add(f_pts, f_rad * F32(1.12), f_col * F32(0.76), min_px=1.0, max_px=8.5, z_bias=0.08, mat_id=MAT_FLAME)
 
-        # 3. Faint silver-moonlit curling smoke wisps drifting downwind
-        n_sm = 14
-        sm_pts = np.empty((n_sm, 3), F32)
-        sm_rad = np.empty(n_sm, F32)
-        sm_col = np.empty((n_sm, 3), F32)
-        for i in range(n_sm):
-            u = ((t * 0.24 + i / n_sm) % 1.0)
-            sw = 0.22 * u + 0.34 * u * u
-            sm_pts[i, 0] = (0.14 + 0.72 * self._wind_x) * u + sw * math.sin(t * 1.1 - u * 4.5 + i * 0.7)
-            sm_pts[i, 1] = 1.48 * fsc + u * 2.85
-            sm_pts[i, 2] = -0.10 * u + sw * 0.6 * math.cos(t * 0.9 - u * 3.8 + i * 1.1)
-            sm_rad[i] = 0.24 + 0.52 * u
-            env = math.sin(math.pi * u) * (1.0 - 0.5 * u)
-            warm = max(0.0, 1.0 - u * 2.2)
-            scol = (
-                np.array([0.45, 0.28, 0.16], F32) * F32(warm)
-                + look["moon_halo"] * F32(0.28 * (1.0 - warm) * self._moon_cloud_dim)
-            )
-            sm_col[i] = scol * F32(env * (0.08 if mode == "ascii" else 0.12))
-        ssx, ssy, sdep, sok = cam.project(sm_pts)
-        if sok.any():
-            si = np.flatnonzero(sok)
-            st.soft_splat(
-                fb, ssx[si], ssy[si], sdep[si],
-                np.clip(cam.pixel_radius(sm_rad[si], sdep[si]), F32(1.5), F32(9.0)),
-                sm_col[si], additive=True, mat_id=None, depth_test=True,
-            )
+        # 3. Vectorized silver-moonlit curling smoke wisps drifting downwind
+        u_s = (F32(t * 0.24) + _SMOKE_IDX * _SMOKE_INV_N) % F32(1.0)
+        sw_s = F32(0.22) * u_s + F32(0.34) * (u_s * u_s)
+        sm_pts = np.stack(
+            (
+                F32(0.14 + 0.72 * self._wind_x) * u_s + sw_s * np.sin(F32(t * 1.1) - u_s * F32(4.5) + _SMOKE_IDX * F32(0.7)),
+                F32(1.48 * float(fsc)) + u_s * F32(2.90),
+                F32(-0.10) * u_s + sw_s * F32(0.6) * np.cos(F32(t * 0.9) - u_s * F32(3.8) + _SMOKE_IDX * F32(1.1)),
+            ),
+            axis=1,
+        )
+        sm_rad = F32(0.24) + F32(0.52) * u_s
+        env_s = np.sin(F32(math.pi) * u_s) * (F32(1.0) - F32(0.5) * u_s)
+        warm_s = np.maximum(F32(0.0), F32(1.0) - u_s * F32(2.2))[:, None]
+        sm_col = (
+            _SMOKE_WARM_C * warm_s
+            + look["moon_halo"] * (F32(0.30 * self._moon_cloud_dim) * (F32(1.0) - warm_s))
+        ) * (env_s * F32(0.09 if mode == "ascii" else 0.13))[:, None]
+        splats.add(sm_pts, sm_rad, sm_col, min_px=1.5, max_px=8.5, z_bias=0.0, mat_id=None)
 
-        # 4. Spiraling Glowing Rising Embers & Sparks
-        esx, esy, edep, eok = cam.project(self._spark_pos)
-        if eok.any():
-            ei = np.flatnonzero(eok)
-            u_e = np.clip(self._spark_age[ei] / np.maximum(self._spark_life[ei], F32(0.1)), F32(0.0), F32(1.0))
-            tw = F32(0.70) + F32(0.30) * np.sin(F32(t * 16.0) + self._spark_swirl[ei] * F32(5.0))
-            fade = np.power(F32(1.0) - u_e, F32(1.25)) * tw
-            c_hot = np.array([1.15, 0.96, 0.56], F32)
-            c_mid = np.array([1.08, 0.46, 0.08], F32)
-            c_cool = np.array([0.78, 0.16, 0.03], F32)
-            w1 = np.clip(u_e * F32(2.0), F32(0.0), F32(1.0))[:, None]
-            w2 = np.clip((u_e - F32(0.5)) * F32(2.0), F32(0.0), F32(1.0))[:, None]
-            sc = np.where(u_e[:, None] < F32(0.5), c_hot * (F32(1.0) - w1) + c_mid * w1, c_mid * (F32(1.0) - w2) + c_cool * w2)
-            sc = sc * fade[:, None]
-            r_sp = np.clip(cam.pixel_radius(F32(0.045) + F32(0.030) * (F32(1.0) - u_e), edep[ei]), F32(0.60), F32(1.55))
-            st.soft_splat(fb, esx[ei], esy[ei], edep[ei], r_sp, sc, additive=True, mat_id=MAT_GLOW, depth_test=True)
+        # 4. Spiraling Glowing Rising Embers & Sparks WITH warm motion-streak tails!
+        u_e = np.clip(self._spark_age / np.maximum(self._spark_life, F32(0.1)), F32(0.0), F32(1.0))
+        tw_e = F32(0.72) + F32(0.28) * np.sin(F32(t * 16.0) + self._spark_swirl * F32(5.0))
+        fade_e = (F32(1.0) - u_e) * np.sqrt(np.maximum(F32(1.0) - u_e, F32(0.0))) * tw_e
+        w1 = np.clip(u_e * F32(2.0), F32(0.0), F32(1.0))[:, None]
+        w2 = np.clip((u_e - F32(0.5)) * F32(2.0), F32(0.0), F32(1.0))[:, None]
+        sc_e = np.where(u_e[:, None] < F32(0.5), _SPARK_HOT_C * (F32(1.0) - w1) + _SPARK_MID_C * w1, _SPARK_MID_C * (F32(1.0) - w2) + _SPARK_COOL_C * w2)
+        sc_e *= fade_e[:, None]
+        r_sp = F32(0.048) + F32(0.032) * (F32(1.0) - u_e)
+        # Ember heads + glowing streak tails slightly behind upward velocity!
+        tail_pos = self._spark_pos - self._spark_vel * F32(0.075)
+        splats.add(self._spark_pos, r_sp, sc_e, min_px=0.60, max_px=1.55, z_bias=0.0, mat_id=MAT_GLOW)
+        splats.add(tail_pos, r_sp * F32(0.72), sc_e * F32(0.45), min_px=0.45, max_px=1.05, z_bias=0.0, mat_id=MAT_GLOW)
 
         # 5. Depth-Sorted Golden-Green Summer Fireflies (with gust flurry lift!)
         n_ff = int(look["firefly_n"])
-        base = self._ff_base[:n_ff]
-        amp = self._ff_amp[:n_ff]
-        freq = self._ff_freq[:n_ff]
-        ph = self._ff_ph[:n_ff]
-        fpos = base + amp * np.sin(F32(t) * freq + ph) + self._ff_flurry_off[:n_ff]
+        fpos = self._ff_base[:n_ff] + self._ff_amp[:n_ff] * np.sin(F32(t) * self._ff_freq[:n_ff] + self._ff_ph[:n_ff]) + self._ff_flurry_off[:n_ff]
         fpos[:, 1] = np.maximum(fpos[:, 1], F32(0.22))
 
         blink_raw = np.maximum(F32(0.0), np.sin(F32(t) * self._ff_blink_fr[:n_ff] + self._ff_blink_ph[:n_ff]))
-        blink = F32(0.14 + 0.14 * self._flurry_energy) + F32(0.86) * np.power(blink_raw, F32(3.0))
-        blink *= F32(0.85 + 0.45 * self._pad_s + 0.35 * self._lead_s + 0.35 * self._flurry_energy)
+        blink = F32(0.14 + 0.14 * self._flurry_energy) + F32(0.86) * (blink_raw * blink_raw * blink_raw)
+        blink *= F32(0.88 + 0.45 * self._pad_s + 0.35 * self._lead_s + 0.35 * self._flurry_energy)
 
-        ffx, ffy, ffd, ffok = cam.project(fpos)
-        vis_ff = ffok & (blink > F32(0.18))
+        vis_ff = blink > F32(0.20)
         if vis_ff.any():
             fi = np.flatnonzero(vis_ff)
-            fcol = look["firefly_col"][None, :] * blink[fi, None]
-            r_aura = np.clip(cam.pixel_radius(F32(0.115), ffd[fi]), F32(0.95), F32(2.35))
-            r_dot = np.clip(cam.pixel_radius(F32(0.045), ffd[fi]), F32(0.50), F32(1.00))
-            st.soft_splat(fb, ffx[fi], ffy[fi], ffd[fi], r_aura, fcol * F32(0.32), additive=True, mat_id=MAT_GLOW, depth_test=True)
-            st.soft_splat(
-                fb, ffx[fi], ffy[fi], ffd[fi] - F32(0.04), r_dot,
-                (fcol * F32(0.68) + np.array([0.45, 0.45, 0.32], F32) * blink[fi, None]),
-                additive=True, mat_id=MAT_GLOW, depth_test=True,
-            )
+            fp_v = fpos[fi]
+            bk_v = blink[fi, None]
+            fcol = look["firefly_col"][None, :] * bk_v
+            splats.add(fp_v, 0.12, fcol * F32(0.35), min_px=0.95, max_px=2.35, z_bias=0.0, mat_id=MAT_GLOW)
+            splats.add(fp_v, 0.046, fcol * F32(0.72) + _FF_CORE_TINT * bk_v, min_px=0.50, max_px=1.05, z_bias=0.04, mat_id=MAT_GLOW)
 
-        # 6. Subtle volumetric moonlight beam slicing gently from moon over pines
-        m_origin = look["moon_dir"] * F32(18.0) + v3(0.0, 2.2, 0.0)
-        m_target = v3(2.8 if look["moon_dir"][0] > 0 else -2.8, 0.0, -3.5)
-        draw_volumetric_beam_3d(
-            fb, cam, m_origin, m_target, r_start=1.6, r_end=3.4,
-            color=look["moon_halo"], intensity=(0.055 if mode == "blocks" else 0.032) * self._moon_cloud_dim,
-            mat_id=MAT_SKY, depth_fade=True,
-        )
+        # 6. Flush ALL batched additive splats across the entire scene in 2-3 vectorized calls!
+        splats.flush(fb, cam)
 
     # -- main render entry -------------------------------------------------
     def render(self, cv, mode: str = "ascii", telem: Telemetry | None = None):
@@ -2654,6 +2726,7 @@ class CampfireScene(Scene):
         fb = self._fb
         look = self._look()
         t = self.t
+        self._splats.clear()
 
         # Non-repeating procedural camera framing around the campfire circle
         base_cam_y = 1.92 if (not look["has_lake"] and not look["has_ocean"]) else 2.12
@@ -2672,49 +2745,42 @@ class CampfireScene(Scene):
             H=H,
         )
 
-        # Dynamic light sources (Warm Campfire + Stick-Body Claude Terracotta + Tent)
+        # Dynamic light sources (Warm Flickering Campfire + Claude Terracotta)
         flk = float(self._fire_flicker)
         fire_pos = v3(0.04 * math.sin(t * 6.5) + 0.08 * self._wind_x, 0.72 + 0.08 * self._kick_s, 0.04 * math.cos(t * 5.8))
-        fire_col = np.array([1.75, 0.78, 0.22], F32) * F32(flk * look["fire_scale"])
+        fire_col = np.array([1.88, 0.82, 0.24], F32) * F32(flk * look["fire_scale"])
         claude_head_pos = v3(float(self._claude_xz[0]), 1.28, float(self._claude_xz[1]))
-        claude_col = np.array([0.85, 0.40, 0.22], F32) * F32(0.75 + 0.45 * self._lead_s + 0.30 * self._pad_s)
+        claude_col = np.array([0.88, 0.42, 0.22], F32) * F32(0.78 + 0.45 * self._lead_s + 0.30 * self._pad_s)
 
         prop_lights = [
-            (fire_pos, fire_col, 4.2),
+            (fire_pos, fire_col, 4.5),
             (claude_head_pos, claude_col * F32(0.70), 2.5),
         ]
-        if look["has_tent"]:
-            prop_lights.append((self._tent_door_pos, np.array([0.75, 0.44, 0.16], F32), 2.6))
-
-        # Flattering primary campfire point light for characters (single fast point light -> blazing FPS!)
+        # Warm, flattering campfire glow on Gemma-chan & Neon-chan!
         char_lights = [
-            (fire_pos + v3(0.0, 0.20, 0.35), np.array([1.10, 0.52, 0.19], F32) * F32(flk), 3.7),
+            (fire_pos + v3(0.0, 0.22, 0.38), np.array([1.22, 0.58, 0.22], F32) * F32(flk), 4.0),
         ]
 
-        # 1. Sky, cratered moon, evolving clouds, stars, ridges, shimmering water & dual-lit ground
+        # 1. Sky, cratered moon, clouds, twinkling stars, ridges, organic shimmering water & stone-ray lit ground
         self._render_sky_and_ground(fb, cam, look, mode, fire_pos, fire_col, claude_head_pos, claude_col)
 
-        # 2. 3D Environment Props (pines/palms, tent/tiki/surfboard, boombox, fairy lights, logs, boulders)
-        self._draw_props(fb, cam, look, telem, prop_lights, fire_pos, fire_col, claude_head_pos, claude_col)
+        # 2. 3D Environment Props (Ark + 1-call static campsite mesh + prelit foliage + tent + boombox + fairy lights)
+        self._draw_props(fb, cam, look, telem, prop_lights, fire_col, claude_col)
 
         # 3. Reference-Accurate Gemma-chan, Sleek Neon-chan & Stick-Body Claude!
-        self._draw_companions(fb, cam, look, telem, char_lights, claude_head_pos, fire_col)
+        self._draw_companions(fb, cam, look, telem, char_lights, fire_col)
 
-        # 4. Volumetric 3D Campfire Flames, Smoke, Spiraling Sparks & Summer Fireflies
+        # 4. Volumetric 3D Campfire Flames, Smoke, Trailing Embers, Fireflies + Single Batched Splat Flush!
         self._draw_fire_and_particles(fb, cam, look, mode)
 
-        # 5. StasisKit-grade Post-Processing
-        rgb = apply_height_fog(
-            fb.rgb, fb.zbuf, cam, look["fog_col"],
-            density=look["fog_density"], height_falloff=0.32, far_dist=68.0, skip_sky=True,
-        )
+        # 5. StasisKit-grade Post-Processing (distance mist already baked cleanly into ground, water, foliage & props!)
         rgb = add_bloom(
-            rgb,
-            threshold=0.64,
-            strength=0.38 if mode == "blocks" else 0.25,
+            fb.rgb,
+            threshold=0.62,
+            strength=0.40 if mode == "blocks" else 0.27,
             radius=2,
         )
-        rgb = tonemap_soft(rgb, exposure=1.08)
+        rgb = tonemap_soft(rgb, exposure=1.10)
         rgb = apply_vignette(rgb, strength=0.22)
         fb.rgb[:] = rgb
 
