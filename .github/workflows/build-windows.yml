@@ -61,7 +61,7 @@ jobs:
           $listOut = .\dist\JungleKit.exe --list | Out-String
           Write-Host $listOut
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          foreach ($needle in @("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jets", "pacman", "band", "gemma", "neon", "claude")) {
+          foreach ($needle in @("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band", "gemma", "neon", "claude")) {
             if ($listOut -notmatch "\b$needle\b") {
               Write-Error "Missing expected entry '$needle' in JungleKit.exe --list"
               exit 1
