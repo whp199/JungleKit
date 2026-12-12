@@ -1538,6 +1538,48 @@ def _stab_key(tr: Track, harm, i: int) -> tuple | None:
     return _memo(tr, ("stab", harm.key_pc, harm.mode, harm.chords[i][0], harm.chords[i][1], harm.planing), find)
 
 
+def _sing(ctx: Ctx, notes: list, seq: list) -> list:
+    """Give a melody syllables. Only the fresh performance in seconds (seq) is articulated.
+    Repeating a rhythm brings back its sounds, with an answering reading in alternate eight-bar blocks.
+    Transposing it, or asking for it ahead of playback, leaves the singer's phrasing intact.
+    """
+    mood = ctx.tr.mood.index
+    turn = (ctx.sb // 8) % 2
+    rng = ctx.rng("syllables", tuple((s, d) for s, d, _, _ in notes), turn)
+    # A rounded and an open vowel for this track. Emphasise the difference at higher energies.
+    voice = ctx.rng("vowels")
+    closed = round(float(voice.uniform(0.08, 0.32)), 2)
+    opened = round(float(voice.uniform(0.68, 0.84)) + 0.07 * mood, 2)
+    vowels = []
+    joined = 0
+    for i, (s, du, pitch, _) in enumerate(notes):
+        tie, change = rng.random(2)
+        if i:
+            prev, length, last, _ = notes[i - 1]
+            # Sing a stepwise turn in a single breath. Leave space at rests and accented downbeats.
+            if (prev + length == s and 0 < abs(pitch - last) <= 3 and s % 16 and joined < 2
+                    and tie < (0.85, 0.55, 0.18)[mood]):
+                seq[i].append(1)
+                vowels.append(vowels[-1])
+                joined += 1
+                continue
+        joined = 0
+        accent = s % 4 == 0 or du >= 6
+        if not i:
+            vowel = opened if accent != bool(turn) else closed
+        elif change < (0.70 if accent else 0.45):
+            vowel = closed if vowels[-1] == opened else opened
+        else:
+            vowel = vowels[-1]
+        vowels.append(vowel)
+    # In Rave, clip a few short syllables before the next attack. Never cut a held note or a slur.
+    if mood == 2:
+        for i, (s, du, _, _) in enumerate(notes[:-1]):
+            if 3 <= du <= 6 and notes[i + 1][0] == s + du and len(seq[i + 1]) == 4 and s % 4:
+                seq[i][1] = round((du - 1) * ctx.step_s, 5)
+    return vowels
+
+
 def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.0, strum: float = 0.0,
                  seed: int | None = None, width: float = 0.65) -> Spec | None:
     """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums keep their punch in the
@@ -1566,8 +1608,11 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
             # the modelled one, which it still is where the pack has gone since (sampkeys.phrase)
             return spec("sampkeys:phrase", patch="wurli", notes=seq, dur=round(bars * ctx.bar_s, 5),
                         seed=tr.seed % 71 if seed is None else int(seed), macro=macro, pack=tr.keys_pack)
+    extra = {}
+    if inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
+        extra["vowels"] = _sing(ctx, notes, seq)
     return spec(f"{inst[0]}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
-                seed=tr.seed % 71 if seed is None else int(seed), macro=macro)
+                seed=tr.seed % 71 if seed is None else int(seed), macro=macro, **extra)
 
 
 def _scheme(tr: Track, sec: Sec) -> list:
@@ -1856,13 +1901,11 @@ _NATURE = {
 # stay open, as they are on a record
 _SURFACE = {"rain": 0.25, "surf": 0.33, "vinyl": 0.35, "hiss": 0.13}
 
-# The one-shots that mark the big moments (impacts, risers, sub drops) come in takes, so that the set does not
-# hit the same sample at every drop: a track steps through _SHOT_TAKES of them, one shot after the other, and
-# the tracks of a set take turns on _SHOT_SETS sets of them. A take then comes back only after others, across a
-# hand-over too, where the shots of the two tracks meet, and past a track that has no such shot (with two sets,
-# five to nine shots in a hundred would follow one of the same take).
+# A track steps through four takes at its landings. Generated forms sometimes skip a
+# landing for several tracks, so give impacts six banks to rotate through.
+# Keep the old three for build effects and for replay of the written arrangements.
 _SHOT_TAKES = 4
-_SHOT_SETS = 3
+_SHOT_SETS = 6
 
 
 def _long_low_note(ctx: Ctx) -> bool:
@@ -1951,7 +1994,9 @@ def write_fx(ctx: Ctx) -> None:
         """The take of a shot that lands on bar ``land`` of the track: in this track's set, the one after the
         take of the place before it where such a shot can land (the plan is drawn bar by bar from the track
         alone, so it counts these places, not the shots heard)."""
-        drops = {c for c, k in tr.cue_in if k == "drop"}
+        groups = _SHOT_SETS if kind == "impact" and "form" in T.GENERATIVE else 3
+        cycle, group = divmod(tr.index, groups)
+        offset = 0
         if kind == "impact":
             # Counted where they sound, as the sub drops are: every drop cue counted as a place put two impacts
             # heard one after the other on the same take whenever the cues the track did not come in on lay
@@ -1961,8 +2006,7 @@ def write_fx(ctx: Ctx) -> None:
             # three impacts heard from a track that comes in on one are three takes.
             at = _memo(tr, ("impacts",), impact_places)
             if land not in at:
-                return _SHOT_TAKES * (tr.index % _SHOT_SETS) + \
-                    (tr.seed + tr.index // _SHOT_SETS + sum(1 for b in at if b < land) + 2) % _SHOT_TAKES
+                offset = 2
         elif kind == "sub_drop":
             # A track comes in on one of its cues only, and a section's sub drop sounds only where it is not left
             # out, so counting every cue and every section end would put two sub drops heard one after the other
@@ -1972,12 +2016,12 @@ def write_fx(ctx: Ctx) -> None:
             # take before it nor the one after it.
             at = _memo(tr, ("sub_drops",), sub_drop_places)
             if land not in at:
-                return _SHOT_TAKES * (tr.index % _SHOT_SETS) + \
-                    (tr.seed + tr.index // _SHOT_SETS + sum(1 for b in at if b < land) + 1) % _SHOT_TAKES
+                offset = 1
         else:
+            drops = {c for c, k in tr.cue_in if k == "drop"}
             at = {s.end for s in tr.secs if {"riser_4", "riser_8"} & set(s.out)} | {c for c, _k in tr.cue_out} | drops
         n = sum(1 for b in at if b < land)
-        return _SHOT_TAKES * (tr.index % _SHOT_SETS) + (tr.seed + tr.index // _SHOT_SETS + n) % _SHOT_TAKES
+        return _SHOT_TAKES * group + (tr.seed + cycle + n + offset) % _SHOT_TAKES
 
     for name, n_bars in (("riser_4", 4), ("riser_8", 8)):
         r = d.get(name, 0)
@@ -2013,8 +2057,13 @@ def write_fx(ctx: Ctx) -> None:
         # a sine has nothing else to vary: the takes of a sub drop start higher or lower (18 to 25 semitones
         # above the note they land on, 93 to 138 Hz in C) and are driven a little harder or softer
         k = take("sub_drop", ctx.local)
-        mc = {"motion": round(0.32 + 0.1 * (k % _SHOT_TAKES) + 0.03 * (k // _SHOT_TAKES), 2),
-              "drive": round(0.4 + 0.1 * (k // _SHOT_TAKES), 2)}
+        # A long bass note can keep the sub drop out for several tracks. Walk the
+        # same range of pitch and drive in 32 steps, jumping 13 (coprime to 32)
+        # each track so neighbours are well apart, even after a few skipped drops.
+        group, stroke = divmod(k, _SHOT_TAKES)
+        position = (13 * tr.index % 32) / 31 if "form" in T.GENERATIVE else group / 2
+        mc = {"motion": round(0.32 + 0.1 * stroke + 0.06 * position, 3),
+              "drive": round(0.4 + 0.2 * position, 2)}
         sp = spec("sfx:shot", kind="subdrop", dur=round(min(2.5, bar_s), 3), seed=0, tune=tune, macro=mc)
         ctx.add("fx", 0.0, sp, G["subdrop"])
         if m is not None:

@@ -3,7 +3,7 @@
 a wordless voice, a soft portamento synth, a harp and a koto. Everything is computed from models of
 the instruments; nothing is sampled.
 
-    phrase(patch="flute", notes=(), dur=2.0, tune=0.0, seed=0, macro=None) -> float32 (2, n)
+    phrase(patch="flute", notes=(), dur=2.0, tune=0.0, seed=0, macro=None, vowels=()) -> float32 (2, n)
 
 ``notes`` is ``[[t, dur, midi, vel], ...]`` or ``[[t, dur, midi, vel, slide], ...]`` (seconds from the phrase
 start, vel 0..1). The result is ``round(dur * SR)`` samples plus the natural release tail (cut 72 dB under
@@ -182,7 +182,7 @@ from . import filt, fx, gen
 from .core import (SR, TAU, db2lin, fast_len, midi_to_hz, mix_into, pad_to, pan_gains, rng_for,
                    soft_limit, trim_tail)
 
-VERSION = 3
+VERSION = 4
 
 PATCHES = ("flute", "pan", "ocarina", "vox", "harp", "koto", "glide")
 
@@ -1008,7 +1008,27 @@ def _vox_spectrum(kk, f0, fq, bw, oq, fa, pres):
     return xx
 
 
-def _vox(pf, n, seed, mac, stretch):
+def _sung_vowels(t, notes, vowels, default):
+    """Move the mouth through each attack and round off sustained notes before a breath."""
+    if not isinstance(vowels, (list, tuple)) or not vowels:
+        return default
+    current = _num(vowels[0], default, 0.0, 1.0)
+    curve = np.full_like(t, current)
+    for i, (start, length, *_rest) in enumerate(notes):
+        target = _num(vowels[i], default, 0.0, 1.0) if i < len(vowels) else default
+        next_on = notes[i + 1][0] if i + 1 < len(notes) else math.inf
+        span = min(length, next_on - start)
+        _step(curve, t, start, min(0.12, 0.5 * span), target - current)
+        current = target
+        if span >= 0.45 and next_on - start - span > 0.04:
+            close = 0.55 * (0.1 - target)
+            glide = min(0.4, 0.45 * span)
+            _step(curve, t, start + span - glide, glide, close)
+            current += close
+    return curve
+
+
+def _vox(pf, n, seed, mac, stretch, notes, vowels):
     """Sung vowel: glottal harmonics through the five-formant cascade of ``gen.formant_table``,
     aspiration noise pulsed by the glottis. The formants move: the mouth opens with the attack,
     drifts, and follows high notes; effort (velocity) closes the glottis and flattens the source."""
@@ -1020,7 +1040,8 @@ def _vox(pf, n, seed, mac, stretch):
     f0n = midi_to_hz(pf.note)                                       # the notes without scoop, vibrato and jitter
     eff = pf.pn                                                     # vocal effort 0.3 .. 1
     # vowel position: the note's vowel plus slow drift; register chooses alto or soprano tract
-    x = vowel + 0.05 * (2.0 * mac["motion"]) * _band_noise(m, rate, 0.15, 1.2, rng)
+    x = _sung_vowels(pf.t, notes, vowels, vowel)
+    x = x + 0.05 * (2.0 * mac["motion"]) * _band_noise(m, rate, 0.15, 1.2, rng)
     w = np.clip((pf.note - 60.0) / 9.0, 0.0, 1.0)
     fq, bw, gdb = _formants(x, w)
     # a transposed sample carries its formants along: zones 6 semitones wide around A4 (macro age)
@@ -1542,14 +1563,15 @@ def _deliver(y, n_dur):
 # ----------------------------------------------------------------------------- public API
 
 def phrase(patch: str = "flute", notes: list = (), dur: float = 2.0, tune: float = 0.0, seed: int = 0,
-           macro: dict | None = None) -> np.ndarray:
+           macro: dict | None = None, vowels: tuple | list = ()) -> np.ndarray:
     """Render a lead phrase -> float32 (2, n), n >= round(dur * SR) (the release tail is appended).
 
     ``notes``: [[t, dur, midi, vel], ...] or [[t, dur, midi, vel, slide], ...] in seconds from the
     phrase start. Mono patches (flute, pan, ocarina, vox, glide) play one line: ``slide`` = 1 ties
     the note to the previous one (no new attack, the pitch glides), and so does a note that overlaps
     the previous one by more than 12 ms. harp and koto are polyphonic; on the koto ``slide`` bends
-    the ringing string to the new pitch.
+    the ringing string to the new pitch. For vox, optional ``vowels`` gives a target (0 = ooh,
+    0.5 = oh, 1 = ah) per sounding note in time order. Omit it for one vowel throughout.
     """
     patch = patch if isinstance(patch, str) and patch in INFO else "flute"
     dur = _num(dur, 2.0, 1.0 / SR, 120.0)
@@ -1585,7 +1607,7 @@ def phrase(patch: str = "flute", notes: list = (), dur: float = 2.0, tune: float
     if patch in _WIND:
         mid, side = _wind(p, pf, n, seed, mac)
     elif patch == "vox":
-        mid, side = _vox(pf, n, seed, mac, stretch)
+        mid, side = _vox(pf, n, seed, mac, stretch, nl, vowels)
     else:
         mid, side = _glide(pf, n, seed, mac)
     mid = _age(mid, age, seed)

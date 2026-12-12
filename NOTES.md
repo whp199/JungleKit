@@ -3,6 +3,44 @@
 Where the audio stands after the rebuild and eight rounds of fixes, what is still open, and what
 to listen for. Delete this file whenever it has served its purpose.
 
+## Drum performances, harmony, arrangements and wordless singing (11 December 2026)
+
+Try `./bin/junglekit -g liquid --genre-variant cruise --seed 9`. The first track has a sung
+intro and a vocal hook around 45 seconds in. Atmospheric Focus seed 14 has longer spaces
+between phrases. Jungle Rave seed 33 has short replies over a busier beat.
+
+- **Drums.** The main and top breaks each draw a performance, remembering the last 32
+  tracks. Timing, ghost notes, fills and dynamics can change when a break returns. Four
+  takes with large spectral changes stay out of rotation, leaving 44 across the 12 breaks.
+  The bank can build a new take the first time it comes up.
+- **Drops.** Several tracks can pass without a sub drop. The pitch sweep and drive now
+  move through 32 positions within their previous ranges. Impacts rotate through six groups
+  of four takes. In 60 Rave sets of 2,000 bars, none of the 327 sub drops or 1,135 impacts
+  immediately repeated the previous take of its kind.
+- **Harmony.** On uneven loops the tonic takes one of the longest slots. The composer
+  can move an inner voice by semitones and change chords above a held bass. It checks the
+  pad and keyboard voicings against that bass. Nine specialist progressions stay written.
+  P51 and P68 can become ordinary modal loops, losing their IV to iv turn.
+- **Arrangement.** Generated forms leave room for the lift into the bass and limit energy
+  dips inside a drop. A short opening pickup is still possible, and a first bass run can
+  still last 80 bars or more. The energy limits can also soften builds in Cruise because
+  Focus shares some of those arrangements.
+- **Voice.** On tracks that already use the wordless voice, the singer moves between a
+  rounded and an open vowel. A stepwise melody can share one breath across up to three
+  notes. Focus favours those connections. Rave clips some offbeat syllables. The same
+  rhythm gets a second reading in alternate eight-bar blocks. The singer uses the existing
+  lead channel and formant model, with no recordings or extra backing parts.
+
+In three 200-track runs per style (seeds 77, 321 and 4242, Liquid Cruise, Atmospheric Focus
+and Jungle Rave), 1,574 of 1,800 tracks wrote their chord loop. Of 1,692 returns of a main
+break, 32 used the same take as its previous appearance as a main break. The seed still
+reproduces a set. `JUNGLEKIT_WRITTEN=1` also restores take zero and the steady vowel.
+
+Two-minute silent exports with and without just `"vocals"` in `tracks.GENERATIVE` used
+the three listening examples above. Full sections measured −13.55 to −13.40 LUFS with
+the new voices, within 0.04 LU of the old ones. True peaks stayed below −1.5 dBTP.
+These measurements check levels. The vowel colour and spacing are listening decisions.
+
 ## Tracks that write their own chord loops and song forms (10 December 2026)
 
 Nobody has listened to this. It was measured on plans and on silent exports, and the way to

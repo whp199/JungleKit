@@ -35,15 +35,28 @@ _CODE = {"0": 0.0, "h": 0.5, "1": 1.0}
 #   "blocks"   the plan that develops the themes in 8-bar blocks (theme, variation, second theme, lead rests)
 #   "figures"  the rhythms and shapes of the arpeggio and of the chords
 #   "bass"     written bass bars, paired anew
-#   "chords"   the chord loop, drawn from what the song book's loops of its mode do (a loop that hangs on a
-#              line cliche, a pedal or a chromatic mediant stays the written one)
+#   "chords"   the chord loop, drawn from what the song book's loops of its mode do; a line cliche on a minor
+#              chord and the chords over a tonic pedal are written anew as well (``motif.kind`` names the nine
+#              loops that stay written: one held chord, other bass lines, chromatic mediants)
 #   "form"     the arrangement: an order of sections of its own, walked from the rows of the written ones (``forms``)
+#   "takes"    which performance of its breaks the drummer plays: one of TAKES for the main break and one for the
+#              top break, not one that break had the last time it came round (without the name every break is take 0)
+#   "vocals"   wordless syllables and phrasing for the sung parts
 # Take a name out and that part is the table's again; frozenset() is the engine as it was, on the same seed.
-GENERATIVE = frozenset({"lead", "blocks", "figures", "bass", "chords", "form"})
+GENERATIVE = frozenset({"lead", "blocks", "figures", "bass", "chords", "form", "takes", "vocals"})
 P_WRITTEN = 0.15      # share of tracks that keep their hand-written hook as their first theme
 P_WRITTEN_LOOP = 0.05     # share of the tracks whose chord loop could be written anew that keep the written one
 P_WRITTEN_FORM = 0.2  # share of tracks that keep the written arrangement they drew, bar for bar
 P_SAMPLED = 0.5       # share of tracks that play sampled percussion where a pack has the piece
+# How many performances of a break the tracks draw from (``breakbeat.render(take=...)``). A take is the same two
+# written bars played again: another variation in bar 3, another fill in bar 4, other ghost notes, other timing and
+# strengths, the same kit, tuning, room and level. Each take a track asks for is one more break to build.
+TAKES = 4
+# Takes no track is given: measured against take 0 of the same break they leave its level by more than 1.5 dB in
+# a band in the two written bars, which the chops are cut from. Two end on a crash pushed ahead of the bar line
+# that rings on under the downbeat (2 dB more above 2 kHz in bar 1); two are takes of the cross-stick break that
+# come out 2 to 5 dB brighter above 8 kHz, the written bars included. Measure a take before letting it in.
+TAKES_OUT = {"bongo_canyon": (3,), "stairwell_stomp": (1,), "rim_city": (1, 2)}
 PACK_KINDS = ("shaker", "tambourine", "clap", "maracas")     # the pieces parts.py asks a pack for (new ones last)
 # the recorded drum kit the break drummer can play instead of the modelled one (breakbeat.render(kit=...)), and the
 # share of a style's tracks whose breaks, main and top, are played on it (a style that is not named: none)
@@ -54,7 +67,8 @@ P_SAMPLED_KEYS = {"atmospheric": 0.35, "liquid": 0.5, "jungle": 0.4, "breakcore"
 
 # Two switches for listening, read from the environment once, here.  JUNGLEKIT_SAMPLES=0: no recording anywhere
 # (percussion, drum kit, electric piano); =1: a recording wherever a pack has one; anything else: the shares
-# above.  JUNGLEKIT_WRITTEN=1: the hand-written tables instead of the parts a track writes for itself.
+# above.  JUNGLEKIT_WRITTEN=1: the hand-written tables instead of the parts a track writes for itself, and take 0
+# of every break.
 _SAMPLES = os.environ.get("JUNGLEKIT_SAMPLES", "").strip()
 if _SAMPLES in ("0", "1"):
     P_SAMPLED = float(_SAMPLES)
@@ -965,6 +979,24 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
     hist.setdefault("breaks", []).append(t.brk["name"])
     drums[index] = (t.brk["name"], t.brk_top["name"])
     hist["drums"] = drums
+    # the take: left alone, every break is take 0, one performance that comes back note for note each time the
+    # break comes round. Here the main and the top break each draw one of TAKES on a stream of their own: never
+    # the take that break last had in the same place, and not the one it last had in the other place either while
+    # a third is left, among the tracks the variety rules still remember. A break that returns is played again,
+    # not replayed. Kept by track, as the breaks are.
+    if "takes" in GENERATIVE and TAKES > 1:
+        played = {i: v for i, v in hist.get("takes", {}).items() if index - _BREAK_MEMORY <= i < index}
+        r_take = rng_for("take", seed, index)
+        for top, brk in enumerate((t.brk, t.brk_top)):
+            if brk["name"]:
+                last = {place: take for _i, v in sorted(played.items()) for place, (name, take) in enumerate(v)
+                        if name == brk["name"]}
+                takes = [k for k in range(TAKES) if k not in TAKES_OUT.get(brk["name"], ())]
+                takes = [k for k in takes if k != last.get(top)] or takes
+                takes = [k for k in takes if k not in last.values()] or takes
+                brk["take"] = takes[int(r_take.integers(len(takes)))]
+        played[index] = ((t.brk["name"], t.brk["take"]), (t.brk_top["name"], t.brk_top["take"]))
+        hist["takes"] = played
     t.kick = _kick_for(rng, style, tonic)
     t.perc = _perc_palette(rng, style, mood, hmood)
     t.swing = float(51.0 + 3.0 * float(rng.random()))

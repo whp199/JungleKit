@@ -23,16 +23,27 @@ whole (stem code, filters, chop tags, devices at its end); only its length may b
 lengths the written rows have that stand where it stands, and its energy wanders a little inside the
 type's range. No row comes twice in a form.
 
+A row was written for its place in one arrangement, and the walk puts it next to rows of the others,
+so three things are settled as a row is drawn, from the rows before it. Inside a run of bass a full
+section is at most ``E_FALL`` under the full section before it (a drop followed by the groove that was
+written to bring the sub in would let the run sag in its middle). A section that brings the bass in
+keeps ``E_ROOM`` under the lowest ceiling of the moods that play its letter (focus plays the cruise
+forms and holds their drops at its own top: a build that had wandered up would lift into nothing). And
+the row that brings the bass in is as long as it takes to give the track ``DRUMS`` bars of drums before
+the bass (the DJ mixes it in over them).
+
 The rules (``_sound``) are what the written arrangements of a letter have in common, and a walk that
 breaks one is thrown away and walked again: two or three runs of bass; each part as long as that part
 is in one of the letter's arrangements, and the whole within 16 bars of them; a section without drums
 somewhere; from the first drop as many bars left as in the shortest of them, and the first run of bass
 over no later than in the latest (the DJ's windows count on both); the energy rises into every run of
 bass and falls out of it, by no more than the mood's largest step up; a later run comes up to the
-first; the mean energy inside the mood's range of ``ENERGY_MODEL``; the lead has as many bars of full
-sections with the keys on as in the written arrangement that gives it the fewest; one tape stop at
-most. The lengths come from the written rows, so every boundary falls on a multiple of 8 bars and a
-section with bass is 16 or 32 bars long (the chords and the themes move in blocks of 8).
+first (in F, where one arrangement stays under it, to within the wander); the mean energy inside the
+mood's range of ``ENERGY_MODEL``; the lead has as many bars of full sections with the keys on as in the
+written arrangement that gives it the fewest; 16 bars of drums before the bass unless the bass follows
+the first row at once; no three sections of one type and one length in a row; one tape stop at most.
+The lengths come from the written rows, so every boundary falls on a multiple of 8 bars and a section
+with bass is 16 or 32 bars long (the chords and the themes move in blocks of 8).
 
 Everything is drawn from ``rng_for("form", seed, index, letter)``, so a form is the same whenever it
 is asked for and nothing else a track draws moves with it. Nothing here makes sound, the module reads
@@ -43,14 +54,26 @@ from __future__ import annotations
 from . import stylebook as SB
 from .core import rng_for
 
-TRIES = 120            # walks before a track keeps its written arrangement after all
+TRIES = 140            # walks before a track keeps its written arrangement after all
 P_LENGTH = 0.5         # share of sections whose length is drawn anew, from the lengths of the rows that stand there
 E_WANDER = 0.04        # a section's energy moves by up to this much either way, inside its type's range
+# Inside a run of bass a full section is at most this far under the full section before it. The written ones
+# fall by 0.10 at most; a track plays its form up to a tenth higher, and this stays under 0.10 there too.
+E_FALL = 0.09
+# A section that brings the bass in stays this far under the lowest ceiling of the moods that play its letter:
+# a lift of 0.10 into a drop held at that ceiling, on the tracks that play a tenth higher as well.
+E_ROOM = 0.15
+DRUMS = 16             # bars of drums before the bass that the DJ mixes a track in over, unless it opens on a pick-up
 
 _MOOD = {"F": "focus", "C": "cruise", "R": "rave"}
 # what a section is called on screen, by where it sits and what it is; a bass section goes by its type
 _NAMES = {("intro", "build"): "build", ("bridge", "ambient"): "breakdown", ("bridge", "teaser"): "rebuild",
           ("bridge", "build"): "build", ("outro", "tail"): "outro_tail", ("outro", "ambient"): "outro_atmos"}
+# the section types that always have bass: the body of a run of bass (a half-time with a sparse sub is a rest in it)
+_FULL = frozenset(k for k, v in SB.SECTION_TYPES.items() if "0" not in v["bass"])
+# by letter, how high a section may stand that brings the bass in (see E_ROOM)
+_UNDER = {k: round(min(m["e_max"] for m in SB.ENERGY_MODEL["moods"].values() if m["templates"][k] > 0.0) - E_ROOM, 2)
+          for k in _MOOD}
 
 
 def _bass(section) -> bool:
@@ -110,7 +133,8 @@ def _learn() -> tuple[dict, dict, dict]:
     (part, type) that follows it in its own arrangement (None: it ends there); the lengths the rows of a type
     have where they stand; and, by letter, how long each part and the whole is in the letter's arrangements,
     how long they go on from their first bass ("rest"), where their first run of bass ends ("exit"), for how
-    many bars the lead is sure to play ("lead"), and how many runs of bass they have."""
+    many bars the lead is sure to play ("lead"), how many runs of bass they have, and how far the top of their
+    later runs lies under the top of the first ("dip"; negative where it lies over it)."""
     rows: dict = {k: {} for k in _MOOD}
     lens: dict = {k: {} for k in _MOOD}
     span: dict = {k: {} for k in _MOOD}
@@ -123,9 +147,11 @@ def _learn() -> tuple[dict, dict, dict]:
                 (here, states[i][0], states[i + 1] if i + 1 < len(secs) else None, s, (a["id"], i)))
             lens[letter].setdefault((here, states[i][1]), set()).add(max(8, int(s[1])))
         got = _stretches(secs)
+        top = {p: max(s[2] for q, s in zip(parts(secs), secs) if q == p) for p in ("first", "later")}
         for part, n in got + [("bars", int(a["bars"])), ("rest", int(a["bars"]) - got[0][1]),
                               ("exit", got[0][1] + got[1][1]), ("lead", sum(_lead(s) for s in secs)),
-                              ("runs", sum(p in ("first", "later") for p, _n in got))]:
+                              ("runs", sum(p in ("first", "later") for p, _n in got)),
+                              ("dip", round(top["first"] - top["later"], 2))]:
             lo, hi = span[letter].get(part, (n, n))
             span[letter][part] = (min(lo, n), max(hi, n))
     return rows, {k: {at: sorted(v) for at, v in d.items()} for k, d in lens.items()}, span
@@ -157,8 +183,10 @@ def _sound(letter: str, sections: list) -> bool:
     for a, b in zip(sections, sections[1:]):
         if b[2] - a[2] > step or (_bass(b) and not _bass(a) and b[2] <= a[2]) or (_bass(a) and not _bass(b) and b[2] >= a[2]):
             return False
+    # A later run comes up to the first. C and R were written so that it does in every arrangement; F has one
+    # whose last groove stays a little under, and only there may a walk stay under it, by the wander's width.
     top = {p: max(s[2] for q, s in zip(parts(sections), sections) if q == p) for p in ("first", "later")}
-    if top["later"] < top["first"] - E_WANDER - 1e-9:
+    if top["later"] < top["first"] - (E_WANDER if span["dip"][1] > 0.0 else 0.0) - 1e-9:
         return False
     lo, hi = model["e_mean"]
     if not lo <= sum(s[1] * s[2] for s in sections) / bars <= hi:
@@ -167,6 +195,16 @@ def _sound(letter: str, sections: list) -> bool:
     # without its theme: the lead gets the bars it has in the written arrangement that gives it the fewest
     if sum(_lead(s) for s in sections) < span["lead"][0]:
         return False
+    # the DJ mixes a track in over its drums: DRUMS bars of them before the bass, unless the bass follows the first
+    # row at once (the 8-bar pick-up of C4 and R4). The walk sees to it where it can; an opening of drums that
+    # was drawn short and is followed by a breakdown is turned down here.
+    opening = sections[:next(i for i, s in enumerate(sections) if _bass(s))]
+    if len(opening) > 1 and sum(s[1] for s in opening if s[3][0] != "0") < DRUMS:
+        return False
+    # three sections of one type and one length in a row are a loop, not a form (no written arrangement has them)
+    if any(a[5]["type"] == b[5]["type"] == c[5]["type"] and a[1] == b[1] == c[1]
+           for a, b, c in zip(sections, sections[1:], sections[2:])):
+        return False
     # the tape stop is a trick for once in a track
     return sum("tape_stop" in s[5].get("out", ()) for s in sections) <= 1
 
@@ -174,6 +212,7 @@ def _sound(letter: str, sections: list) -> bool:
 def _walk(letter: str, rng) -> list | None:
     """One walk from the first row of an arrangement to the last row of one (None: it ran into a row it had)."""
     by, state, used, out, named = _ROWS[letter], "start", set(), [], {}
+    drums = 0           # bars with drums so far, counted until the bass comes in
     while state is not None:
         pool = [r for r in by[state] if r[4] not in used]
         if not pool:
@@ -184,11 +223,22 @@ def _walk(letter: str, rng) -> list | None:
         if float(rng.random()) < P_LENGTH:
             lens = _LENS[letter][(here, kind)]
             bars = lens[int(rng.integers(len(lens)))]
+        bars = max(8, int(bars))
         lo, hi = SB.SECTION_TYPES[kind]["e"]
         e = round(min(hi, max(lo, e + float(rng.uniform(-E_WANDER, E_WANDER)))), 2)
+        # What the rows before decide (no draw: a walk that does not come here is the walk it always was).
+        if code[2] == "0" and state is not None and state[0] in ("first", "later"):
+            # this row brings the bass in: room to lift into it, and the drums the DJ needs before it
+            e = min(e, _UNDER[letter])
+            if part == "intro" and out and code[0] != "0":
+                bars = max(bars, DRUMS - drums)
+        elif kind in _FULL and out and out[-1][5]["type"] in _FULL:
+            e = max(e, min(hi, round(out[-1][2] - E_FALL, 2)))
+        if part == "intro" and code[0] != "0":
+            drums += bars
         name = _NAMES.get((part, kind)) or (part if part in ("intro", "outro") else kind)
         named[name] = named.get(name, 0) + 1
-        out.append((name if named[name] == 1 else f"{name}_{named[name]}", max(8, int(bars)), e, code, auto, meta))
+        out.append((name if named[name] == 1 else f"{name}_{named[name]}", bars, e, code, auto, meta))
     return out
 
 

@@ -8,7 +8,8 @@ the song book, so the part writers read them exactly as they read the written on
     compose       hook, answer, fill, slow top line and a second theme; one octave per voice
     figures       a sparse and a dense arpeggio, two comping rhythms
     bass_lines    the track's written bass lines, each with the second bar of another line of its kind
-    chords        a chord loop drawn from what the song book's loops of the track's mode do
+    chords        a chord loop drawn from what the song book's loops of the track's mode do, a line cliche, or
+                  such a loop over a tonic pedal, as the written loop the track drew is one (``kind``)
     plan, block   what every 8-bar block of a main section with a lead does with the themes
                   (A theme, A' theme with one variation, B second theme, B', R the lead rests)
     vary          one variation of a cell
@@ -31,7 +32,7 @@ Shapes (those of ``harmony``, with a few keys that older readers ignore)
     bass   {"id", "name", "tags", "notes": [(step16, len_steps, pitch_ref, slide_steps, vel)],
             "like": id of the written line it was made from}
     loop   {"id", "mode", "bars", "prog": [(root, quality, bars)], "mood", "dev", "rn"}: a row of
-           ``harmony.PROGRESSIONS``, key for key
+           ``harmony.PROGRESSIONS``, key for key; over a pedal with "bass" before "rn", as the written rows have it
 
 A subset index counts the notes of a cell's scale subset upwards through the octaves:
 index = degree + size * octave.
@@ -91,7 +92,7 @@ BASS_TURN = {"b7_": .30, "5_": .25, "2": .15, "R": .10, "8": .10, "b3": .10}   #
 BASS_SAFE = ("R", "8", "5", "5_", "b7_", "b3", "2", "4")                       # tokens a passing note may take
 
 # chord loops (``chords``): the grammar is counted from the song book's loops; these weigh the count
-LOOP_KEPT = ("line_cliche", "pedal")   # devices that are a formula or a written bass line: such a loop stays the written one
+LOOP_KEPT = ("line_cliche", "pedal")   # devices that are a formula or a written bass line: the grammar does not count such a loop
 LOOP_MOOD = 3.0            # a written loop of the track's harmonic mood counts this many times
 LOOP_NEW = 0.5             # a pair of chords no written loop has, against one a loop has, where the roots move as written
 LOOP_STRAY = 0.05          # share of root moves the mode's loops do not make (drawn by how common the interval is in the book)
@@ -803,6 +804,7 @@ def block(t, sec_index: int, k: int) -> tuple:
 # ----------------------------------------------------------------------------- chord loops
 
 _NUMERAL = ("I", "bII", "II", "bIII", "III", "IV", "#IV", "V", "bVI", "VI", "bVII", "VII")
+_DEGREE = ("1", "b2", "2", "b3", "3", "4", "#4", "5", "b6", "6", "b7", "7")
 _VAMP = {"dorian": "dorian_vamp", "lydian": "lydian_vamp", "phrygian": "phrygian_vamp", "mixolydian": "mixolydian"}
 _BARE = ("5", "sus2", "sus4")          # chords without a third
 
@@ -812,12 +814,40 @@ def _planed(row: dict) -> str:
     return next((d for d in row["dev"] if d in PLANED), "")
 
 
-def writes(row: dict) -> bool:
-    """Is this written progression of a kind the grammar writes? Not one that hangs on a device it has no rule
-    for: a line cliche, a pedal or another written bass line, a single held chord (all tagged "pedal"), or a
-    chromatic mediant between chords that are not planed."""
+def _plain(row: dict) -> bool:
+    """Is this written progression one the grammar counts and writes over on its own? Not one that hangs on a
+    device the counts cannot carry: a line cliche, a pedal or another written bass line, a single held chord (all
+    tagged "pedal"), or a chromatic mediant between chords that are not planed."""
     dev = set(row["dev"])
     return not (dev & set(LOOP_KEPT) or "bass" in row or ("chromatic_mediant" in dev and not _planed(row)))
+
+
+def kind(row: dict) -> str | None:
+    """How a loop is written in place of this written progression, or None: it stays the written one.
+        "grammar"  by the grammar of its mode, which counts the row as well
+        "loose"    by the same grammar, though it does not count the row: one that moves from root to root and has
+                   its line cliche as an ornament (not as its first device)
+        "pedal"    the grammar's chords over the tonic held in the bass, for as long as the written row holds it
+        "cliche"   a line cliche on a minor tonic chord, four stages of one length (``_cliche``)
+    What stays written: one held chord, the pedal on the dominant, the lament bass, the two line cliches in major
+    that leave the tonic for the subdominant, and the chromatic mediants between chords that are not planed."""
+    if _plain(row):
+        return "grammar"
+    dev, prog, bass = row["dev"], row["prog"], row.get("bass")
+    if "chromatic_mediant" in dev or len(prog) < 2:
+        return None
+    if "line_cliche" in dev:
+        if len(prog) == 4 and all(r == 0 and b == prog[0][2] for r, _q, b in prog) and 3 in H.QUALITIES[prog[0][1]]:
+            return "cliche"
+        return "loose" if dev[0] != "line_cliche" and bass is None else None
+    if "pedal" in dev and bass and bass[0] == 0 and all(x in (0, r) for x, (r, _q, _b) in zip(bass, prog)):
+        return "pedal"
+    return None
+
+
+def writes(row: dict) -> bool:
+    """Does a track that drew this written progression write a loop of its own in its place?"""
+    return kind(row) is not None
 
 
 def _around(seq) -> list:
@@ -858,14 +888,16 @@ def devices(mode: str, prog: list, planed: str = "") -> list:
     return dev
 
 
-def _rn(prog: list) -> str:
-    """A loop in Roman numerals, as the song book notes its own (lower case for a chord with a minor third)."""
+def _rn(prog: list, bass=None) -> str:
+    """A loop in Roman numerals, as the song book notes its own (lower case for a chord with a minor third; "/1":
+    over a bass note that is not its root, here the tonic)."""
     out = []
-    for r, q, b in prog:
+    for k, (r, q, b) in enumerate(prog):
         small = 3 in H.QUALITIES[q]
         num = _NUMERAL[r % 12].lower() if small else _NUMERAL[r % 12]
         tail = q[1:] if small and q.startswith("m") and not q.startswith("maj") else q
-        out.append(num + tail + (f" ({b})" if b > 2 else ""))
+        over = "" if not bass or bass[k] == r else "/" + _DEGREE[bass[k]]
+        out.append(num + tail + over + (f" ({b})" if b > 2 else ""))
     return " | ".join(out)
 
 
@@ -886,7 +918,7 @@ def _rhythms(bars: int) -> dict:
     """How long the chords of the written loops of ``bars`` bars last, one after another: (bars, ...) -> count."""
     n = {}
     for p in H.PROGRESSIONS:
-        if p["bars"] == bars and len(p["prog"]) > 1 and writes(p):
+        if p["bars"] == bars and len(p["prog"]) > 1 and _plain(p):
             pat = tuple(b for _r, _q, b in p["prog"])
             n[pat] = n.get(pat, 0.0) + 1.0
     return n
@@ -894,22 +926,24 @@ def _rhythms(bars: int) -> dict:
 
 @functools.lru_cache(maxsize=None)
 def _grammar(mode: str, hmood: str, flavour: str, planed: str) -> tuple:
-    """What the written loops of one kind do, counted -> (first, hop, cols, turn): how often a chord opens a loop,
-    a root follows another, a root takes a quality, and a chord follows another. The kind: the loops of ``mode``
-    that ``writes`` passes (not the two written without thirds: their bare chords are no model for a full one),
+    """What the written loops of one kind do, counted -> (first, hop, cols, turn, ends): how often a chord opens a
+    loop, a root follows another, a root takes a quality, and a chord follows another; and the roots a loop ends and
+    begins on, (last, first). The kind: the loops of ``mode``
+    that ``_plain`` passes (not the two written without thirds: their bare chords are no model for a full one),
     or, with a planing tag, every loop that planes that chord, whatever its mode; of those only the roots count.
     A loop of the track's harmonic mood counts ``LOOP_MOOD`` times and one with a device its flavour leans on
     ``harmony.PROG_SAMPLING["device_boost"]`` times, as when a written loop is picked. The qualities
     ``harmony.MODE_COLOUR`` names for the tonic chord count once each."""
     boost = set(H.FLAVOURS[flavour]["device_boost"])
-    first, hop, cols, turn = {}, {}, {}, {}
+    first, hop, cols, turn, ends = {}, {}, {}, {}, set()
     for p in H.PROGRESSIONS:
-        if _planed(p) != planed or (not planed and (p["mode"] != mode or not writes(p) or
+        if _planed(p) != planed or (not planed and (p["mode"] != mode or not _plain(p) or
                                                     all(q in _BARE for _r, q, _b in p["prog"]))):
             continue
         w = (LOOP_MOOD if hmood in p["mood"] else 1.0) * (H.PROG_SAMPLING["device_boost"] if boost & set(p["dev"]) else 1.0)
         ch = [(r, "" if planed else q) for r, q, _b in p["prog"]]
         first[ch[0]] = first.get(ch[0], 0.0) + w
+        ends.add((ch[-1][0], ch[0][0]))
         for a, b in _around(ch):
             cols.setdefault(a[0], {})
             cols[a[0]][a[1]] = cols[a[0]].get(a[1], 0.0) + w
@@ -921,7 +955,7 @@ def _grammar(mode: str, hmood: str, flavour: str, planed: str) -> tuple:
         for q in H.MODE_COLOUR[mode]["tonic_q"]:
             if q not in _BARE:
                 cols[0][q] = cols[0].get(q, 0.0) + 1.0
-    return first, hop, cols, turn
+    return first, hop, cols, turn, ends
 
 
 def _chain(rng, n: int, mode: str, tabs: tuple, planed: str) -> list | None:
@@ -932,7 +966,7 @@ def _chain(rng, n: int, mode: str, tabs: tuple, planed: str) -> list | None:
     (``LOOP_STRAY``, the likelier the more common its interval). A chord with a note from outside the mode is
     there to lead somewhere (a dominant, a borrowed subdominant, a passing diminished chord): it goes only
     where a written loop takes it. None: the chain met a chord with no way on."""
-    first, hop, cols, turn = tabs
+    first, hop, cols, turn, _ends = tabs
     scale, moves = set(H.MODES[mode]), _moves()
     every = [(r, q) for r in cols for q in cols[r]]
 
@@ -974,6 +1008,38 @@ def _chain(rng, n: int, mode: str, tabs: tuple, planed: str) -> list | None:
     return out
 
 
+def _cliche(seed: dict, rng) -> tuple:
+    """A line cliche in place of a written one -> (chords, device tags, bass or None): the tonic's chord held
+    while one inner voice moves by a semitone from stage to stage, four stages that fill the loop. Drawn: which
+    of the written lines it is, chord for chord as that one is spelt (down from the octave with or without the
+    ninth, up from the fifth), and whether it runs forwards or backwards, towards the plain chord instead of
+    away from it. The bass holds the tonic; the one written loop that takes its line into the bass keeps that
+    bass where the new chords are its own (over other chords the pads would have to leap)."""
+    rows = [p for p in H.PROGRESSIONS if kind(p) == "cliche"]
+    quals = [q for _r, q, _b in rows[int(rng.integers(len(rows)))]["prog"]]
+    if float(rng.random()) < 0.5:
+        quals.reverse()
+    bass = list(seed["bass"]) if "bass" in seed and quals == [q for _r, q, _b in seed["prog"]] else None
+    return [(0, q, seed["bars"] // 4) for q in quals], ["line_cliche", "descending_bass" if bass else "pedal"], bass
+
+
+@functools.lru_cache(maxsize=None)
+def _over(key: int, root: int, quality: str, mode: str) -> bool:
+    """True if the chord can stand over the tonic held in the sub of a track in ``key``: at every colour level the
+    pads and the keys have a voicing of it that keeps the low-interval limits against that sub note (where there
+    is none, ``harmony.voicing_candidates`` gives the voicings that break them)."""
+    subs = {H.sub_slot(key % 12, low) for low in (None, 26)}
+    subs |= {x + 12 for x in subs if x < H.SUB_OCTAVE_CHECK}
+    for level in range(6):
+        q = H.colour_at(root, quality, mode, level, ())
+        for kind in ("pad", "keys"):
+            # Voice leading is free to select any of the returned voicings.
+            choices = H.voicing_candidates(key, root, q, kind, 0)
+            if not choices or any(not H.lil_ok([x] + notes) for notes in choices for x in subs):
+                return False
+    return True
+
+
 def chords(t, avoid: tuple = ()) -> tuple | None:
     """A chord loop for the track in place of the written one it drew -> (loop, B section) or None (the track
     keeps what it drew: nothing fit in twelve draws). The written loop stays the measure of the new one: its
@@ -987,11 +1053,38 @@ def chords(t, avoid: tuple = ()) -> tuple | None:
     (``harmony.MODE_COLOUR``), when chords that are not planed step a chromatic mediant (themes in the key
     would not follow it), or when its roots are ``avoid`` (those of the track before). B section: a written
     loop that ``harmony.b_section_candidates`` finds for the new one, or None. ``loop`` has the keys of a row
-    of ``harmony.PROGRESSIONS`` and an id no row has."""
+    of ``harmony.PROGRESSIONS`` and an id no row has.
+    The written loop also says how the new one is made (``kind``). A line cliche is written by ``_cliche``. Over a
+    tonic pedal the chords are the grammar's and the bass holds the tonic under them for as many bars as in the
+    written loop, then goes with the roots: the new loop has a "bass" list, as a written pedal has, at least one
+    chord under the pedal is not the tonic's, none sounds the semitone above the held note (nor the one below
+    it, unless the mode has that note), and each has pad and keys voicings that keep the low-interval limits over
+    the held sub in the track's key (``_over``)."""
     seed = t.prog
     mode, bars, planed = seed["mode"], int(seed["bars"]), _planed(seed)
     bare = all(q in _BARE for _r, q, _b in seed["prog"])
-    rng = rng_for("motif.chords", t.seed, t.index, t.style.key)
+    how = kind(seed)
+    # the kinds that are new each draw from a stream of their own; the grammar's stream is the one it always was
+    rng = rng_for("motif.chords", t.seed, t.index, t.style.key, *(() if how == "grammar" else (how,)))
+
+    def done(prog, dev, bass=None):
+        loop = {"id": f"g{t.seed}.{t.index}c", "mode": mode, "bars": bars, "prog": prog, "mood": list(seed["mood"]),
+                "dev": dev, **({"bass": bass} if bass else {}), "rn": _rn(prog, bass)}
+        bc = H.b_section_candidates(loop)
+        b = None
+        if bc:
+            pid, shift = bc[int(rng.integers(len(bc)))]
+            b = (next(p for p in H.PROGRESSIONS if p["id"] == pid), int(shift))
+        return loop, b
+
+    if how == "cliche":
+        return done(*_cliche(seed, rng))
+    # bars the written loop holds the tonic in the bass under its chords, from its first bar
+    hold = 0
+    for x, (_r, _q, b) in zip(seed["bass"] if how == "pedal" else (), seed["prog"]):
+        if x != 0:
+            break
+        hold += b
     tabs = _grammar(mode, t.hmood, t.flavour, planed)
     pace = LOOP_PACE.get(grammar(t.style.key), 1.0)
     pats = {pat: w * (pace if bars / len(pat) <= 2.5 else 1.0) for pat, w in _rhythms(bars).items()}
@@ -1004,6 +1097,17 @@ def chords(t, avoid: tuple = ()) -> tuple | None:
         chain = _chain(rng, n, mode, tabs, planed)
         if chain is None:
             continue
+        # where the loop rests: the chords go round, so they may begin with any of them. They begin where the tonic
+        # gets a longest chord of the rhythm, as in the written loops; of the ways to do that, where the last
+        # chord goes back to the first as a written loop of the kind ends and begins, or at least as one moves on
+        # (if none does, the loop is drawn again); then as they were drawn
+        hop, ends = tabs[1], tabs[4]
+        turns = [k for k in range(n) if chain[k][0] in hop.get(chain[k - 1][0], ()) and
+                 (min(durs) == max(durs) or any(chain[(i + k) % n][0] == 0 and b == max(durs) for i, b in enumerate(durs)))]
+        if not turns:
+            continue
+        k = max(turns, key=lambda k: ((chain[k - 1][0], chain[k][0]) in ends, k == 0, tabs[0].get(chain[k], 0.0)))
+        chain = chain[k:] + chain[:k]
         roots, quals = [r for r, _q in chain], [q for _r, q in chain]
         if tuple(roots) == tuple(avoid) or len(set(roots)) < 2 or 0 not in roots:
             continue
@@ -1028,6 +1132,9 @@ def chords(t, avoid: tuple = ()) -> tuple | None:
                                          (r and not {(r + x) % 12 for x in H.QUALITIES[q]} <= scale))
                               for r, q, b in prog):
             continue
+        # ... and a half-diminished chord goes on to a dominant or home, as every written one does
+        if any(H.FAMILY[a[1]] == "halfdim" and b[0] and H.FAMILY[b[1]] != "dominant" for a, b in _around(prog)):
+            continue
         dev = devices(mode, prog, planed)
         if planed:
             if planed not in dev:
@@ -1035,12 +1142,16 @@ def chords(t, avoid: tuple = ()) -> tuple | None:
         elif "chromatic_mediant" in dev or not bare and \
                 H.MODE_COLOUR[mode]["char"] not in {(r + x) % 12 for r, q, _b in prog for x in H.QUALITIES[q]}:
             continue
-        loop = {"id": f"g{t.seed}.{t.index}c", "mode": mode, "bars": bars, "prog": prog, "mood": list(seed["mood"]),
-                "dev": dev, "rn": _rn(prog)}
-        bc = H.b_section_candidates(loop)
-        b = None
-        if bc:
-            pid, shift = bc[int(rng.integers(len(bc)))]
-            b = (next(p for p in H.PROGRESSIONS if p["id"] == pid), int(shift))
-        return loop, b
+        if not hold:
+            return done(prog, dev)
+        under = [k for k in range(n) if sum(durs[:k]) < hold]
+        # what rubs against a held tonic: the semitone above it, and the one below where the mode has not got it
+        # (a dominant's leading tone). No written pedal has either over its bass
+        rub = {1} | ({11} - scale)
+        if all(roots[k] == 0 for k in under) or any(rub & {(roots[k] + x) % 12 for x in H.QUALITIES[quals[k]]} for k in under) \
+                or not all(_over(t.tonic, roots[k], quals[k], mode) for k in under):
+            continue
+        # (the tag stands where the written loop has it: first, or behind the vamp of its mode)
+        at = seed["dev"].index("pedal")
+        return done(prog, dev[:at] + ["pedal"] + dev[at:], [0 if k in under else r for k, r in enumerate(roots)])
     return None
