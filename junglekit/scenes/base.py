@@ -44,10 +44,11 @@ class Scene:
 
     # -- lifecycle ---------------------------------------------------------
     def ensure_size(self, w, h):
-        w, h = max(1, int(w)), max(1, int(h))
-        if (w, h) != (self.w, self.h):
-            self.w, self.h = w, h
-            self.resize(w, h)
+        if w != self.w or h != self.h:
+            w, h = max(1, int(w)), max(1, int(h))
+            if w != self.w or h != self.h:
+                self.w, self.h = w, h
+                self.resize(w, h)
 
     def resize(self, w, h):
         pass
@@ -151,7 +152,10 @@ class Scene:
         key = (H, W)
         if self._grid_key != key:
             self._grid_key = key
-            self._gy, self._gx = np.mgrid[0:H, 0:W].astype(np.float32)
+            y = np.arange(H, dtype=np.float32)[:, None]
+            x = np.arange(W, dtype=np.float32)[None, :]
+            self._gy = np.broadcast_to(y, (H, W)).copy()
+            self._gx = np.broadcast_to(x, (H, W)).copy()
         return self._gy, self._gx
 
     def norm_grid(self):

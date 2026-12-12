@@ -37,6 +37,19 @@ _WIN_EXT_KEYS = {
     "R": "insert", "S": "delete",
     ";": "f1", "<": "f2", "=": "f3", ">": "f4", "?": "f5",
 }
+_SIMPLE_KEYS = {
+    "\r": "enter",
+    "\n": "enter",
+    "\x7f": "backspace",
+    "\x08": "backspace",
+    "\t": "tab",
+    " ": "space",
+}
+for _ci in range(1, 27):
+    _ch = chr(_ci)
+    if _ch not in _SIMPLE_KEYS:
+        _SIMPLE_KEYS[_ch] = f"ctrl-{chr(96 + _ci)}"
+_LINUX_F_KEYS = {"A": "f1", "B": "f2", "C": "f3", "D": "f4", "E": "f5"}
 
 # Win32 console constants
 _STD_INPUT_HANDLE = -10
@@ -57,6 +70,11 @@ def split_keys(text):
     lone ESC); the caller may wait for more input or settle it with parse_keys.
     """
     keys = []
+    ap = keys.append
+    simple = _SIMPLE_KEYS
+    csi = _CSI_KEYS
+    tilde = _TILDE_KEYS
+    lin_f = _LINUX_F_KEYS
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -64,14 +82,15 @@ def split_keys(text):
             if i + 1 >= n:
                 return keys, text[i:]
             nxt = text[i + 1]
-            if nxt in "[O":
+            if nxt == "[" or nxt == "O":
                 if i + 2 >= n:
                     return keys, text[i:]
                 if nxt == "[" and text[i + 2] == "[":   # Linux console F1-F5: ESC [ [ A..E
                     if i + 3 >= n:
                         return keys, text[i:]
-                    if text[i + 3] in "ABCDE":
-                        keys.append(f"f{'ABCDE'.index(text[i + 3]) + 1}")
+                    fk = lin_f.get(text[i + 3])
+                    if fk is not None:
+                        ap(fk)
                     i += 4
                     continue
                 j = i + 2
@@ -88,33 +107,27 @@ def split_keys(text):
                     # SGR left click and drag. Bound the input before parsing coordinates.
                     xy = params.split(";")[1:]
                     if len(xy) == 2 and all(s.isdecimal() and len(s) <= 5 for s in xy):
-                        keys.append(f"mouse:{int(xy[0])-1}:{int(xy[1])-1}")
+                        ap(f"mouse:{int(xy[0])-1}:{int(xy[1])-1}")
                 elif final == "~":
-                    keys.append(_TILDE_KEYS.get(params.split(";")[0], "unknown"))
-                elif final in _CSI_KEYS:
-                    keys.append(_CSI_KEYS[final])
+                    ap(tilde.get(params.split(";")[0], "unknown"))
+                else:
+                    ck = csi.get(final)
+                    if ck is not None:
+                        ap(ck)
                 i = j + 1
                 continue
             if nxt == "\x1b":
-                keys.append("esc")
+                ap("esc")
                 i += 1
                 continue
-            keys.append("alt-" + nxt)
+            ap("alt-" + nxt)
             i += 2
             continue
-        code = ord(c)
-        if c in "\r\n":
-            keys.append("enter")
-        elif c in "\x7f\x08":
-            keys.append("backspace")
-        elif c == "\t":
-            keys.append("tab")
-        elif c == " ":
-            keys.append("space")
-        elif 1 <= code <= 26:
-            keys.append(f"ctrl-{chr(ord('a') + code - 1)}")
-        elif code >= 32:
-            keys.append(c)
+        sk = simple.get(c)
+        if sk is not None:
+            ap(sk)
+        elif ord(c) >= 32:
+            ap(c)
         i += 1
     return keys, ""
 
@@ -132,33 +145,29 @@ def parse_keys(text):
 def parse_win_keys(chars):
     """Translate a sequence of characters from ``msvcrt.getwch()`` into key names."""
     keys = []
+    ap = keys.append
+    simple = _SIMPLE_KEYS
+    ext = _WIN_EXT_KEYS
     i, n = 0, len(chars)
     while i < n:
         c = chars[i]
-        if c in ("\x00", "\xe0"):
+        if c == "\x00" or c == "\xe0":
             if i + 1 < n:
-                mapped = _WIN_EXT_KEYS.get(chars[i + 1])
+                mapped = ext.get(chars[i + 1])
                 if mapped:
-                    keys.append(mapped)
+                    ap(mapped)
                 i += 2
             else:
                 i += 1
             continue
-        code = ord(c)
         if c == "\x1b":
-            keys.append("esc")
-        elif c in "\r\n":
-            keys.append("enter")
-        elif c in "\x7f\x08":
-            keys.append("backspace")
-        elif c == "\t":
-            keys.append("tab")
-        elif c == " ":
-            keys.append("space")
-        elif 1 <= code <= 26:
-            keys.append(f"ctrl-{chr(ord('a') + code - 1)}")
-        elif code >= 32:
-            keys.append(c)
+            ap("esc")
+        else:
+            sk = simple.get(c)
+            if sk is not None:
+                ap(sk)
+            elif ord(c) >= 32:
+                ap(c)
         i += 1
     return keys
 
@@ -277,17 +286,34 @@ class Terminal:
 
     # -- io ----------------------------------------------------------------
     def write(self, data):
+        if not data:
+            return
         if isinstance(data, str):
             data = data.encode("utf-8", "replace")
-        view = memoryview(data)
+        fd_out = self.fd_out
+        _write = os.write
+        # Fast path: single write succeeds without memoryview allocation/slicing.
+        try:
+            written = _write(fd_out, data)
+            if written == len(data):
+                return
+            view = memoryview(data)[written:]
+        except InterruptedError:
+            view = memoryview(data)
+        except BlockingIOError:
+            if select is not None:
+                select.select([], [fd_out], [], 0.05)
+            else:
+                time.sleep(0.005)
+            view = memoryview(data)
         while view:
             try:
-                written = os.write(self.fd_out, view)
+                written = _write(fd_out, view)
             except InterruptedError:
                 continue
             except BlockingIOError:
                 if select is not None:
-                    select.select([], [self.fd_out], [], 0.05)
+                    select.select([], [fd_out], [], 0.05)
                 else:
                     time.sleep(0.005)
                 continue
@@ -342,8 +368,18 @@ class Terminal:
         if not self._wait(timeout):
             return []
         data = self._drain()
+        keys, rest = split_keys(data.decode("utf-8", "ignore"))
         for _ in range(4):
-            if not split_keys(data.decode("utf-8", "ignore"))[1] or not self._wait(0.05):
+            if not rest or not self._wait(0.05):
                 break
-            data += self._drain()
-        return parse_keys(data.decode("utf-8", "ignore"))
+            more = self._drain()
+            if not more:
+                break
+            more_keys, rest = split_keys(rest + more.decode("utf-8", "ignore"))
+            if more_keys:
+                keys.extend(more_keys)
+        if rest == "\x1b":
+            keys.append("esc")
+        elif len(rest) == 2:
+            keys.append("alt-" + rest[1])
+        return keys
