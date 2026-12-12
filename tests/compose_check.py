@@ -3805,7 +3805,12 @@ def test_vocal_recordings() -> None:
         assert len(low) == 1
         if True in low:
             assert all(48 <= n[2] <= 64 for n in kw["notes"])
-        registers[tuple((t, m % 12) for t, m in melody)].update(low)
+        # Snare replies may delay an onset or re-attack the same pitch.
+        # The contour and the end of each sung pitch must survive the change of register.
+        notes = kw["notes"]
+        contour = tuple((round(t + d, 4), m % 12) for i, (t, d, m, *_) in enumerate(notes)
+                        if i + 1 == len(notes) or m != notes[i + 1][2])
+        registers[contour].update(low)
         for i, note in enumerate(kw["notes"]):
             if len(note) == 5:
                 assert kw["takes"][i] == kw["takes"][i-1]
@@ -3845,6 +3850,28 @@ def test_vocal_recordings() -> None:
     _ok(f"recorded vowels, slurs, vinyl, shouts and fallback, {len(calls)} calls with a 12-word memory")
 
 
+def test_vocal_break() -> None:
+    # A snare on beat three, followed by a kick and one open sixteenth.
+    tr = T.design(0, 9, *get_style("liquid", 1))
+    sec = next(s for s in tr.secs if s.role == "main_a")
+    ctx = P.Ctx(tr, 0, sec.start + 8, sec, 8, 172, "cruise", None)
+    unit = [({"result": "K-------SK------"}, 0, 0., None)] * 4
+    tr._harm[("unit", sec.index, 2, "cruise")] = unit
+    held = [(0, 14, 72, .8)]
+    assert P._vocal_break(ctx, 0, 1, held) == (held, -1)
+    assert P._vocal_break(dataclasses.replace(ctx, mood="focus"), 8, 1, held) == (held, -1)
+    notes, repeat = P._vocal_break(ctx, 8, 1, held)
+    assert held == [(0, 14, 72, .8)] and repeat == 1
+    assert notes == [(0, 8, 72, .8), (10, 4, 72, .704)]
+    if tr.singer and "vocals" in T.GENERATIVE:
+        kw = P._phrase_spec(ctx, ("leads", "vox"), notes, 1, repeat=repeat).kwargs()
+        assert kw["vowels"][0] == kw["vowels"][1] and kw["takes"][0] == kw["takes"][1]
+    assert P._vocal_break(ctx, 8, 1, [(8, 5, 74, .7)]) == ([(10, 3, 74, .7)], -1)
+    unit[0] = ({"result": "K-------SKS-----"}, 0, 0., None)
+    assert P._vocal_break(ctx, 8, 1, [(8, 4, 74, .7)]) == ([(8, 4, 74, .7)], -1)
+    _ok("snare replies leave room for the kick, keep the vowel and phrase ending, and spare Focus")
+
+
 # ----------------------------------------------------------------------------- runner
 
 TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, test_same_seed, test_isolation,
@@ -3852,7 +3879,7 @@ TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, te
          test_percussion_keys, test_damaged_pack, test_recordings_absent, test_recorded_kit_and_piano,
          test_listening_switches, test_recorded_fall_back,
          test_form_rules, test_form_switch, test_form_character, test_form_sets, test_chord_loops,
-         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals, test_vocal_recordings)
+         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals, test_vocal_recordings, test_vocal_break)
 
 
 def main(argv: list[str] | None = None) -> int:

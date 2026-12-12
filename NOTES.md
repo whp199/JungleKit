@@ -3,6 +3,32 @@
 Where the audio stands after the rebuild and eight rounds of fixes, what is still open, and what
 to listen for. Delete this file whenever it has served its purpose.
 
+## Singing around the snare (11 December 2026)
+
+Try `./bin/junglekit -g jungle --genre-variant rave --seed 245`. Around 0:53,
+the snare arrives early in a fill. The singer breaks off and brings the same
+vowel back a little softer. In Liquid Cruise seed 9, listen around 1:00 and
+1:02 for a held note breaking and the lower singer coming in late.
+
+After the first eight bars of a main section, a recorded line can make room for
+one snare. The singer comes back one or two sixteenths later, clear of the
+written kicks and snares. The note still ends on time. The new rhythm can also
+change the vowel choices elsewhere in the phrase. The band plays its original
+parts. Live drum overrides happen after the singer learns the break.
+
+Cruise allows one edit every four bars in alternate eight-bar blocks. Rave
+allows one every two bars and gives the original rhythm eight bars out of 32.
+Focus leaves the timing alone. In 36,000 planned bars (Liquid Cruise and Rave,
+Jungle Rave and Atmospheric Focus, seeds 9, 40 and 42), 54 notes broke around
+a snare and 30 came in late. In the nine runs used below, 132 of the 136 exact
+melodic returns changed takes once the timing edits were in.
+
+With and without the edits, five 500-bar plans differed in 56 of 109,858 events,
+all sung phrases. The paired two-minute exports (Jungle Rave 245 and 87, Liquid
+Cruise 9, Liquid Rave 84, Atmospheric Focus 40) stayed within 0.01 LU. The
+Focus files were byte-identical. The lead in Jungle Rave 87 was 0.72 dB
+quieter during full sections.
+
 ## Two singers, turntable cuts and Rave calls (11 December 2026)
 
 Try these from the checkout with the default sample settings.

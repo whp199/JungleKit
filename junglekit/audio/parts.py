@@ -1580,7 +1580,53 @@ def _sing(ctx: Ctx, notes: list, seq: list) -> list:
     return vowels
 
 
-def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool) -> list:
+def _vocal_break(ctx: Ctx, start: int, bars: int, notes: list) -> tuple:
+    """Leave one snare exposed, then answer it with the same syllable.
+
+    Read the written break, including its fills and half-time bars, before any
+    live overrides. A phrase is prepared as a whole, sometimes four bars ahead.
+    Return the index of any re-attack so the instrument can keep its vowel.
+    """
+    sec = ctx.sec
+    if ctx.mood == "focus" or sec.role not in M.MAIN or not sec.chops or not sec.on["breaks"]:
+        return notes, -1
+    # Cruise has one chance every four bars in alternating blocks. Rave
+    # can answer every two, but returns to the uncut rhythm every 32 bars.
+    spacing, cycle = (4, 2) if ctx.mood == "cruise" else (2, 4)
+    if start % spacing or start // 8 % cycle == 0:
+        return notes, -1
+    options = []
+    for b in range(min(bars, sec.bars - start)):
+        unit, bar = divmod(start + b, 4)
+        part = _unit(ctx.tr, sec, unit, ctx.mood)[bar]
+        if not part:
+            continue
+        pattern, offset, _, _ = part
+        drums = pattern["result"][offset * 16:offset * 16 + 16]
+        for step, role in enumerate(drums):
+            if role != "S":
+                continue
+            hit = 16 * b + step
+            for i, (s, d, _, _) in enumerate(notes):
+                # Preserve the downbeat and any short note crossing the snare.
+                if hit < s + 2 and not (s == hit and s % 16):
+                    continue
+                for gap in (1, 2):
+                    if hit + gap + 2 <= s + d and step + gap < len(drums) and drums[step + gap] in "-gHO":
+                        options.append((i, hit, hit + gap))
+    if not options:
+        return notes, -1
+    rng = ctx.rng("voice.break", sec.index, start)
+    i, hit, back = wchoice(rng, options)
+    s, d, pitch, vel = notes[i]
+    if s == hit:
+        # A syllable that starts on the snare comes in late and ends on time.
+        return notes[:i] + [(back, s + d - back, pitch, vel)] + notes[i + 1:], -1
+    pair = [(s, hit - s, pitch, vel), (back, s + d - back, pitch, round(vel * .88, 3))]
+    return notes[:i] + pair + notes[i + 1:], i + 1
+
+
+def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool, repeat: int) -> list:
     """Keep a single vowel through a slur and rotate nearby
     takes on a return. No mutable round-robin counter, so look-ahead hears the same cut.
     """
@@ -1590,7 +1636,7 @@ def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool) -> list:
     singer = [t for t in ctx.tr.singer if (t[3] == "low") == low] or ctx.tr.singer
     rng = ctx.rng("vocal.takes", tuple(round(n[0] / ctx.step_s) for n in seq))
     for note, vowel in zip(seq, vowels):
-        if len(note) == 5 and note[4] and out:
+        if out and (len(out) == repeat or (len(note) == 5 and note[4])):
             out.append(out[-1])
             continue
         colour = "round" if vowel < .5 else "bright"
@@ -1609,7 +1655,7 @@ def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool) -> list:
 
 
 def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.0, strum: float = 0.0,
-                 seed: int | None = None, width: float = 0.65, low: bool = False) -> Spec | None:
+                 seed: int | None = None, width: float = 0.65, low: bool = False, repeat: int = -1) -> Spec | None:
     """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums keep their punch in the
     middle and bring the room of the low mids; above that the width of a mix is its chords, its arpeggios and,
     a little less, its melodies."""
@@ -1641,7 +1687,9 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
     if inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
         extra["vowels"] = _sing(ctx, notes, seq)
         if tr.singer:
-            extra["takes"] = _vocal_takes(ctx, seq, extra["vowels"], low)
+            if repeat > 0:
+                extra["vowels"][repeat] = extra["vowels"][repeat - 1]
+            extra["takes"] = _vocal_takes(ctx, seq, extra["vowels"], low, repeat)
             builder = "cuts"
     return spec(f"{builder}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
                 seed=tr.seed % 71 if seed is None else int(seed), macro=macro, **extra)
@@ -1885,17 +1933,19 @@ def write_keys(ctx: Ctx) -> None:
         n_bars = int(cell.get("clip", cell["bars"]))
         notes = _memo(tr, ("lead", sec.index, start, ctx.cap, cell["id"], n_bars, tuple(cell["notes"])),
                       lambda: _realise(ctx, cell, harm, start, voice, inst))
-        # Pass the reply to the lower singer every other eight bars. Move the
-        # whole line into their register or leave it with the first singer.
-        low = False
-        if (tr.singer and inst == ("leads", "vox") and "vocals" in T.GENERATIVE
-                and cell.get("role") == "answer" and start // 8 % 2 and notes):
-            for down in (12, 24):
-                if all(48 <= m - down <= 64 for _, _, m, _ in notes):
-                    notes = [(s, d, m - down, v) for s, d, m, v in notes]
-                    low = True
-                    break
+        # The backing follows the written density, even if the singer cuts a note in two.
         used = len(notes) / max(1, n_bars)
+        low = False
+        repeat = -1
+        if notes and tr.singer and inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
+            # Every other eight bars, pass the entire reply to the lower singer if it fits.
+            if cell.get("role") == "answer" and start // 8 % 2:
+                for down in (12, 24):
+                    if all(48 <= pitch - down <= 64 for _, _, pitch, _ in notes):
+                        notes = [(s, d, pitch - down, v) for s, d, pitch, v in notes]
+                        low = True
+                        break
+            notes, repeat = _vocal_break(ctx, start, n_bars, notes)
         if m is not None:
             for s, du, midi, vel in notes:
                 if back * 16 <= s < back * 16 + 16:
@@ -1903,7 +1953,7 @@ def write_keys(ctx: Ctx) -> None:
         if back == 0:
             top = voice == "pad_top"
             gate = 1.0 if inst[0] != "mallets" else 1.0
-            sp = _phrase_spec(ctx, inst, notes, n_bars, gate, low=low)
+            sp = _phrase_spec(ctx, inst, notes, n_bars, gate, low=low, repeat=repeat)
             if sp is not None:
                 g = (G["topline"] if top else G["hook"]) * trim * lv * _ptrim(inst)
                 ctx.add("lead", 0.0, sp, g, pan=0.08 if top else -0.06, space=min(0.9, send * (2.2 if top else 1.3)),
