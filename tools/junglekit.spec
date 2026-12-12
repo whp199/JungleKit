@@ -42,7 +42,7 @@ datas = [
 # them would not show it.
 from junglekit.audio import breakbeat, sampkeys, sampler
 
-PACKS = ("worldperc", "vkit", "wurli", "sung", "dubcuts")
+PACKS = ("worldperc", "vkit", "wurli", "sung", "dubcuts", "lines")
 sample_files = sorted(p.relative_to(SAMPLES).as_posix() for p in SAMPLES.rglob("*") if p.is_file())
 for name in PACKS:
     assert (SAMPLES / name / "index.json").is_file(), f"no sample pack at {SAMPLES / name}"
@@ -51,7 +51,7 @@ assert Path(sampler.ROOT).resolve() == SAMPLES.resolve() and (str(SAMPLES), SAMP
     f"the sampler reads {sampler.ROOT}; datas must put {SAMPLES} at {SAMPLES_DEST}"
 assert sampler.manifest() and not sampler.damaged(), \
     f"sample packs with a missing or altered file: {sampler.damaged() or 'no pack is listed at all'}"
-assert all(sampler.pack(kind) for kind in ("singer", "shout", "vinyl")), "missing vocal or vinyl recordings"
+assert all(sampler.pack(kind) for kind in ("singer", "shout", "vinyl", "line")), "missing vocal or vinyl recordings"
 assert breakbeat.kit_digest("vkit") and sampkeys.digest("wurli"), \
     "the recorded kit (vkit) or the recorded electric piano (wurli) cannot be asked for: see their index.json"
 

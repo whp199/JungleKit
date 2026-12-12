@@ -83,7 +83,7 @@ SHIPPED = getattr(T, "GENERATIVE", None)
 TODAY = frozenset()                     # the written tables only: the engine the new one is held against
 # the parts that change what the drums play and where a track starts: test_isolation holds them on both sides
 # (what "takes" may move, and that it moves nothing else, is test_takes)
-WHOLE = frozenset({"form", "takes"})
+WHOLE = frozenset({"form", "takes", "groove"})
 
 STYLES = ("liquid", "atmospheric", "jungle", "drill", "phonk", "breakcore")
 MAIN = ("main_a", "main_b", "main_c")
@@ -414,14 +414,14 @@ def _check_bass(t, where: str, fail, n, written: dict) -> None:
         if like is None or list(line["tags"]) != list(like["tags"]):
             fail("bass: not the kind of the written line it comes from", where, what)
             continue
-        # bar 1 is the written line's own (a sub drop depends on how it opens); only a note that would
-        # run into the new second bar is cut there
+        # The rephrased first bar keeps its pitch order. A sub drop depends on
+        # the opening hit, which can only shorten to meet the new second bar.
         ours, theirs = [x for x in notes if x[0] < 16], [tuple(x) for x in like["notes"] if x[0] < 16]
         second = min((s for s in steps if s >= 16), default=32)
-        if len(ours) != len(theirs) or any(
-                (a[0],) + a[2:] != (w[0],) + w[2:] or not (a[1] == w[1] or (a[1] < w[1] and a[0] + a[1] == second))
-                for a, w in zip(ours, theirs)):
-            fail("bass: bar 1 is not the written line's", where, f"{what} from {like['id']} {theirs}")
+        if ([a[2] for a in ours] != [w[2] for w in theirs] or
+                any(abs(a[0] - w[0]) > 1 for a, w in zip(ours, theirs)) or
+                (ours and tuple(ours[0]) != (theirs[0][0], min(theirs[0][1], second - theirs[0][0]), *theirs[0][2:]))):
+            fail("bass: lost opening or pitch order", where, f"{what} from {like['id']} {theirs}")
 
 
 def _lead_rests(t, sec) -> bool:
@@ -679,7 +679,7 @@ def test_figures_and_bass() -> None:
     _clean(got, "bass:")
     assert n["bass lines paired anew"] > 0.5 * n["bass lines"] > 0, dict(n)
     _ok(f"{n['bass lines']} bass lines ({n['bass lines paired anew']} paired anew): known pitch tokens, rising steps "
-        "in two bars, a patch each; a new pair never overlaps, keeps the kind and bar 1 of its written line")
+        "in two bars, a patch each, no overlaps and the opening beat and kind of the written line")
 
 
 def test_block_plan() -> None:
@@ -1811,7 +1811,7 @@ for key in json.loads(sys.argv[3]):
                               "perc": sorted(t.perc_pack), "kit": t.brk.get("kit", ""),
                               "top": t.brk_top.get("kit", "") if t.brk_top.get("name") else None,
                               "piano": bool(t.keys_pack),
-                              "singer": bool(t.singer), "pickup": bool(t.pickup),
+                              "singer": bool(t.singer), "pickup": bool(t.pickup), "line": bool(t.line),
                               "vox": ("leads", "vox") in (t.hook_inst, t.answer_inst, t.top_inst),
                               "rhodes": ["keys", "rhodes"] in [list(t.comp), list(t.hook_inst), list(t.answer_inst)],
                               "own": t.theme_b is not None or bool(t.blocks),
@@ -1851,13 +1851,15 @@ def test_listening_switches() -> None:
     zero, one = dict.fromkeys(STYLES, 0.0), dict.fromkeys(STYLES, 1.0)
     assert off["P_SAMPLED"] == 0.0 and off["P_KIT"] == zero and off["P_SAMPLED_KEYS"] == zero and \
         off["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=0: {off}"
-    assert not any(t["perc"] or t["kit"] or t["top"] or t["piano"] or t["singer"] or t["pickup"]
+    assert not any(t["perc"] or t["kit"] or t["top"] or t["piano"] or t["singer"] or t["pickup"] or t["line"]
                    for t in off["tracks"]), \
         "JUNGLEKIT_SAMPLES=0: a track plays a recording"
     assert on["P_SAMPLED"] == 1.0 and on["P_KIT"] == one and on["P_SAMPLED_KEYS"] == one and \
         on["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=1: {on}"
     if sampler.pack("singer"):
         assert all(t["singer"] == t["vox"] for t in on["tracks"])
+    if sampler.pack("line"):
+        assert any(t["line"] for t in on["tracks"])
     if sampler.pack("vinyl"):
         assert any(t["pickup"] for t in on["tracks"])
     assert all(t["perc"] == kinds and t["kit"] == T.KIT_PACK and t["top"] in (T.KIT_PACK, None)
@@ -2806,6 +2808,11 @@ def _job_loops(key: str, turn: int) -> dict:
             if t0.prog is not book.get(t0.prog["id"]) or t0.prog["id"] != drawn0:
                 fail('off: a track without "chords" has a progression that is not the written row it drew', where,
                      str(t0.prog["id"]))
+            # Theme history follows the chords the track actually heard. It must
+            # reproduce exactly for a second run of the same score.
+            assert hist == _h2
+            hist.pop("themes", None)
+            hist0.pop("themes", None)
             # the stream every track is drawn from: nothing on it moves
             if _loop_given(t) != _loop_given(t0) or drawn != drawn0 or hist != hist0:
                 moved = [i for i, (a, b) in enumerate(zip(_loop_given(t), _loop_given(t0))) if a != b]
@@ -2910,7 +2917,7 @@ def test_chord_loops() -> None:
     assert sets <= 0.25 * made, f"{sets} of {made} loops are the same for the same track of another set"
     assert moods <= 0.5 * made, f"{moods} of {made} loops are the same in a harmonic mood their written row is not of"
     stay, both = n["tracks that keep a written loop"], n["tracks that keep a written loop and their written hook"]
-    assert stay >= 5 and both < stay, \
+    assert (not T.P_WRITTEN_LOOP and both == 0) or (stay >= 5 and both < stay), \
         f"{both} of the {stay} tracks that could write a loop and keep the written one keep their written hook as well"
     # what the rule for chords that only lead on stands on: no written loop of the kinds written here holds one
     held = [p["id"] for p in H.PROGRESSIONS if M.writes(p) and not set(p["dev"]) & {"planing_m9", "planing_maj7"}
@@ -3872,6 +3879,120 @@ def test_vocal_break() -> None:
     _ok("snare replies leave room for the kick, keep the vowel and phrase ending, and spare Focus")
 
 
+def test_long_vocals() -> None:
+    """A recorded line follows the notes and snare gaps, even when read ahead or re-tempoed."""
+    from junglekit.audio import cuts, leads, sampler
+    bank = sampler.pack("line").get("lines.line", ())
+    if not bank or _missing("vocals"):
+        return _skip("sampled lines", "optional recordings or phrasing disabled")
+    correlations = []
+    for entry in bank:
+        x = sampler.audio(entry["id"], entry["sha"])
+        end = 0
+        for period, a, b in entry["cuts"]:
+            assert end == a < b <= len(x)
+            end = b
+            for lag in (120, 240):
+                y = cuts._grain(x[a:b], period, np.full(22000, SR / lag), 18500)[4000:16500]
+                correlations.append(np.corrcoef(y[lag:], y[:-lag])[0, 1])
+    assert min(correlations) > .5 and np.median(correlations) > .97
+    hist, prev, heard = {}, None, []
+    for i in range(50):
+        prev = T.design(i, 13, *get_style("jungle", 2), prev, hist)
+        if prev.line:
+            assert prev.line[0] not in heard[-6:]
+            heard.append(prev.line[0])
+    assert len(set(heard)) >= 8
+    assert not T.design(0, 13, *get_style("jungle", 0)).line
+
+    def replies(tempo, original=False):
+        comp = Composer(seed=12, genre="jungle", variant=2, bpm=tempo, bank=_SymbolicBank())
+        if original:
+            comp.places[0].tr.line = ()
+        out = []
+        for bar in range(40):
+            for ev in comp.plan().events:
+                if original and ev.stem == "lead" and ev.pan == -.06:
+                    out.append((bar, ev.src.kwargs()))
+                    continue
+                if ev.src.fn != "cuts:phrase":
+                    continue
+                kw = ev.src.kwargs()
+                if len(kw["takes"][0]) == 5:
+                    out.append((bar, kw))
+        return out
+
+    original = dict(replies(166., original=True))
+    score = []
+    for tempo in (40., 166., 189.375, 400.):
+        plans = replies(tempo)
+        assert len(plans) >= 2 and plans == replies(tempo)
+        routes = set()
+        pitches = []
+        for bar, kw in plans:
+            routes.add(tuple(t[3] for t in kw["takes"]))
+            # A snare gap can repeat a pitch. It cannot introduce another pitch class.
+            def contour(notes):
+                seq = []
+                for n in notes:
+                    pitch = n[2] % 12
+                    if not seq or seq[-1] != pitch:
+                        seq.append(pitch)
+                return seq
+            assert contour(kw["notes"]) == contour(original[bar]["notes"])
+            for i, (t, d, midi, *rest) in enumerate(kw["notes"]):
+                assert abs(t - _steps(t, tempo) * 15 / tempo) < 1e-5
+                assert abs(d - _steps(d, tempo) * 15 / tempo) < 1e-5
+                pitches.append((bar, _steps(t, tempo), midi))
+                if len(rest) > 1:
+                    assert kw["takes"][i] == kw["takes"][i - 1]
+        assert len(routes) >= 2
+        score.append(pitches)
+        sound = cuts.phrase(**kw)
+        assert np.isfinite(sound).all() and np.max(abs(sound)) > .01
+        kw["takes"][0][-1] = 10**9
+        fallback = cuts.phrase(**kw)
+        kw.pop("takes")
+        assert np.array_equal(fallback, leads.phrase(**kw)) and not np.array_equal(sound, fallback)
+    assert all(p == score[0] for p in score)
+    _ok(f"{len(bank)} vocal lines, {len(correlations)//2} pitched regions, changing replies, "
+        "identical notes on the grid at four tempos and a modelled voice for a damaged cut")
+
+
+def test_grooves() -> None:
+    if _missing("groove"):
+        return _skip("grooves", _missing("groove"))
+    for style, variant in (("liquid", 1), ("atmospheric", 0), ("jungle", 2)):
+        hist, prev, titles, patterns = {}, None, set(), set()
+        for i in range(100):
+            tr = prev = T.design(i, 654, *get_style(style, variant), prev, hist)
+            assert tr.title not in titles
+            titles.add(tr.title)
+            assert hist["themes"][-1] not in hist["themes"][:-1]
+            found = False
+            for sec in tr.secs:
+                if sec.role not in M.MAIN or not sec.chops:
+                    continue
+                for u in range(sec.bars // 4):
+                    for part in P._unit(tr, sec, u, tr.mood.key):
+                        if not part or "groove" not in part[0]:
+                            continue
+                        pat = part[0]
+                        source = P.SB.CHOPS[pat["id"]]
+                        assert all(r == pat["result"][j] for j, r in enumerate(source["result"]) if r in "KS")
+                        end = 0
+                        for s, src, length, *_ in pat["ev"]:
+                            assert end <= s < s + length <= 16 * pat["bars"]
+                            assert P.SB.SRC_ROLES[src] == pat["result"][s]
+                            end = s + length
+                        patterns.add(tuple(pat["ev"]))
+                        found = True
+            assert found, (style, i)
+        assert len(patterns) > 100
+        _ok(f"{style}: 100 different titles and hook contours, {len(patterns)} generated "
+            "grooves with kick and snare anchors intact")
+
+
 # ----------------------------------------------------------------------------- runner
 
 TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, test_same_seed, test_isolation,
@@ -3879,7 +4000,8 @@ TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, te
          test_percussion_keys, test_damaged_pack, test_recordings_absent, test_recorded_kit_and_piano,
          test_listening_switches, test_recorded_fall_back,
          test_form_rules, test_form_switch, test_form_character, test_form_sets, test_chord_loops,
-         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals, test_vocal_recordings, test_vocal_break)
+         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals, test_vocal_recordings, test_vocal_break,
+         test_long_vocals, test_grooves)
 
 
 def main(argv: list[str] | None = None) -> int:

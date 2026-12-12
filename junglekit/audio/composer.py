@@ -188,6 +188,7 @@ class Composer:
         self._fills: dict[int, str] = {}
         self._retarget = ""               # "next": mix the next track in soon; "style": design it anew first
         self._bpm_at = -9                 # bar of the last change of the held tempo
+        self._manual_step = 0.0
         self._warm: list[Spec] = []
         tr = design(0, self.seed, self.style, self.mood, None, self.hist, bpm=self.bpm_user)
         cue = 0
@@ -218,6 +219,9 @@ class Composer:
             return
         self.bpm_user = b
         self._bpm_at = self.bar
+        # Reach even a large slider move in four bars. Use the same increment
+        # for look-ahead and playback, including when the hold is released.
+        self._manual_step = math.ceil(abs(self._nominal(self.bar) - self._bpm_cur) * 250) / 1000
         # Until a break cut for the new tempo is ready, the one in use is played at the speed that
         # fits (parts.tempo_fit).  Renders asked for under the tempo before this one are dropped.
         old = [P.break_spec(d) for pl in self.places for d in (pl.tr.brk_pending, pl.tr.top_pending) if d]
@@ -315,7 +319,7 @@ class Composer:
         return self._front(g).tr.bpm
 
     def _bpm(self, g: int) -> float:
-        """Tempo of bar ``g``: the nominal tempo, walked to at no more than 2 BPM per bar."""
+        """Follow track changes at 2 BPM per bar, with a faster ramp for listener moves."""
         cur = self._bpm_cur
         step = float(SB.STREAM_RULES["tempo"]["step_max_bpm"])
         for gg in range(self.bar, g + 1):
@@ -326,7 +330,8 @@ class Composer:
                     and t.rec["id"] in _JUMP:
                 cur = want
             else:
-                cur += max(-step, min(step, want - cur))
+                limit = max(step, self._manual_step) if gg - self._bpm_at < 4 else step
+                cur += max(-limit, min(limit, want - cur))
         return round(cur, 3)
 
     # -- choosing the next track and how to mix it in
@@ -519,7 +524,7 @@ class Composer:
                     prev = self.places[-1]
                     prev.tout, prev.g1 = None, None
                     last = prev
-                    for k in ("templates", "progs", "hmoods", "breaks", "hooks", "titles"):
+                    for k in ("templates", "progs", "hmoods", "breaks", "hooks", "titles", "themes"):
                         if self.hist.get(k):
                             self.hist[k].pop()
                 if last.tout is None:

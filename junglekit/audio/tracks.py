@@ -41,12 +41,13 @@ _CODE = {"0": 0.0, "h": 0.5, "1": 1.0}
 #   "form"     the arrangement: an order of sections of its own, walked from the rows of the written ones (``forms``)
 #   "takes"    which performance of its breaks the drummer plays: one of TAKES for the main break and one for the
 #              top break, not one that break had the last time it came round (without the name every break is take 0)
-#   "vocals"   wordless syllables and phrasing for the sung parts
+#   "vocals"   syllables, phrasing and sampled replies
+#   "groove"   new break slices around each track's kick and snare
 # Take a name out and that part is the table's again; frozenset() is the engine as it was, on the same seed.
-GENERATIVE = frozenset({"lead", "blocks", "figures", "bass", "chords", "form", "takes", "vocals"})
-P_WRITTEN = 0.15      # share of tracks that keep their hand-written hook as their first theme
-P_WRITTEN_LOOP = 0.05     # share of the tracks whose chord loop could be written anew that keep the written one
-P_WRITTEN_FORM = 0.2  # share of tracks that keep the written arrangement they drew, bar for bar
+GENERATIVE = frozenset({"lead", "blocks", "figures", "bass", "chords", "form", "takes", "vocals", "groove"})
+# Keep a starting loop or form only when its device needs a special voicing
+# or the constrained walk cannot reach a valid ending.
+P_WRITTEN = P_WRITTEN_LOOP = P_WRITTEN_FORM = 0.
 P_SAMPLED = 0.5       # share of tracks that play sampled percussion where a pack has the piece
 # How many performances of a break the tracks draw from (``breakbeat.render(take=...)``). A take is the same two
 # written bars played again: another variation in bar 3, another fill in bar 4, other ghost notes, other timing and
@@ -64,8 +65,9 @@ KIT_PACK = "vkit"
 P_KIT = {"atmospheric": 0.3, "liquid": 0.3, "jungle": 0.15}
 # share of the tracks with a tine piano that play it from the recorded electric piano, where its pack is there
 P_SAMPLED_KEYS = {"atmospheric": 0.35, "liquid": 0.5, "jungle": 0.4, "breakcore": 0.4, "phonk": 0.3, "drill": 0.2}
-# Shares by mood (Focus, Cruise, Rave). The middle setting leaves words out.
+# Shares by mood (Focus, Cruise, Rave). Focus leaves words out.
 P_SINGER = (.50, .80, .70)
+P_LINES = (0., .55, .80)
 P_PICKUP = (0., .45, .80)
 
 # Two switches for listening, read from the environment once, here.  JUNGLEKIT_SAMPLES=0: no recording anywhere
@@ -78,7 +80,7 @@ if _SAMPLES in ("0", "1"):
     P_KIT = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
     P_SAMPLED_KEYS = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
     P_SINGER = (P_SAMPLED,) * 3
-    P_PICKUP = (0., P_SAMPLED, P_SAMPLED)
+    P_LINES = P_PICKUP = (0., P_SAMPLED, P_SAMPLED)
 if os.environ.get("JUNGLEKIT_WRITTEN", "").strip() == "1":
     GENERATIVE = frozenset()
 
@@ -344,6 +346,8 @@ class Track:
     perc_pack: dict = field(default_factory=dict)    # sampled percussion: kind -> entries of one pack ({}: modelled)
     keys_pack: str = ""                  # sampkeys.digest of the recorded electric piano that plays the tine piano ("": modelled)
     singer: tuple = field(default=(), repr=False)   # (id, hash, pitch period, vowel colour)
+    line: tuple = field(default=(), repr=False)     # one long take and its syllable boundaries
+    recent_lines: tuple = field(default=(), repr=False)
     pickup: tuple = ()                  # one DJ cut per track at most
     recent_calls: tuple = ()            # words used by the last few tracks with calls
     _harm: dict = field(default_factory=dict)
@@ -726,9 +730,9 @@ def _patch_range(inst: tuple) -> tuple:
     return (int(r[0]), int(r[1])) if r else (0, 127)
 
 
-def _generate(t: Track, prev: Track | None = None) -> None:
+def _generate(t: Track, prev: Track | None, themes: list) -> None:
     """What the track writes for itself, after every draw of ``design``: the table picks stay as drawn (they give
-    the bass its kind and sound, and one track in seven keeps its written hook), and each part named in
+    the bass its kind and sound), and each part named in
     ``GENERATIVE`` replaces its pick. All of it comes from streams of its own, so the track's other draws, the
     drums and the hand-overs are the same with any part switched off. The chord loop comes first: the themes and
     the bass are written over it. ``prev``: the track before, whose roots the new loop does not take up."""
@@ -739,8 +743,15 @@ def _generate(t: Track, prev: Track | None = None) -> None:
             t.prog, t.prog_b = got
     if "lead" in GENERATIVE and t.hook is not None and \
             float(rng_for("motif.written", t.seed, t.index).random()) >= P_WRITTEN:
-        got = M.compose(t, {"hook": _patch_range(t.hook_inst), "answer": _patch_range(t.answer_inst),
-                            "top": _patch_range(t.top_inst)})
+        ranges = {"hook": _patch_range(t.hook_inst), "answer": _patch_range(t.answer_inst),
+                  "top": _patch_range(t.top_inst)}
+        for attempt in range(16):
+            got = M.compose(t, ranges, attempt)
+            shape = M.hook_shape(got["hook"])
+            if shape not in themes:
+                break
+        themes.append(shape)
+        del themes[:-512]
         t.theme_b = got.pop("theme_b")
         t.hook, t.answer, t.fill, t.topline = got["hook"], got["answer"], got["fill"], got["topline"]
     if "blocks" in GENERATIVE and t.hook is not None:
@@ -784,6 +795,19 @@ def _vocal_packs(t: Track, prev: Track | None) -> None:
         bank = sampler.pack("singer").get("sung.singer", ())
         if bank and all(isinstance(e.get("period"), int) and 48 <= e["period"] <= 512 for e in bank):
             t.singer = tuple((e["id"], e["sha"], e["period"], e["art"]) for e in bank)
+    t.recent_lines = prev.recent_lines if prev else ()
+    if "vocals" in GENERATIVE and P_LINES[mood]:
+        rng = rng_for("line", t.seed, t.index)
+        if rng.random() < P_LINES[mood]:
+            pool = sampler.pack("line").get("lines.line", ())
+            if pool:
+                entry = wchoice(rng, [e for e in pool if e["id"] not in t.recent_lines] or pool)
+                cuts = entry.get("cuts")
+                if isinstance(cuts, list) and len(cuts) >= 3 and all(
+                        isinstance(c, list) and len(c) == 3 and all(isinstance(n, int) for n in c)
+                        and 48 <= c[0] <= 512 and 0 <= c[1] < c[2] for c in cuts):
+                    t.line = entry["id"], entry["sha"], tuple(map(tuple, cuts))
+                    t.recent_lines = (*t.recent_lines[-5:], entry["id"])
     t.recent_calls = prev.recent_calls if prev is not None else ()
     if not P_PICKUP[mood]:
         return
@@ -1052,13 +1076,14 @@ def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None =
 
     a = _TITLE_A.get(hmood, _TITLE_A["dreamy"])
     b = _TITLE_B.get(hmood, _TITLE_B["dreamy"])
-    # no title twice within a couple of dozen tracks, and no word shared with the one before
-    recent = list(hist.get("titles", []))
+    # Labels stay distinct even after a mood exhausts its word pairs.
+    recent = hist.setdefault("titles", [])
     words = set(" ".join(recent[-1:]).split())
     picks = [(a[int(rng.integers(len(a)))], b[int(rng.integers(len(b)))]) for _ in range(12)]
     new = [x for x in picks if f"{x[0]} {x[1]}" not in recent]
     t.title = "%s %s" % next((x for x in new if not set(x) & words), (new or picks)[0])
-    hist.setdefault("titles", []).append(t.title)
-    del hist["titles"][:-24]
-    _generate(t, prev)
+    if t.title in recent:
+        t.title += f" {index + 1}"
+    recent.append(t.title)
+    _generate(t, prev, hist.setdefault("themes", []))
     return t

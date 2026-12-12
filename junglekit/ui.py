@@ -7,6 +7,7 @@ import math
 import time
 
 from .util import mix, scale, wrap_text
+from .config import TEMPO_HOLD
 
 TEXT = (0.88, 0.92, 0.97)
 DIM = (0.50, 0.56, 0.65)
@@ -138,7 +139,7 @@ def _stem_env(telem, key: str) -> float:
 
 def _tempo_text(app) -> str:
     """The tempo that is playing; a held tempo carries an `=` mark."""
-    return f"{app.bpm:.0f} BPM" + (" =" if app.tempo_hold else "")
+    return f"{app.bpm:g} BPM =" if app.tempo_hold else f"{app.bpm:.0f} BPM"
 
 
 def hud_bottom_rows(cv, app, alpha) -> int:
@@ -408,7 +409,7 @@ def _draw_key_hints(cv, app, y: int, alpha: float, now: float | None = None):
         ("n", "next"),
         ("spc", "drop"),
         ("f", "fill"),
-        ("<>", "tempo"),
+        ("t", "tempo"),
         ("m", "mixer"),
         ("v", "var"),
         ("r", "mode"),
@@ -628,7 +629,7 @@ def draw_speech(cv, app, now, bottom_offset=1):
 STEM_LABEL_W = max(len(v) for v in STEM_LABELS.values())
 MIXER_KEYS: tuple[str, ...] = (
     "↑ ↓ k j tab stem", "← → h l - + = level", "pgdn pgup level -20 / +20",
-    "0 mute stem", "M mute all", "R r reset faders", "esc m q ctrl-c close",
+    "0 mute stem", "M mute all", "R r reset faders", "t tempo", "esc m q ctrl-c close",
 )
 MIXER_KEYS_SHORT: tuple[str, ...] = ("↑↓ stem", "←→ level", "0 mute", "M mute all", "R reset", "esc close")
 
@@ -642,6 +643,40 @@ def _flow(items, width: int, gap: str = "   ") -> list[str]:
         else:
             lines.append(item)
     return lines
+
+
+def tempo_rail(cv):
+    x, y, w, h = _center_box(cv, 62, 11)
+    return x + 3, y + (4 if h >= 10 else 3), w - 6
+
+
+def draw_tempo(cv, app):
+    x, y, w, h = _center_box(cv, 62, 11)
+    accent = app.companion.accent
+    panel(cv, x, y, w, h, accent, title="TEMPO")
+    left, row, width = tempo_rail(cv)
+    lo, hi = TEMPO_HOLD
+    value = float(app.tempo_entry) if app.tempo_entry else app.tempo_hold or app.bpm
+    where = round((width - 1) * min(1., max(0., (value - lo) / (hi - lo))))
+    heading = ("ENTER  " + app.tempo_entry + "▏" if app.tempo_entry else
+               ("HOLD  " if app.tempo_hold else "AUTO  ") + f"{value:g} BPM")
+    cv.text(left, row - 2, heading, WARN if app.tempo_entry else TEXT)
+    if width >= 36:
+        now = f"playing {app.bpm:g}"
+        cv.text(left + width - len(now), row - 2, now, DIM)
+    cv.text(left, row, "━" * where, accent)
+    cv.text(left + where + 1, row, "─" * (width - 1 - where), FAINT)
+    cv.put(left + where, row, "◆", app.companion.accent2)
+    cv.text(left, row + 1, f"{lo:g}", DIM)
+    cv.text(left + width - len(f"{hi:g}"), row + 1, f"{hi:g}", DIM)
+    if h >= 10 and width >= 42:
+        hints = ["← → 1 BPM    PgUp PgDn 10    < > 0.1", "Type BPM + Enter    / auto    Esc close"]
+    else:
+        hints = ["←→ BPM   / auto   Esc", "Type BPM + Enter"]
+    if not lo <= value <= hi:
+        hints[-1] = "Enter 40 to 400 BPM"
+    for i, hint in enumerate(hints):
+        cv.text(left, y + h - 3 + i, hint, DIM if lo <= value <= hi else WARN)
 
 
 def draw_mixer(cv, app):
@@ -734,6 +769,7 @@ def draw_mixer(cv, app):
 # Help Overlay (`?`)
 # =============================================================================
 HELP_KEYS: list[tuple[str, str]] = [
+    ("t", "tempo slider or type a BPM"),
     ("← → pgup pgdn 1–9 0", "scene (its style comes along)"),
     ("v V", "scene variant: next / previous"),
     ("g G", "style: next / previous"),

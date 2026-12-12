@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 
 from dataclasses import dataclass, field
+from ..config import TEMPO_HOLD
 
 STEM_KEYS = ("breaks", "kick", "bass", "lead", "pad", "fx", "grit")
 DEFAULT_VOLUMES = {"breaks": 0.8, "kick": 0.8, "bass": 0.8, "lead": 0.8, "pad": 0.8, "fx": 0.8, "grit": 0.8}
@@ -86,9 +87,6 @@ STYLE_ORDER = ("atmospheric", "liquid", "jungle", "breakcore", "phonk", "drill")
 ALIASES = {"drumfunk": "breakcore", "halftime": "phonk", "techstep": "drill", "midnight": "drill",
            "dnb": "liquid", "ambient": "atmospheric"}
 GENRES = STYLES                  # name used by older callers
-
-
-TEMPO_HOLD = (120.0, 200.0)       # tempos the listener can hold the set at, BPM
 
 
 def hold_tempo(bpm) -> float | None:

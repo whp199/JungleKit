@@ -466,14 +466,21 @@ def voice_shift(cells: list, key_pc: int, voice: str, lo: int, hi: int, chords=(
 
 # ----------------------------------------------------------------------------- themes of a track
 
-def compose(t, ranges: dict) -> dict:
+def hook_shape(hook: dict) -> tuple:
+    """Compare a hook's rhythm and contour independently of key and patch."""
+    _, degrees = _abs(hook)
+    return tuple((n[0], n[1], d - degrees[0]) for n, d in zip(hook["notes"], degrees))
+
+
+def compose(t, ranges: dict, attempt: int = 0) -> dict:
     """The lead material of one track -> {"hook", "answer", "fill", "topline", "theme_b": {"hook", "answer"}}.
     ``ranges`` = {"hook": (lo, hi), "answer": (lo, hi), "top": (lo, hi)}: MIDI range of each voice's patch.
     Reads the track's key, mode, progression, style, mood and voices; the themes are chord-relative on
     progressions of planed chords (``CHORD_REL_DEVS``) that leave both instruments room for a theme, and
     key-relative everywhere else."""
     g = grammar(t.style.key)
-    rng = rng_for("motif", t.seed, t.index, t.style.key, t.mood.key)
+    key = ("motif", t.seed, t.index, t.style.key, t.mood.key)
+    rng = rng_for(*key, attempt) if attempt else rng_for(*key)
     w = LEAD_W[g]
     minor = t.mode in ("aeolian", "dorian", "phrygian")
     prog = t.prog["prog"]
@@ -725,10 +732,38 @@ def bass(rng, pid: str, like: dict, npb: tuple) -> dict:
     return like
 
 
+def _phrase_bass(t, line, pid):
+    """Rephrase both halves around the opening hit and the two-step's kick.
+
+    The first note determines which drops can sit under this line. The rest
+    keep their pitch order but can lean a sixteenth either side of the beat.
+    """
+    rng = rng_for("bass.pocket", t.seed, t.index, t.style.key, t.mood.key, pid)
+    notes = line["notes"]
+    made = [notes[0]]
+    for i, (s, length, ref, slide, vel) in enumerate(notes[1:], 1):
+        end = notes[i + 1][0] if i + 1 < len(notes) else 32
+        before = made[-1][0] + made[-1][1]
+        # Two-step kick pulses stay put. Passing notes favour the offbeats.
+        if s <= 4:
+            made.append(notes[i])  # keep a connected first beat for the sub-drop check
+            continue
+        if s % 16 not in (0, 10) and not slide:
+            weights = {k: (3 if k % 4 == 2 else 2 if k % 2 else 1)
+                       for k in (s - 1, s, s + 1) if before <= k < end - 1 and k // 16 == s // 16
+                       and k % 16 not in (0, 4, 12)}
+            if weights:
+                s = pick(rng, weights)
+        length = min(end - s, max(1, length + pick(rng, {-1: 1, 0: 3, 1: 1})))
+        emphasis = 1.0 if s % 16 in (0, 10) else float(rng.uniform(.9, 1.04))
+        made.append((s, length, ref, min(slide, length), round(min(1., vel * emphasis), 2)))
+    return dict(line, id=pid, like=line.get("like", line["id"]), notes=made)
+
+
 def bass_lines(t) -> dict:
     """New bass lines for the three slots of a track -> {"bass_light", "bass_main", "bass_alt"}, without
-    the slots the track leaves empty. A slot keeps its written line (the same object) where nothing else
-    fits, and two slots on one written line share one new line."""
+    the slots the track leaves empty. Rephrase the rhythm even where no other second bar fits.
+    Two slots on one written line share one new line."""
     r = rng_for("motif.bass", t.seed, t.index, t.style.key, t.mood.key)
     tag = f"g{t.seed}.{t.index}"
     slots = [(name, lv, getattr(t, name)) for name, lv in (("bass_light", 2), ("bass_main", 3), ("bass_alt", 3))
@@ -743,7 +778,8 @@ def bass_lines(t) -> dict:
     out, made = {}, {}
     for name, _lv, like in slots:
         if like["id"] not in made:                   # two slots on one written line stay on one line
-            made[like["id"]] = bass(r, tag + "b" + name[5], like, npb[like["id"]])
+            pid = tag + "b" + name[5]
+            made[like["id"]] = _phrase_bass(t, bass(r, pid, like, npb[like["id"]]), pid)
         out[name] = made[like["id"]]
     return out
 

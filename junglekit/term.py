@@ -84,7 +84,12 @@ def split_keys(text):
                     i = j
                     continue
                 params = text[i + 2:j]
-                if final == "~":
+                if final == "M" and params.startswith(("<0;", "<32;")):
+                    # SGR left click and drag. Bound the input before parsing coordinates.
+                    xy = params.split(";")[1:]
+                    if len(xy) == 2 and all(s.isdecimal() and len(s) <= 5 for s in xy):
+                        keys.append(f"mouse:{int(xy[0])-1}:{int(xy[1])-1}")
+                elif final == "~":
                     keys.append(_TILDE_KEYS.get(params.split(";")[0], "unknown"))
                 elif final in _CSI_KEYS:
                     keys.append(_CSI_KEYS[final])
@@ -232,14 +237,19 @@ class Terminal:
         except (ValueError, OSError):
             pass
 
+    def slider_mouse(self, enabled):
+        if not _IS_WINDOWS and self._active:
+            self.write("\x1b[?1006h\x1b[?1002h" if enabled else "\x1b[?1002l\x1b[?1006l")
+
     def stop(self):
         if not self._active:
             return
-        self._active = False
         try:
+            self.slider_mouse(False)
             self.write("\x1b[?2026l\x1b[0m\x1b[2J\x1b[H\x1b[?7h\x1b[?25h\x1b[?1049l")
         except OSError:
             pass
+        self._active = False
         if _IS_WINDOWS:
             if self._win_state is not None:
                 h_in, h_out, old_in, old_out, old_cp_in, old_cp_out = self._win_state

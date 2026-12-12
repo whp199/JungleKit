@@ -599,7 +599,7 @@ def test_headless_app_fuzz():
         ["/"],                          # tempo released
         ["space"], ["f"],               # drop & fill
         ["n"],                          # next track
-        ["t"],                          # bound to nothing
+        ["t"], ["left"], ["pgup"], ["<"], ["/"], ["esc"],
         ["r"], ["r"],                   # ascii/blocks toggle
         ["["], ["]"],                   # brightness
         ["-"], ["+"], ["M"], ["M"],     # volume & mute
@@ -800,7 +800,9 @@ def test_headless_app_engine_client():
     step(["space"], playing(166.0), [("trigger_fill", "drop")])
     step(["f"], playing(166.0), [("trigger_fill", "fill")])
     step(["n"], playing(166.0), [("send_event", "next", {})])
-    unbound = step(["t"], playing(166.0))
+    slider = step(["t"], playing(166.0))
+    step(["9", "0", ".", "5", "enter"], playing(166.0), [("set_bpm", 90.5)])
+    step(["/"], playing(166.0), [("set_bpm", None)])
     step(["M"], playing(166.0), [("set_muted", True)])
     step(["M"], playing(166.0), [("set_muted", False)])
     step(["m"], playing(166.0))
@@ -905,7 +907,7 @@ def test_headless_app_engine_client():
 
     # A held tempo is marked in the HUD: the same telemetry gives other HUD rows than without the hold
     assert [shots[held][y] for y in (0, -2, -1)] != [shots[free][y] for y in (0, -2, -1)], "a held tempo is not marked"
-    assert seen[unbound][1] is None, f"t opened the {seen[unbound][1]} panel"
+    assert seen[slider][1] == "tempo" and any("TEMPO" in row for row in shots[slider])
     assert seen[moved][2] != seen[moved - 1][2], "the mixer did not move a fader"
     assert seen[restyled][2] == seen[moved][2], "a style change moved the faders"
 
@@ -1012,11 +1014,31 @@ def test_tempo_at_start():
     # The command line goes before config.toml, 0 follows the set, and a tempo to hold is brought into
     # the range the engine holds one in
     asked = {(None, 0.0): None, (None, 170.0): 170.0, (150.0, 170.0): 150.0, (0.0, 170.0): None,
-             (90.0, 0.0): low, (None, 240.0): high, (float("nan"), 0.0): None}
+             (90.0, 0.0): 90.0, (None, 240.0): 240.0, (float("nan"), 0.0): None,
+             (1.0, 0.0): low, (None, 480.0): high, (None, 56.125): 56.125}
     for (cli, config), hold in asked.items():
         application = start(cli, config)
         assert application.tempo_hold == hold, f"--bpm {cli}, config bpm {config}: holds {application.tempo_hold}"
         assert application.telem.bpm == (hold or styles.STYLES["jungle"].default_bpm + styles.MOODS[0].bpm_offset)
+
+    from junglekit import ui
+    from junglekit.term import parse_keys
+    a = start()
+    a.on_key("t", 0)
+    for w, h in ((32, 10), (48, 14), (100, 30)):
+        a.cv = Canvas(w, h)
+        ui.draw_tempo(a.cv, a)
+        x, y, width = ui.tempo_rail(a.cv)
+        for action, col, target in ((0, x, low), (32, x + width - 1, high)):
+            for k in parse_keys(f"\x1b[<{action};{col+1};{y+1}M"):
+                a.on_key(k, 0)
+            assert a.tempo_hold == target
+    for k in ("left", "pgdn", "<"):
+        a.on_key(k, 0)
+    assert a.tempo_hold == high - 11.1
+    for k in ("9", "9", ".", "5", "esc"):
+        a.on_key(k, 0)
+    assert a.tempo_hold == high - 11.1 and a.panel is None
 
     # A hold lasts for the session at most: the next start goes by config.toml again
     with _fake_clock():

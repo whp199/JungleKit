@@ -164,12 +164,9 @@ def break_spec(kw: dict) -> Spec:
     return spec("breakbeat:render", _persist=True, **kw)
 
 
-def tempo_fit(kw: dict, bpm: float) -> float:
-    """Playback speed that puts a break cut for another tempo on this bar's grid (1.0 while the two
-    are within half a percent): under a held tempo that is still walking, a break is pitched with
-    the tempo as a sampler would, instead of drifting against the bass and the kick layer."""
-    have = float(kw.get("bpm", bpm) or bpm)
-    return bpm / have if have > 0.0 and abs(bpm - have) / have > 0.005 else 1.0
+def tempo_fit(info: BreakInfo, bpm: float) -> float:
+    """Match the *rendered* speed. The drummer limits its own range at extreme tempos."""
+    return bpm / info.bpm if info.bpm > 0 else 1.0
 
 
 def ir_specs(tr: Track, bpm: float) -> dict:
@@ -415,6 +412,47 @@ def _fill_slot(sec: Sec, bar_no: int) -> str:
     return SB.PHRASE_RULES["fill_slot_by_bar"].get(((bar_no - 1) % 32) + 1, "end4")
 
 
+def _groove(tr: Track, sec: Sec, source: dict, cycle: int) -> dict:
+    """Turn the kick and snare skeleton into a new performance for this track.
+
+    A Euclidean pulse spaces the softer hits around the backbeat. Rotate it
+    until most pulses fall between the anchors. Reuse its phase across the
+    track, then change the ghost strokes and dynamics every sixteen bars.
+    """
+    rng = rng_for("pulse", tr.seed, tr.index, tr.style.key, tr.mood.key)
+    density = int(rng.integers(5, 8)) + tr.mood.index
+    phase = int(rng.integers(16))
+    feel = rng_for("touch", tr.seed, tr.index, sec.index, cycle, source["id"])
+    result, events = [], []
+    for b in range(source["bars"]):
+        roles = source["result"][16*b:16*b+16]
+        anchors = {s: role for s, role in enumerate(roles) if role in "KS"}
+        if not anchors:
+            return source
+        pulses = [(phase + i * 16 // density) % 16 for i in range(density)]
+        shift = min(range(16), key=lambda k: sum((i + k) % 16 in anchors for i in pulses))
+        hits = dict(anchors)
+        for i in pulses:
+            s = (i + shift) % 16
+            if s not in anchors:
+                # Offbeat ghosts lead into a snare. Hats carry the remaining accents.
+                ghost = .72 if anchors.get(s + 1) == "S" else (.36 if s % 2 else .12)
+                hits[s] = "g" if feel.random() < ghost else "H"
+        positions = sorted(hits)
+        for s, end in zip(positions, positions[1:] + [16]):
+            role = hits[s]
+            strong = role in "KS"
+            length = 2 if strong and end > s + 1 else 1
+            choices = [j for j, r in enumerate(SB.SRC_ROLES) if r == role
+                       and (length == 1 or SB.SRC_ROLES[j+1:j+2] == "-")]
+            src = wchoice(feel, choices)
+            gain = 1. if strong else round(float(feel.uniform(.72, .98)), 2)
+            pitch = 0 if strong else int(feel.integers(-1, 2))
+            events.append((16*b + s, src, length, pitch, 0, gain, 1))
+        result.extend(hits.get(i, "-") for i in range(16))
+    return dict(source, ev=events, result="".join(result), groove=(sec.index, cycle))
+
+
 def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
     """The four bars of unit ``u`` of a section -> [(pattern, bar of pattern, edit weight, swap seed)]."""
 
@@ -534,6 +572,12 @@ def _unit(tr: Track, sec: Sec, u: int, mood: str) -> list:
                 bars[3] = (wchoice(rng, [x for _, x in c], [w for w, _ in c]), 0, 1.0, None)
                 if did_b and int(SB.PHRASE_RULES["max_consecutive_edit_bars"][mood]) < 2:
                     bars[2] = (h, 0, 0.0, None)          # focus: one edited bar at a time
+        if "groove" in T.GENERATIVE and sec.role in M.MAIN:
+            for i, (pat, off, edit, swap) in enumerate(bars):
+                if edit <= .25 and not pat.get("fx") and not any(e[4] or e[6] > 1 for e in pat["ev"]):
+                    key = ("groove", sec.index, u // 4, pat["id"])
+                    pattern = _memo(tr, key, lambda: _groove(tr, sec, pat, u // 4))
+                    bars[i] = (pattern, off, edit, swap)
         return bars
 
     return _memo(tr, ("unit", sec.index, u, mood), make)
@@ -635,7 +679,7 @@ def write_drums(ctx: Ctx) -> None:
     ev_all = list(pat["ev"])
     if swap is not None:
         ev_all = _swap_one(ev_all, swap)
-    mapped = _memo(tr, ("map", pat["id"], bsp.key, base, swap),
+    mapped = _memo(tr, ("map", pat["id"], pat.get("groove"), bsp.key, base, swap),
                    lambda: SB.retarget(ev_all, roles, taken={}))
     step_s = ctx.step_s
     e = sec.e
@@ -660,7 +704,7 @@ def write_drums(ctx: Ctx) -> None:
     stretch = {(f["step"], f["src"]): f for f in pat.get("fx", ()) if f.get("type") == "timestretch"}
     last_kick = -9
     m = ctx.marks
-    fit = tempo_fit(tr.brk, ctx.bpm)
+    fit = tempo_fit(info, ctx.bpm)
     hat_slot = next((i for i in range(32) if roles[i] == "H"), None)
     # a Techstep two-step plays the skeleton's kicks and snares and no others: a slice that would bring one of the
     # break's other main kicks or full snares in its tail stops just before it
@@ -933,6 +977,7 @@ def write_tops(ctx: Ctx) -> None:
         # 16th hats / shaker, thinned by energy
         d = SB.curve(EM["hat16_density"], e) * (1.0 if on >= 1.0 else 0.6)
         hat = tr.perc.get("hat", "shaker")
+        turn_ride = False
         if d >= 0.2 and (drums or e < 0.3):
             pat = {"shaker": "5363536353635363", "tamb": "6353635363536353", "hat909": "6353735363537353",
                    "hat808": "6353735363537353"}.get(hat, "5363536353635363")
@@ -949,7 +994,8 @@ def write_tops(ctx: Ctx) -> None:
                      space=sp_send, keep=keep)
             if ctx.sb % 4 == 3 and d >= 0.5 and float(ctx.rng("ohturn", ctx.local).random()) < (0.3, 0.5, 0.6)[mi]:
                 sp = _perc_spec(tr, "open_hat909" if hat.startswith("hat") else "ride", 7, 14, take=ctx.local)
-                ring = _RIDE_CUT if not hat.startswith("hat") and sec.on["bass"] > 0.0 else 0.0
+                turn_ride = not hat.startswith("hat")
+                ring = min(_RIDE_CUT, 2 * _RIDE_SPAN * step_s) if turn_ride and sec.on["bass"] > 0.0 else 0.0
                 ctx.add("grit", 3.5, sp, G["hat"] * lvl * 1.3, pan=0.4 * side, space=sp_send * 2.0, **_release(ring))
         # ride: a soft wash under every full-level break (it is what keeps the top end from closing between the
         # hits), and the drop's own figure where the energy is there.  Under the bass the strokes are let go after
@@ -963,8 +1009,10 @@ def write_tops(ctx: Ctx) -> None:
                 pat, soft = _GARNISH[fig]["pat"], (0.8 if fig == "ride_16_drive" else 1.0)     # twice the strokes of the 8ths
             else:
                 pat, soft = _RIDE_WASH, 0.7
+            # A shaker's turnaround adds a ride on the last eighth even over a quarter-note wash.
+            ring = min(_RIDE_CUT, 2 * _RIDE_SPAN * step_s) if turn_ride else _RIDE_CUT
             _pattern(ctx, ride, pat, ctx.sb, G["ride"] * lvl * soft, -0.4 * side, human=ride == "ride",
-                     space=db(-18.0) * (0.6 + 0.8 * tr.style.space), ring=_RIDE_CUT if sec.on["bass"] > 0.0 else 0.0)
+                     space=db(-18.0) * (0.6 + 0.8 * tr.style.space), ring=ring if sec.on["bass"] > 0.0 else 0.0)
         # garnish
         for name in garnish_set(tr, sec, ctx.sb, ctx.mood):
             if name == "rim":
@@ -1019,7 +1067,7 @@ def write_tops(ctx: Ctx) -> None:
             ti = break_info(tsp, tb)
             bar = ctx.sb % 4
             half = 2.0 * ctx.spb
-            fit = tempo_fit(tr.brk_top, ctx.bpm)
+            fit = tempo_fit(ti, ctx.bpm)
             for hbeat, st in ((0.0, bar * 16), (2.0, bar * 16 + 8)):
                 ctx.add("grit", hbeat, tsp, G["top"] * lvl, offset=ti.starts[st] / SR, speed=fit,
                         dur=min(half, (ti.starts[st + 8] - ti.starts[st]) / SR / fit), choke=2, fade_out=0.004)
@@ -1654,8 +1702,38 @@ def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool, repeat: int) -> l
     return out
 
 
+def _line_takes(ctx: Ctx, seq: list, repeat: int) -> list:
+    """Cut one record to the actual attacks of a reply, keeping small runs of words together."""
+    name, sha, cuts = ctx.tr.line
+    rng = ctx.rng("line.cuts", ctx.sec.index, ctx.sb)
+    cue = (ctx.local // 8 + ctx.sec.index) % len(cuts)
+    out = []
+    pos = -1
+    for i, note in enumerate(seq):
+        if i and (i == repeat or (len(note) == 5 and note[4])):
+            out.append(out[-1])
+            continue
+        # Prefer the next word, but jump on a fresh breath or to fit a long note.
+        # Rotate the entry point on each return, even for an identical melody.
+        gap = note[0] - sum(seq[i-1][:2]) if i else 0.
+        weights = []
+        for j, (period, a, b) in enumerate(cuts):
+            distance = abs(math.log2(period * H.midi_hz(note[2]) / SR))
+            stretch = abs(math.log2((b - a) / (SR * max(.05, note[1]))))
+            w = 2 ** (-2.0 * distance - .75 * stretch)
+            if i == 0 and j == cue:
+                w *= 5
+            elif i and j == (pos + 1) % len(cuts) and gap < .15:
+                w *= 9
+            weights.append(w if j != pos else 0.)
+        pos = wchoice(rng, list(range(len(cuts))), weights)
+        out.append((name, sha, *cuts[pos]))
+    return out
+
+
 def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.0, strum: float = 0.0,
-                 seed: int | None = None, width: float = 0.65, low: bool = False, repeat: int = -1) -> Spec | None:
+                 seed: int | None = None, width: float = 0.65, low: bool = False, repeat: int = -1,
+                 line: bool = False) -> Spec | None:
     """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums keep their punch in the
     middle and bring the room of the low mids; above that the width of a mix is its chords, its arpeggios and,
     a little less, its melodies."""
@@ -1686,10 +1764,11 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
     builder = inst[0]
     if inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
         extra["vowels"] = _sing(ctx, notes, seq)
-        if tr.singer:
+        if line or tr.singer:
             if repeat > 0:
                 extra["vowels"][repeat] = extra["vowels"][repeat - 1]
-            extra["takes"] = _vocal_takes(ctx, seq, extra["vowels"], low, repeat)
+            extra["takes"] = (_line_takes(ctx, seq, repeat) if line else
+                              _vocal_takes(ctx, seq, extra["vowels"], low, repeat))
             builder = "cuts"
     return spec(f"{builder}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
                 seed=tr.seed % 71 if seed is None else int(seed), macro=macro, **extra)
@@ -1937,7 +2016,17 @@ def write_keys(ctx: Ctx) -> None:
         used = len(notes) / max(1, n_bars)
         low = False
         repeat = -1
-        if notes and tr.singer and inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
+        # Trade one melodic reply for a cut-up line. The first statement belongs to
+        # the original instrument. All pitches and gates have already met the chords.
+        line = (bool(tr.line) and ctx.mood != "focus" and sec.role in M.MAIN and sec.on["breaks"] > 0
+                and start % (8 if ctx.mood == "rave" else 16) == 4 and len(notes) >= 2)
+        if line:
+            voice, inst = "vox", ("leads", "vox")
+            centre = sum(n[2] for n in notes) / len(notes)
+            shift = 12 * round((62 - centre) / 12)
+            notes = [(s, d, pitch + shift, v) for s, d, pitch, v in notes]
+            notes, repeat = _vocal_break(ctx, start, n_bars, notes)
+        elif notes and tr.singer and inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
             # Every other eight bars, pass the entire reply to the lower singer if it fits.
             if cell.get("role") == "answer" and start // 8 % 2:
                 for down in (12, 24):
@@ -1953,7 +2042,7 @@ def write_keys(ctx: Ctx) -> None:
         if back == 0:
             top = voice == "pad_top"
             gate = 1.0 if inst[0] != "mallets" else 1.0
-            sp = _phrase_spec(ctx, inst, notes, n_bars, gate, low=low, repeat=repeat)
+            sp = _phrase_spec(ctx, inst, notes, n_bars, gate, low=low, repeat=repeat, line=line)
             if sp is not None:
                 g = (G["topline"] if top else G["hook"]) * trim * lv * _ptrim(inst)
                 ctx.add("lead", 0.0, sp, g, pan=0.08 if top else -0.06, space=min(0.9, send * (2.2 if top else 1.3)),
@@ -1961,6 +2050,12 @@ def write_keys(ctx: Ctx) -> None:
 
     # comping and arpeggio
     hits, pseed, notes = _backing(tr, sec, sb, harm, used, plan is not None)
+    # Two decks in a blend have room for one backing part per deck.
+    if ctx.cap is not None and hits and notes and "groove" in T.GENERATIVE:
+        if tr.feature == "arp":
+            hits = []
+        else:
+            notes = []
     if hits:
         strum = 0.006 if tr.comp[1] in ("rhodes", "piano", "dx_ep") else 0.0
         sp = _phrase_spec(ctx, tr.comp, hits, 1, 0.96, strum, pseed, width=0.8)

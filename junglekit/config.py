@@ -11,6 +11,8 @@ import os
 import sys
 import tomllib
 
+TEMPO_HOLD = (40.0, 400.0)   # Quarter notes per minute. Zero follows the set.
+
 DEFAULTS = {
     "companion": "gemma",           # companion id (file name in companions/)
     "always_show_companion": False, # keep the companion portrait visible even when quiet
@@ -29,7 +31,7 @@ DEFAULTS = {
     "hud_seconds": 8.0,             # HUD auto-hides after this many idle seconds
     "brightness": 1.0,              # 0.1 .. 1.0
     "master_volume": 0.82,          # 0.0 .. 1.0
-    "bpm": 0.0,                     # 0 = follow the set, or a tempo to hold (the engine plays 120 .. 200)
+    "bpm": 0.0,                     # 0 = follow the set, or a tempo to hold
 }
 
 STATE_VERSION = 2
@@ -48,7 +50,7 @@ RANGES = {
     "chattiness": (0, 3),
     "brightness": (0.1, 1.0),
     "master_volume": (0.0, 1.0),
-    "bpm": (0.0, 240.0),
+    "bpm": (0.0, TEMPO_HOLD[1]),
 }
 
 # Config keys that saved state overrides unless config.toml was edited afterwards
@@ -159,8 +161,8 @@ def clean_value(key, v):
         if key == "master_volume" and _num(v) > 2:
             v = _num(v) / 100.0
         x = _num(v, *RANGES.get(key, (0.0, math.inf)))
-        if key == "bpm" and 0.0 < x < 60.0:
-            x = 60.0
+        if key == "bpm" and x:
+            x = max(TEMPO_HOLD[0], x)
         return int(round(x)) if isinstance(d, int) else x
     except (TypeError, ValueError, AttributeError):
         return d
@@ -291,6 +293,6 @@ boot_sequence = true
 audio = true
 audio_backend = "auto"        # auto, aaudio, winmm, paplay, pw-cat, pacat, aplay, sox, ffplay, mpv
 master_volume = 0.82
-bpm = 0                       # 0 = follow the set, or a tempo to hold, 120 .. 200 (< > nudge, / releases)
+bpm = 0                       # 0 = follow the set, or hold 40 .. 400 BPM (t slider, < > nudge, / releases)
 hud_seconds = 8
 """

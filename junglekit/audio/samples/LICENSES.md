@@ -18,6 +18,19 @@ From the notes that came with the recordings:
 
 Changes made for this package: chosen takes only, 16 bit, 48 kHz, mono where the recording is one hit, cut to the stroke, faded at both ends, rumble under a high instrument filtered away, the peak set just under full scale.
 
+## lines: Euphoric Trance Vocals
+
+| licence | author | source | files |
+|---|---|---|---|
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | Producer Space | https://archive.org/details/producer-space-cc0-sample-library | 12 |
+
+From the notes that came with the recordings:
+
+> Producer Space, Euphoric Trance Vocals (CC0). https://producerspace.com/license
+> JungleKit trims pauses, filters rumble and aligns the pitch periods of each region within a line. Cuts give the pulse period, start and exclusive end in mono 48 kHz frames.
+
+Changes made for this package: chosen takes only, 16 bit, 48 kHz, mono where the recording is one hit, cut to the stroke, faded at both ends, rumble under a high instrument filtered away, the peak set just under full scale.
+
 ## sung: Sung vowels
 
 | licence | author | source | files |

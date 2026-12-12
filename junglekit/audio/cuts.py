@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Recorded vowels played as an instrument, and one-bar DJ cuts.
+"""Recorded vowels, sliced vocal lines and one-bar DJ cuts.
 
 The bank receives the id and file hash of each recording it needs. Vowel requests
 also include the period in samples of the prepared take. No file or bank state is
@@ -18,7 +18,7 @@ from .core import SR, db2lin, midi_to_hz, rng_for
 VERSION = 1
 
 
-def _grain(x, period, hz):
+def _grain(x, period, hz, held=None):
     """Scan a sung vowel once in the allotted time, at the pitch of the melody.
 
     The source has evenly spaced glottal pulses. At each pulse of the new note,
@@ -37,7 +37,16 @@ def _grain(x, period, hz):
     # Follow the natural duration where possible. The start of a short note
     # still has a little motion through the source.
     count = int(whole[-1]) + 2
-    marks = p * np.rint(np.linspace(2, min(last, 2 + max(6, len(hz) / p)), count))
+    if held is None:
+        marks = p * np.rint(np.linspace(2, min(last, 2 + max(6, len(hz) / p)), count))
+    else:
+        # A line includes consonants. Let the attack pass at its original speed,
+        # stretch the body to the sung duration, then hold for the envelope tail.
+        # For a very short note play just the front of a long syllable.
+        frames = np.interp(np.arange(count), phase, np.arange(len(hz)))
+        attack = min(.035 * SR, held / 3, (last - 2) * p / 3)
+        stop = min(last, 2 + 1.8 * held / p)
+        marks = p * np.rint(np.interp(frames, [0, attack, held], [2, 2 + attack / p, stop]))
     # Let the mouth move a little with the pitch, as on a sampler, but limit
     # the shift of the formants at the top of the singer's register.
     width = np.clip(SR / hz, .74 * p, 1.20 * p)
@@ -55,6 +64,8 @@ def phrase(patch="vox", notes=(), dur=2.0, tune=0.0, seed=0, macro=None, vowels=
     if patch != "vox" or not takes:
         return model()
     p = leads._VOX
+    if isinstance(takes[0], (tuple, list)) and len(takes[0]) == 5:
+        p = dict(p, att=.028, scoop=32., scoop_t=.045)
     nl = leads._mono_notes(leads._notes(notes, dur, p["lo"], p["hi"]))
     if not nl or len(nl) != len(takes):
         return model()
@@ -73,11 +84,19 @@ def phrase(patch="vox", notes=(), dur=2.0, tune=0.0, seed=0, macro=None, vowels=
         # A rest lets the old note decay. Overlap the recordings only through the new attack.
         end = min(right + blend, n, round((nl[j - 1][0] + nl[j - 1][1] + .55) * SR))
         try:
-            name, sha, period = takes[i]
+            name, sha, period, *bounds = takes[i]
             key = (name, sha)
             if key not in cache:
                 cache[key] = sampler.audio(name, sha)
-            y = _grain(cache[key], period, freq[left:end])
+            x = cache[key]
+            held = None
+            if bounds:
+                a, b = bounds
+                if not 0 <= a < b <= len(x):
+                    raise ValueError("bad vocal cut")
+                x = x[a:b]
+                held = max(1, min(right, round((nl[j - 1][0] + nl[j - 1][1]) * SR)) - left)
+            y = _grain(x, period, freq[left:end], held)
         except (ValueError, TypeError, IndexError):
             return model()
         rms = float(np.sqrt(np.mean(y * y)))

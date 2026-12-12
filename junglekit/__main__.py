@@ -83,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--genre-variant", type=parse_mood, metavar="MOOD",
                    help="mood of the set: focus, cruise or rave (or 0, 1, 2)")
     p.add_argument("--bpm", type=float,
-                   help="hold this tempo instead of following the set (the engine plays 120..200); "
+                   help="hold 40..400 BPM, including decimals (t opens the tempo slider), "
                         "0 follows the set")
     p.add_argument("--seed", type=int, metavar="N",
                    help="replay set N, the number the app shows for every set: the same tracks in the same "

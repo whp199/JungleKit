@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from . import ui
 from .canvas import AnsiEncoder, Canvas
 from .companion import Companion, load_all
-from .config import clean_config, clean_state, clean_value, config_snapshot, resolve_state, save_state
+from .config import TEMPO_HOLD, clean_config, clean_state, clean_value, config_snapshot, resolve_state, save_state
 from .scenes import SCENES, get_scene_class, resolve_scene_index
 from .telemetry import GENRE_DEFAULT_BPMS, Telemetry
 from .term import Terminal
@@ -62,7 +62,7 @@ def style_registry():
             MOODS=tuple(SimpleNamespace(index=i, key=f"mood{i + 1}", label=f"Mood {i + 1}", blurb="")
                         for i in range(MOOD_COUNT)),
             ALIASES={},
-            TEMPO_HOLD=(120.0, 200.0),
+            TEMPO_HOLD=TEMPO_HOLD,
         )
 
 
@@ -193,6 +193,8 @@ class App:
         self.term = None
         self.running = True
         self.panel: str | None = None
+        self.tempo_entry = ""
+        self._tempo_parent = None
         self.mixer_sel = 1
         self._mixer_mem: dict[str, float] = {}
         self.speech: ui.Speech | None = None
@@ -346,7 +348,7 @@ class App:
         so that quick presses add up."""
         base = round(self.bpm) if self.tempo_hold is None else self.tempo_hold
         self._hold_tempo(base + delta)
-        self._flash(f"HOLD {self.tempo_hold:.0f} BPM", time.time() if now is None else now)
+        self._flash(f"HOLD {self.tempo_hold:g} BPM", time.time() if now is None else now)
 
     def release_tempo(self) -> bool:
         """Let the set follow the tempo of its tracks again; False when no tempo was held."""
@@ -433,6 +435,15 @@ class App:
         if self.panel == "help":
             self.panel = None
             return
+        if self.panel == "tempo":
+            self._key_tempo(k)
+            return
+        if k == "t":
+            self._tempo_parent, self.panel = self.panel, "tempo"
+            self.tempo_entry = ""
+            if hasattr(self.term, "slider_mouse"):
+                self.term.slider_mouse(True)
+            return
         if self.panel == "mixer":
             self._key_mixer(k)
             return
@@ -510,6 +521,40 @@ class App:
             self.panel = "help"
         elif k == "ctrl-l":
             self.enc.invalidate()
+
+    def _key_tempo(self, k: str):
+        lo, hi = TEMPO_HOLD
+        if k in ("esc", "t", "q", "enter", "ctrl-c"):
+            if k == "enter" and self.tempo_entry:
+                if not lo <= float(self.tempo_entry) <= hi:
+                    return
+                self._hold_tempo(float(self.tempo_entry))
+            if hasattr(self.term, "slider_mouse"):
+                self.term.slider_mouse(False)
+            self.panel, self.tempo_entry = self._tempo_parent, ""
+        elif k == "backspace":
+            self.tempo_entry = self.tempo_entry[:-1]
+        elif k == "." and self.tempo_entry and "." not in self.tempo_entry:
+            self.tempo_entry += "."
+        elif len(k) == 1 and k in "0123456789":
+            if len(self.tempo_entry.split(".")[-1]) < 3:
+                self.tempo_entry += k
+        elif k == "/":
+            self.tempo_entry = ""
+            self.release_tempo()
+        elif k.startswith("mouse:"):
+            _, col, row = k.split(":")
+            x, y, width = ui.tempo_rail(self.cv)
+            if int(row) == y and x <= int(col) < x + width:
+                self.tempo_entry = ""
+                self._hold_tempo(round(lo + (hi - lo) * (int(col) - x) / (width - 1)))
+        else:
+            delta = {"left": -1, "right": 1, "down": -1, "up": 1, "-": -1, "+": 1,
+                     "pgdn": -10, "pgup": 10, "<": -.1, ">": .1}.get(k)
+            if delta is not None:
+                base = float(self.tempo_entry) if self.tempo_entry else self.tempo_hold or round(self.bpm)
+                self.tempo_entry = ""
+                self._hold_tempo(round(min(hi, max(lo, base + delta)), 3))
 
     def _key_mixer(self, k: str):
         rows = ["master"] + list(ui.STEM_KEYS)
@@ -682,7 +727,7 @@ class App:
     def hud_alpha(self, now: float) -> float:
         if self.screensaver or self.hud_pin is False:
             return 0.0
-        if self.hud_pin or self.panel in ("mixer", "help"):
+        if self.hud_pin or self.panel in ("mixer", "help", "tempo"):
             return 1.0
         return max(0.0, min(1.0, (self.hud_until - now) / 0.8))
 
@@ -712,10 +757,12 @@ class App:
                 ui.draw_hud(cv, self, a, now=now)
                 bottom_off = ui.hud_bottom_rows(cv, self, a)
 
-        if self.panel not in ("mixer", "help") and cv.w >= 32 and cv.h >= 10:
+        if self.panel not in ("mixer", "help", "tempo") and cv.w >= 32 and cv.h >= 10:
             ui.draw_speech(cv, self, now, bottom_offset=bottom_off)
 
-        if self.panel == "mixer" and cv.w >= 32 and cv.h >= 10:
+        if self.panel == "tempo" and cv.w >= 32 and cv.h >= 10:
+            ui.draw_tempo(cv, self)
+        elif self.panel == "mixer" and cv.w >= 32 and cv.h >= 10:
             ui.draw_mixer(cv, self)
         elif self.panel == "help" and cv.w >= 32 and cv.h >= 10:
             ui.draw_help(cv, self)
