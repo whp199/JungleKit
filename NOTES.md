@@ -3,6 +3,40 @@
 Where the audio stands after the rebuild and eight rounds of fixes, what is still open, and what
 to listen for. Delete this file whenever it has served its purpose.
 
+## Two singers, turntable cuts and Rave calls (11 December 2026)
+
+Try these from the checkout with the default sample settings.
+
+| Command | First track |
+|---|---|
+| `./bin/junglekit -g liquid --genre-variant cruise --seed 9` | The hook starts near 0:45. A high reply at 0:50 comes back in a lower voice around 1:01. |
+| `./bin/junglekit -g atmospheric --genre-variant focus --seed 40` | Long sung notes from about 1:22. |
+| `./bin/junglekit -g jungle --genre-variant rave --seed 42` | A chopped “yeah” leads into the drop around 0:56. |
+| `./bin/junglekit -g liquid --genre-variant cruise --seed 7` | A scratch before the drop around 0:44. |
+
+The singer plays the score from 24 short vowels. The melody sets the pitch of each
+pulse, and the length of the note controls how fast the voice moves through the recording.
+Slurred notes keep one take. The choices rotate over five eight-bar blocks against the
+two readings of the rhythm. On alternate blocks the lower singer can take a whole reply
+if its range fits. The lead channel and backing stay the same.
+
+Focus leaves out the DJ cuts. Cruise can trade a reverse cymbal for a backspin, rewind
+or scratch. Rave can also draw from 20 short calls. A track gets at most one of these
+substitutions. The last 12 calls stay out of rotation, including other takes of the same
+words. The seed determines the clip, speed and placement of any pickup fragments.
+
+These 47 recordings add about 3 MB. [Credits and licences](junglekit/audio/samples/LICENSES.md)
+ship with the packs. Missing recordings fall back to the synth or reverse cymbal.
+`JUNGLEKIT_SAMPLES=0` disables all packs, including the older drums and piano.
+
+In nine 3,000-bar plans (the three style and mood pairs above with seeds 9, 40 and 42),
+143 of 148 returns of a recorded melody at least eight bars later changed the sequence
+of takes. The comparison matched pitch, onset and duration within each track. The plans
+used 35 turntable cuts and 27 spoken calls. Four paired two-minute offline renders of
+the examples above kept the older packs active and toggled only the new ones. Integrated
+loudness changed by less than 0.02 LU in every pair. Full sections measured −13.84 to
+−13.43 LUFS and true peaks stayed below −1.5 dBTP.
+
 ## Drum performances, harmony, arrangements and wordless singing (11 December 2026)
 
 Try `./bin/junglekit -g liquid --genre-variant cruise --seed 9`. The first track has a sung

@@ -64,9 +64,12 @@ KIT_PACK = "vkit"
 P_KIT = {"atmospheric": 0.3, "liquid": 0.3, "jungle": 0.15}
 # share of the tracks with a tine piano that play it from the recorded electric piano, where its pack is there
 P_SAMPLED_KEYS = {"atmospheric": 0.35, "liquid": 0.5, "jungle": 0.4, "breakcore": 0.4, "phonk": 0.3, "drill": 0.2}
+# Shares by mood (Focus, Cruise, Rave). The middle setting leaves words out.
+P_SINGER = (.50, .80, .70)
+P_PICKUP = (0., .45, .80)
 
 # Two switches for listening, read from the environment once, here.  JUNGLEKIT_SAMPLES=0: no recording anywhere
-# (percussion, drum kit, electric piano); =1: a recording wherever a pack has one; anything else: the shares
+# =1: a recording wherever the mood and parts allow one; anything else: the shares
 # above.  JUNGLEKIT_WRITTEN=1: the hand-written tables instead of the parts a track writes for itself, and take 0
 # of every break.
 _SAMPLES = os.environ.get("JUNGLEKIT_SAMPLES", "").strip()
@@ -74,6 +77,8 @@ if _SAMPLES in ("0", "1"):
     P_SAMPLED = float(_SAMPLES)
     P_KIT = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
     P_SAMPLED_KEYS = dict.fromkeys(STYLE_ORDER, P_SAMPLED)
+    P_SINGER = (P_SAMPLED,) * 3
+    P_PICKUP = (0., P_SAMPLED, P_SAMPLED)
 if os.environ.get("JUNGLEKIT_WRITTEN", "").strip() == "1":
     GENERATIVE = frozenset()
 
@@ -338,6 +343,9 @@ class Track:
     blocks: dict = field(default_factory=dict)       # motif.plan: (section, 8-bar block) -> (label, scheme, last slot)
     perc_pack: dict = field(default_factory=dict)    # sampled percussion: kind -> entries of one pack ({}: modelled)
     keys_pack: str = ""                  # sampkeys.digest of the recorded electric piano that plays the tine piano ("": modelled)
+    singer: tuple = field(default=(), repr=False)   # (id, hash, pitch period, vowel colour)
+    pickup: tuple = ()                  # one DJ cut per track at most
+    recent_calls: tuple = ()            # words used by the last few tracks with calls
     _harm: dict = field(default_factory=dict)
     _ext: Sec | None = None
     _lead: Sec | None = None
@@ -765,6 +773,44 @@ def _generate(t: Track, prev: Track | None = None) -> None:
             pack = ""
         if pack and float(rng_for("keys.pack", t.seed, t.index).random()) < P_SAMPLED_KEYS.get(t.style.key, 0.0):
             t.keys_pack = pack
+    _vocal_packs(t, prev)
+
+
+def _vocal_packs(t: Track, prev: Track | None) -> None:
+    """Draw the singer and the DJ's record independently of the score and each other."""
+    mood = t.mood.index
+    if ("leads", "vox") in (t.hook_inst, t.answer_inst, t.top_inst) and P_SINGER[mood] and \
+            rng_for("singer", t.seed, t.index).random() < P_SINGER[mood]:
+        bank = sampler.pack("singer").get("sung.singer", ())
+        if bank and all(isinstance(e.get("period"), int) and 48 <= e["period"] <= 512 for e in bank):
+            t.singer = tuple((e["id"], e["sha"], e["period"], e["art"]) for e in bank)
+    t.recent_calls = prev.recent_calls if prev is not None else ()
+    if not P_PICKUP[mood]:
+        return
+    rng = rng_for("pickup", t.seed, t.index)
+    if rng.random() >= P_PICKUP[mood]:
+        return
+    # Only the track's own builds. DJ hand-overs and manual fills keep their cues.
+    slots = [(s.index, name) for s in t.secs for name in s.out if name in ("rev_cym_1", "rev_cym_2")]
+    if not slots:
+        return
+    slot = wchoice(rng, slots)
+    shout = mood == 2 and rng.random() < .68
+    if shout:
+        calls = sampler.pack("shout").get("dubcuts.shout", ())
+        # Two readings of the same word share one place in the memory.
+        def family(e):
+            return e["id"].rstrip("0123456789_")
+
+        entry = wchoice(rng, [e for e in calls if family(e) not in t.recent_calls])
+        if entry:
+            t.recent_calls = (*t.recent_calls[-11:], family(entry))
+    else:
+        vinyl = sampler.pack("vinyl").get("dubcuts.vinyl", ())
+        last = prev.pickup[2] if prev and prev.pickup else None
+        entry = wchoice(rng, [e for e in vinyl if e["id"] != last])
+    if entry:
+        t.pickup = (*slot, entry["id"], entry["sha"], int(rng.integers(5)))
 
 
 def design(index: int, seed: int, style: Style, mood: Mood, prev: Track | None = None,

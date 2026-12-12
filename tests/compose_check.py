@@ -1811,6 +1811,8 @@ for key in json.loads(sys.argv[3]):
                               "perc": sorted(t.perc_pack), "kit": t.brk.get("kit", ""),
                               "top": t.brk_top.get("kit", "") if t.brk_top.get("name") else None,
                               "piano": bool(t.keys_pack),
+                              "singer": bool(t.singer), "pickup": bool(t.pickup),
+                              "vox": ("leads", "vox") in (t.hook_inst, t.answer_inst, t.top_inst),
                               "rhodes": ["keys", "rhodes"] in [list(t.comp), list(t.hook_inst), list(t.answer_inst)],
                               "own": t.theme_b is not None or bool(t.blocks),
                               "loop": t.prog["id"] not in book, "form": t.tpl_id not in SB.TEMPLATES})
@@ -1849,10 +1851,15 @@ def test_listening_switches() -> None:
     zero, one = dict.fromkeys(STYLES, 0.0), dict.fromkeys(STYLES, 1.0)
     assert off["P_SAMPLED"] == 0.0 and off["P_KIT"] == zero and off["P_SAMPLED_KEYS"] == zero and \
         off["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=0: {off}"
-    assert not any(t["perc"] or t["kit"] or t["top"] or t["piano"] for t in off["tracks"]), \
+    assert not any(t["perc"] or t["kit"] or t["top"] or t["piano"] or t["singer"] or t["pickup"]
+                   for t in off["tracks"]), \
         "JUNGLEKIT_SAMPLES=0: a track plays a recording"
     assert on["P_SAMPLED"] == 1.0 and on["P_KIT"] == one and on["P_SAMPLED_KEYS"] == one and \
         on["GENERATIVE"] == plain["GENERATIVE"], f"JUNGLEKIT_SAMPLES=1: {on}"
+    if sampler.pack("singer"):
+        assert all(t["singer"] == t["vox"] for t in on["tracks"])
+    if sampler.pack("vinyl"):
+        assert any(t["pickup"] for t in on["tracks"])
     assert all(t["perc"] == kinds and t["kit"] == T.KIT_PACK and t["top"] in (T.KIT_PACK, None)
                and t["piano"] == t["rhodes"] for t in on["tracks"]), \
         "JUNGLEKIT_SAMPLES=1: a track plays a modelled piece that a pack has a recording of"
@@ -3719,6 +3726,7 @@ def test_vocals() -> None:
     joins, cuts = [], []
     for variant in range(3):
         tr = T.design(0, 9, *get_style("liquid", variant))
+        tr.singer = ()  # test the original voice and its articulation in isolation
         ctx = P.Ctx(tr, 0, 0, tr.secs[0], 0, 172, tr.mood.key, None)
 
         def request(sb, patch="vox"):
@@ -3757,6 +3765,86 @@ def test_vocals() -> None:
     _ok(f"wordless voice repeats its phrasing every 16 bars, with an answer at 8, joins {joins}, cuts {cuts}")
 
 
+def test_vocal_recordings() -> None:
+    from junglekit.audio import cuts, leads, sfx
+    if _missing("vocals") or not all(sampler.pack(k) for k in ("singer", "vinyl", "shout")):
+        return _skip("recorded vocals and DJ cuts", "optional recordings or phrasing disabled")
+
+    # A track gets at most one slot. A word stays out of circulation even if another reading exists.
+    calls = []
+    for v in range(3):
+        prev, hist = None, {}
+        for i in range(100):
+            prev = T.design(i, 41, *get_style("jungle", v), prev, hist)
+            if not prev.pickup:
+                continue
+            slot, name, ident, _, _ = prev.pickup
+            assert v and name in prev.secs[slot].out
+            if sampler.entry(ident)["kind"] == "shout":
+                family = ident.rstrip("0123456789_")
+                assert v == 2 and family not in calls[-12:]
+                calls.append(family)
+    assert len(calls) > 20
+
+    def requests(genre, variant, seed):
+        comp = _composer(genre, variant, seed)
+        return [(i, ev.src) for i in range(96) for ev in comp.plan().events
+                if ev.src.fn in ("cuts:phrase", "cuts:pickup")]
+
+    sung = requests("liquid", 1, 9)
+    assert sung == requests("liquid", 1, 9)
+    melodies = collections.defaultdict(set)
+    registers = collections.defaultdict(set)
+    for _, sound in sung:
+        if sound.fn != "cuts:phrase":
+            continue
+        kw = sound.kwargs()
+        melody = tuple((n[0], n[2]) for n in kw["notes"])
+        melodies[melody].add(tuple(a[0] for a in kw["takes"]))
+        low = {sampler.entry(a[0])["art"] == "low" for a in kw["takes"]}
+        assert len(low) == 1
+        if True in low:
+            assert all(48 <= n[2] <= 64 for n in kw["notes"])
+        registers[tuple((t, m % 12) for t, m in melody)].update(low)
+        for i, note in enumerate(kw["notes"]):
+            if len(note) == 5:
+                assert kw["takes"][i] == kw["takes"][i-1]
+    assert max(map(len, melodies.values())) >= 3
+    assert {False, True} in registers.values()
+
+    # At two pitches, adjacent cycles should match each other better than half cycles.
+    entry = sampler.entry("sung.c4")
+    x = sampler.audio(entry["id"], entry["sha"])
+    for lag in (120, 240):
+        y = cuts._grain(x, entry["period"], np.full(12000, SR / lag))[2000:10000]
+        assert np.corrcoef(y[lag:], y[:-lag])[0, 1] > .95
+        assert np.corrcoef(y[lag//2:], y[:-lag//2])[0, 1] < .8
+
+    # Check actual bank requests, including the failure path after planning.
+    voice = next(sound for _, sound in sung if sound.fn == "cuts:phrase")
+    kw = voice.kwargs()
+    recorded = bank_mod.build(voice)
+    assert np.array_equal(recorded, cuts.phrase(**kw))
+    assert recorded.shape[0] == 2 and recorded.dtype == np.float32 and np.isfinite(recorded).all()
+    kw["takes"][0][1] = "0" * 32
+    fallback = cuts.phrase(**kw)
+    kw.pop("takes")
+    assert np.array_equal(fallback, leads.phrase(**kw)) and not np.array_equal(recorded, fallback)
+    assert abs(sfx._loudest_400ms(recorded) - sfx._loudest_400ms(fallback)) < 4
+    for genre, variant, seed, kind in (("liquid", 1, 7, "vinyl"), ("jungle", 2, 42, "shout")):
+        picks = [s for _, s in requests(genre, variant, seed) if s.fn == "cuts:pickup"]
+        assert len(picks) == 1
+        args = picks[0].kwargs()
+        assert sampler.entry(args["clip"][0])["kind"] == kind
+        for p in range(5):
+            y = cuts.pickup(**dict(args, pattern=p))
+            assert y.shape == (2, round(SR * args["dur"])) and .05 < np.max(np.abs(y)) <= .581
+            assert not y[:, -1].any() and -26 < sfx._loudest_400ms(y) < -19
+        args["clip"][1] = "0" * 32
+        assert np.array_equal(cuts.pickup(**args), sfx.shot("revcym", args["dur"], args["seed"]))
+    _ok(f"recorded vowels, slurs, vinyl, shouts and fallback, {len(calls)} calls with a 12-word memory")
+
+
 # ----------------------------------------------------------------------------- runner
 
 TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, test_same_seed, test_isolation,
@@ -3764,7 +3852,7 @@ TESTS = (test_themes, test_figures_and_bass, test_block_plan, test_lead_line, te
          test_percussion_keys, test_damaged_pack, test_recordings_absent, test_recorded_kit_and_piano,
          test_listening_switches, test_recorded_fall_back,
          test_form_rules, test_form_switch, test_form_character, test_form_sets, test_chord_loops,
-         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals)
+         test_chord_loop_kinds, test_form_joins, test_takes, test_vocals, test_vocal_recordings)
 
 
 def main(argv: list[str] | None = None) -> int:

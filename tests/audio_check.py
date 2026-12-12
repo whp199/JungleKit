@@ -790,6 +790,7 @@ def test_code_keys() -> None:
               "keys": ("keys:phrase", {"patch": "rhodes", "notes": [[0.0, 0.5, 60, 0.7]], "dur": 1.0}),
               "sampled keys": ("sampkeys:phrase", {"patch": "wurli", "notes": [[0.0, 0.5, 60, 0.7]], "dur": 1.0,
                                                    "pack": "0" * 32}),
+              "singer": ("cuts:phrase", {"notes": [[0., .5, 69, .8]], "takes": [["sung.oh", "0" * 32, 110]]}),
               "sampled hit": ("sampler:hit", {"id": "a.b.1.1", "sha": "0" * 32, "vel": 0.8})}
     memos = (bank_mod._SRC, bank_mod._CODE, bank_mod._NAMED)       # the bank reads each file once per process
     read = bank_mod._read
@@ -825,7 +826,8 @@ def test_code_keys() -> None:
     # one), and the loader's file moves every sound that can play a recording, the break with its recorded kit too
     assert changed("sampkeys.py") == {"sampled keys"}, f"sampkeys.py moves the keys of {changed('sampkeys.py')}"
     assert changed("keys.py") == {"keys", "sampled keys"}, f"keys.py moves the keys of {changed('keys.py')}"
-    assert changed("sampler.py") == {"sampled keys", "sampled hit", "break", "treated break"}, \
+    assert changed("cuts.py") == changed("leads.py") == {"singer"}
+    assert changed("sampler.py") == {"sampled keys", "sampled hit", "singer", "break", "treated break"}, \
         f"sampler.py moves the keys of {changed('sampler.py')}"
     planners = ("composer.py", "parts.py", "tracks.py", "motif.py", "forms.py", "render.py", "engine.py", "bank.py",
                 "stylebook.py")

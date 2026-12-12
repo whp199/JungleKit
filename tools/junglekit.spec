@@ -24,7 +24,7 @@ hiddenimports = sorted(pkg_modules | {"tomllib", "ctypes", "ctypes.wintypes"})
 assert "junglekit.scenes.christmas" in hiddenimports, f"missing scene modules: {hiddenimports}"
 assert "junglekit.audio.winmm" in hiddenimports, f"missing audio modules: {hiddenimports}"
 # the bank finds a builder by its name at run time ("sampkeys:phrase"): nothing imports these modules by name
-assert {"junglekit.audio.sampler", "junglekit.audio.sampkeys"} <= set(hiddenimports), \
+assert {"junglekit.audio.sampler", "junglekit.audio.sampkeys", "junglekit.audio.cuts"} <= set(hiddenimports), \
     f"missing sampled-sound modules: {hiddenimports}"
 
 SAMPLES = ROOT / "junglekit" / "audio" / "samples"
@@ -42,7 +42,7 @@ datas = [
 # them would not show it.
 from junglekit.audio import breakbeat, sampkeys, sampler
 
-PACKS = ("worldperc", "vkit", "wurli")       # percussion, the break drummer's recorded kit, the electric piano
+PACKS = ("worldperc", "vkit", "wurli", "sung", "dubcuts")
 sample_files = sorted(p.relative_to(SAMPLES).as_posix() for p in SAMPLES.rglob("*") if p.is_file())
 for name in PACKS:
     assert (SAMPLES / name / "index.json").is_file(), f"no sample pack at {SAMPLES / name}"
@@ -51,6 +51,7 @@ assert Path(sampler.ROOT).resolve() == SAMPLES.resolve() and (str(SAMPLES), SAMP
     f"the sampler reads {sampler.ROOT}; datas must put {SAMPLES} at {SAMPLES_DEST}"
 assert sampler.manifest() and not sampler.damaged(), \
     f"sample packs with a missing or altered file: {sampler.damaged() or 'no pack is listed at all'}"
+assert all(sampler.pack(kind) for kind in ("singer", "shout", "vinyl")), "missing vocal or vinyl recordings"
 assert breakbeat.kit_digest("vkit") and sampkeys.digest("wurli"), \
     "the recorded kit (vkit) or the recorded electric piano (wurli) cannot be asked for: see their index.json"
 

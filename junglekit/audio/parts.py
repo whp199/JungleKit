@@ -1580,8 +1580,36 @@ def _sing(ctx: Ctx, notes: list, seq: list) -> list:
     return vowels
 
 
+def _vocal_takes(ctx: Ctx, seq: list, vowels: list, low: bool) -> list:
+    """Keep a single vowel through a slur and rotate nearby
+    takes on a return. No mutable round-robin counter, so look-ahead hears the same cut.
+    """
+    out = []
+    # Five turns walk out of phase with the two readings of the written melody.
+    turn = (ctx.local // 8 + ctx.sec.index) % 5
+    singer = [t for t in ctx.tr.singer if (t[3] == "low") == low] or ctx.tr.singer
+    rng = ctx.rng("vocal.takes", tuple(round(n[0] / ctx.step_s) for n in seq))
+    for note, vowel in zip(seq, vowels):
+        if len(note) == 5 and note[4] and out:
+            out.append(out[-1])
+            continue
+        colour = "round" if vowel < .5 else "bright"
+        wanted = SR / H.midi_hz(note[2])
+
+        def distance(take):
+            return abs(12 * math.log2(take[2] / wanted)) + (0 if take[3] == colour else 2.5)
+
+        ranked = sorted(singer, key=distance)
+        limit = distance(ranked[0]) + 3.5
+        pool = [t[:3] for t in ranked[:5] if distance(t) <= limit]
+        if out and out[-1] in pool and len(pool) > 1:
+            pool.remove(out[-1])
+        out.append(pool[(int(rng.integers(len(pool))) + turn) % len(pool)])
+    return out
+
+
 def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.0, strum: float = 0.0,
-                 seed: int | None = None, width: float = 0.65) -> Spec | None:
+                 seed: int | None = None, width: float = 0.65, low: bool = False) -> Spec | None:
     """``width``: stereo image of the instrument (0.5 = its own, nearly mono). The drums keep their punch in the
     middle and bring the room of the low mids; above that the width of a mix is its chords, its arpeggios and,
     a little less, its melodies."""
@@ -1609,9 +1637,13 @@ def _phrase_spec(ctx: Ctx, inst: tuple, notes: list, bars: int, gate: float = 1.
             return spec("sampkeys:phrase", patch="wurli", notes=seq, dur=round(bars * ctx.bar_s, 5),
                         seed=tr.seed % 71 if seed is None else int(seed), macro=macro, pack=tr.keys_pack)
     extra = {}
+    builder = inst[0]
     if inst == ("leads", "vox") and "vocals" in T.GENERATIVE:
         extra["vowels"] = _sing(ctx, notes, seq)
-    return spec(f"{inst[0]}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
+        if tr.singer:
+            extra["takes"] = _vocal_takes(ctx, seq, extra["vowels"], low)
+            builder = "cuts"
+    return spec(f"{builder}:phrase", patch=inst[1], notes=seq, dur=round(bars * ctx.bar_s, 5),
                 seed=tr.seed % 71 if seed is None else int(seed), macro=macro, **extra)
 
 
@@ -1853,6 +1885,16 @@ def write_keys(ctx: Ctx) -> None:
         n_bars = int(cell.get("clip", cell["bars"]))
         notes = _memo(tr, ("lead", sec.index, start, ctx.cap, cell["id"], n_bars, tuple(cell["notes"])),
                       lambda: _realise(ctx, cell, harm, start, voice, inst))
+        # Pass the reply to the lower singer every other eight bars. Move the
+        # whole line into their register or leave it with the first singer.
+        low = False
+        if (tr.singer and inst == ("leads", "vox") and "vocals" in T.GENERATIVE
+                and cell.get("role") == "answer" and start // 8 % 2 and notes):
+            for down in (12, 24):
+                if all(48 <= m - down <= 64 for _, _, m, _ in notes):
+                    notes = [(s, d, m - down, v) for s, d, m, v in notes]
+                    low = True
+                    break
         used = len(notes) / max(1, n_bars)
         if m is not None:
             for s, du, midi, vel in notes:
@@ -1861,7 +1903,7 @@ def write_keys(ctx: Ctx) -> None:
         if back == 0:
             top = voice == "pad_top"
             gate = 1.0 if inst[0] != "mallets" else 1.0
-            sp = _phrase_spec(ctx, inst, notes, n_bars, gate)
+            sp = _phrase_spec(ctx, inst, notes, n_bars, gate, low=low)
             if sp is not None:
                 g = (G["topline"] if top else G["hook"]) * trim * lv * _ptrim(inst)
                 ctx.add("lead", 0.0, sp, g, pan=0.08 if top else -0.06, space=min(0.9, send * (2.2 if top else 1.3)),
@@ -2036,7 +2078,12 @@ def write_fx(ctx: Ctx) -> None:
         if d.get(name, 0) == n_bars or (d.get(name, 0) and ctx.entry and d.get(name, 0) < n_bars):
             r = d[name]
             dur = r * bar_s - ctx.step_s
-            sp = spec("sfx:shot", kind="revcym", dur=round(dur, 3), seed=(tr.seed + sec.index) % 4)
+            seed = (tr.seed + sec.index) % 4
+            if tr.pickup[:2] == (sec.index, name) and sec.bars - ctx.sb == n_bars:
+                sp = spec("cuts:pickup", dur=round(dur, 3), seed=seed, clip=tr.pickup[2:4],
+                          steps=16 * r - 1, pattern=tr.pickup[4])
+            else:
+                sp = spec("sfx:shot", kind="revcym", dur=round(dur, 3), seed=seed)
             ctx.add("fx", 0.0, sp, G["revcym"], pan=0.0, space=db(-12.0))
             if m is not None:
                 m.fx.append((0.0, 0.4))

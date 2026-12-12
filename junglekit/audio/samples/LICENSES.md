@@ -2,6 +2,37 @@
 
 Written by `tools/samples_index.py licenses` from the index of every pack. Do not edit by hand.
 
+## dubcuts: Dance shouts and vinyl
+
+| licence | author | source | files |
+|---|---|---|---|
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | Producer Space | https://archive.org/details/producer-space-cc0-sample-library | 20 |
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | TasmanianPower | https://github.com/sonic-pi-net/sonic-pi/blob/dev/etc/samples/README.md | 1 |
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | hello_flowers | https://github.com/sonic-pi-net/sonic-pi/blob/dev/etc/samples/README.md | 1 |
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | il112 | https://github.com/sonic-pi-net/sonic-pi/blob/dev/etc/samples/README.md | 1 |
+
+From the notes that came with the recordings:
+
+> Producer Space, Dance Vocal Shouts 1 and 2 (CC0).
+> Sonic Pi vinyl samples (CC0). The original Freesound recordings are backspin #182316 by il112, rewind #162493 by TasmanianPower and scratch #28681 by hello_flowers.
+
+Changes made for this package: chosen takes only, 16 bit, 48 kHz, mono where the recording is one hit, cut to the stroke, faded at both ends, rumble under a high instrument filtered away, the peak set just under full scale.
+
+## sung: Sung vowels
+
+| licence | author | source | files |
+|---|---|---|---|
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | Karoryfer Samples | https://github.com/sfzinstruments/legato_vocal_tutorial | 6 |
+| [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/) | Producer Space | https://archive.org/details/producer-space-cc0-sample-library | 18 |
+
+From the notes that came with the recordings:
+
+> Producer Space, Soulful House Vocals (CC0).
+> Karoryfer Samples, the CC0 A vowel from the Legato Vocal Tutorial, revision fac6461ee4c7f498b23246eced644616fa58d2ec.
+> JungleKit takes short vowel excerpts and aligns their pitch periods. Each entry lists its source and cut in milliseconds from the first active sound.
+
+Changes made for this package: chosen takes only, 16 bit, 48 kHz, mono where the recording is one hit, cut to the stroke, faded at both ends, rumble under a high instrument filtered away, the peak set just under full scale.
+
 ## vkit: Virtuosity Drums (a subset: one kit for the break drummer)
 
 | licence | author | source | files |
