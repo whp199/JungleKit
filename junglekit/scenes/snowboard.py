@@ -375,43 +375,49 @@ def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
     tri_dirs: list[list[float]] = []
 
     def add_peak(az: float, rad: float, base_y: float, peak_h: float, half_ang: float, twist: float, snow_frac: float):
-        a_l = az - half_ang
-        a_r = az + half_ang
-        r_in = rad * 0.86
-        r_out = rad * 1.12
+        # Broad flaring alpine piedmont: narrow craggy summit -> flared snowline shoulder -> wide sloping base!
+        a_ml = az - half_ang * 0.48
+        a_mr = az + half_ang * 0.48
+        a_bl = az - half_ang * 1.16
+        a_br = az + half_ang * 1.16
+        r_mid_in = rad * 0.935
+        r_mid_out = rad * 1.065
+        r_base_in = rad * 0.78
+        r_base_out = rad * 1.22
         snow_y = base_y + peak_h * snow_frac
 
         v_idx = len(verts)
-        ap_az = az + twist * half_ang * 0.42
+        ap_az = az + twist * half_ang * 0.30
         verts.append([math.sin(ap_az) * rad, base_y + peak_h, -math.cos(ap_az) * rad])
-        # Asymmetric shoulder ridges (creates natural rugged Dolomite/Alpine silhouettes instead of cones!)
-        sh_l = 0.08 * (1.0 + twist * 0.5)
-        sh_r = 0.06 * (1.0 - twist * 0.5)
+        # Asymmetric shoulder ridges at snowline (creates natural rugged Alpine peaks instead of boxy prisms!)
+        sh_l = 0.05 * (1.0 + twist * 0.45)
+        sh_r = 0.04 * (1.0 - twist * 0.45)
         mid_pts = [
-            (a_l * 0.64 + az * 0.36, rad * 0.99, snow_y + peak_h * sh_l),
-            (az - twist * 0.05, r_in * 0.94 + rad * 0.06, snow_y - peak_h * 0.06),
-            (a_r * 0.64 + az * 0.36, rad * 0.99, snow_y + peak_h * sh_r),
-            (az + twist * 0.05, r_out * 0.94 + rad * 0.06, snow_y),
+            (a_ml, rad * 0.985, snow_y + peak_h * sh_l),
+            (az - twist * 0.035, r_mid_in, snow_y - peak_h * 0.04),
+            (a_mr, rad * 0.985, snow_y + peak_h * sh_r),
+            (az + twist * 0.035, r_mid_out, snow_y),
         ]
         for pa, pr, py in mid_pts:
             verts.append([math.sin(pa) * pr, py, -math.cos(pa) * pr])
+        # Wide outward-sloping piedmont foothills (positive nrm.y ~0.45..0.80, zero vertical slab walls!)
         base_pts = [
-            (a_l, rad, base_y),
-            (az, r_in, base_y - 10.0),
-            (a_r, rad, base_y),
-            (az, r_out, base_y - 10.0),
+            (a_bl, rad * 0.95, base_y),
+            (az, r_base_in, base_y - 6.0),
+            (a_br, rad * 0.95, base_y),
+            (az, r_base_out, base_y - 6.0),
         ]
         for pa, pr, py in base_pts:
             verts.append([math.sin(pa) * pr, py, -math.cos(pa) * pr])
 
         pdir = [math.sin(az), 0.0, -math.cos(az)]
-        # Mix partial snow couloir (0.65) on one front lower ridge facet for rich glacier variation!
-        couloir = 0.65 if twist > 0.0 else 0.18
-        couloir_r = 0.18 if twist > 0.0 else 0.65
+        # Mix partial snow couloir on one front lower ridge facet for rich glacier variation!
+        couloir = 0.62 if twist > 0.0 else 0.20
+        couloir_r = 0.20 if twist > 0.0 else 0.62
         for f0, f1, f2, sm in (
             (0, 1, 2, 1.0), (0, 2, 3, 1.0), (0, 3, 4, 1.0), (0, 4, 1, 1.0),
-            (1, 5, 6, couloir), (1, 6, 2, 0.42), (2, 6, 7, 0.32), (2, 7, 3, couloir_r),
-            (3, 7, 8, 0.12), (3, 8, 4, 0.12), (4, 8, 5, 0.12), (4, 5, 1, 0.12),
+            (1, 5, 6, couloir), (1, 6, 2, 0.44), (2, 6, 7, 0.36), (2, 7, 3, couloir_r),
+            (3, 7, 8, 0.14), (3, 8, 4, 0.14), (4, 8, 5, 0.14), (4, 5, 1, 0.14),
         ):
             tris.append([v_idx + f0, v_idx + f1, v_idx + f2])
             snow_mask.append(sm)
@@ -423,9 +429,8 @@ def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         rad = 320.0 + 38.0 * _hash_u(i, 12)
         h = 56.0 + 62.0 * (_hash_u(i, 13) ** 0.80)
         hw = (math.tau / n_far) * (0.86 + 0.36 * _hash_u(i, 14))
-        tw = (_hash_u(i, 15) - 0.5) * 1.5
-        # Tight base_y (-46 with identical peak elevation h-22) trims occluded below-horizon raster fill!
-        add_peak(az, rad, -46.0, h + 24.0, hw, tw, 0.48 + 0.14 * _hash_u(i, 16))
+        tw = (_hash_u(i, 15) - 0.5) * 1.4
+        add_peak(az, rad, -58.0, h + 36.0, hw, tw, 0.46 + 0.14 * _hash_u(i, 16))
 
     n_mid = 24
     for i in range(n_mid):
@@ -433,8 +438,8 @@ def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         rad = 225.0 + 26.0 * _hash_u(i, 22)
         h = 26.0 + 34.0 * _hash_u(i, 23)
         hw = (math.tau / n_mid) * (0.80 + 0.32 * _hash_u(i, 24))
-        tw = (_hash_u(i, 25) - 0.5) * 1.3
-        add_peak(az, rad, -42.0, h + 16.0, hw, tw, 0.54 + 0.14 * _hash_u(i, 26))
+        tw = (_hash_u(i, 25) - 0.5) * 1.2
+        add_peak(az, rad, -52.0, h + 26.0, hw, tw, 0.52 + 0.14 * _hash_u(i, 26))
 
     v_arr = np.array(verts, F32)
     t_arr = np.array(tris, I32)
@@ -442,10 +447,9 @@ def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
     td_arr = np.array(tri_dirs, F32)
     v0, v1, v2 = v_arr[t_arr[:, 0]], v_arr[t_arr[:, 1]], v_arr[t_arr[:, 2]]
     nrm = normalize3(np.cross(v1 - v0, v2 - v0))
-    # Camera sits at ring center (0, +8, 0): permanently strip outward-facing back triangles (~45% fewer tris!)
+    # Camera sits at ring center (0, +8, 0): permanently strip outward-facing back triangles (~50% fewer tris!)
     ctr = (v0 + v1 + v2) * F32(1.0 / 3.0)
-    ctr[:, 1] -= F32(8.0)
-    inward = (nrm[:, 0] * ctr[:, 0] + nrm[:, 1] * ctr[:, 1] + nrm[:, 2] * ctr[:, 2]) < F32(12.0)
+    inward = (nrm[:, 0] * ctr[:, 0] + nrm[:, 2] * ctr[:, 2]) < F32(12.0)
     t_arr = np.ascontiguousarray(t_arr[inward])
     sm_arr = np.ascontiguousarray(sm_arr[inward])
     nrm = np.ascontiguousarray(nrm[inward])
