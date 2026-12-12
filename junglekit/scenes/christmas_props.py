@@ -43,6 +43,7 @@ from ._gfx3d import (
     draw_capsule_3d,
     draw_ellipsoid_3d,
     draw_line_3d,
+    draw_volumetric_beam_3d,
     hex_rgb,
     normalize3,
     rasterize_triangles,
@@ -50,8 +51,61 @@ from ._gfx3d import (
 )
 
 # -----------------------------------------------------------------------------
-# Color & Transform Helpers
+# Pre-Hoisted Color Constants & Transform Helpers (Zero Per-Frame hex_rgb!)
 # -----------------------------------------------------------------------------
+_COL_WHITE = np.ones(3, F32)
+_COL_GOLD_SUN = hex_rgb("#f6b432")
+_COL_GOLD_RAY = hex_rgb("#ffd662")
+_COL_GOLD_HALO = hex_rgb("#ffe064")
+_COL_GOLD_CORD = hex_rgb("#ffd658")
+_COL_GOLD_GLINT = hex_rgb("#ffe888")
+_COL_GOLD_MANGER = hex_rgb("#ffac38")
+_COL_GOLD_STAR = hex_rgb("#ffe478")
+_COL_GOLD_BABY = hex_rgb("#ffe880")
+_COL_GOLD_CANDLE = hex_rgb("#ffe072")
+_COL_CRIMSON_BAUBLE = hex_rgb("#e81c36")
+_COL_GOLD_STRIPE = hex_rgb("#ffe060")
+_COL_GOLD_CAP = hex_rgb("#f5c238")
+_COL_SKIN_BABY = hex_rgb("#ffdfc8")
+_COL_SWADDLE = hex_rgb("#fbf5e6")
+_COL_SKIN_JOSEPH = hex_rgb("#ecc8ae")
+_COL_BEARD_JOSEPH = hex_rgb("#543420")
+_COL_FIRE_PL = hex_rgb("#ff8a34")
+_COL_FIRE_GLOW = hex_rgb("#ff8a2e")
+_COL_EMBER_HI = hex_rgb("#ffba44")
+_COL_EMBER_LO = hex_rgb("#ff6e20")
+_COL_MUG_DEF = hex_rgb("#d62b3b")
+_COL_STEAM = hex_rgb("#f4f8ff")
+_COL_WIRE_DARK = hex_rgb("#1c3c26")
+_COL_WIRE_LMG_OFF = hex_rgb("#1c3424")
+_COL_WIRE_LMG_ON = hex_rgb("#c49646")
+_COL_GIFT_DEF_BOX = hex_rgb("#d62839")
+_COL_GIFT_DEF_RIB = hex_rgb("#ffd152")
+_COL_PLUSH_DARK = hex_rgb("#0c1414")
+_COL_PLUSH_BLUSH = hex_rgb("#ff6896")
+_COL_VRAM_FACE = hex_rgb("#48e482")
+_COL_VRAM_GLOW = hex_rgb("#3cf080")
+_COL_YARN_RED = hex_rgb("#dc2038")
+_COL_YARN_BELL = hex_rgb("#ffe048")
+_COL_YARN_STR = hex_rgb("#f0344c")
+_COL_YARN_GLOW = hex_rgb("#ffbe48")
+_COL_STICK_WOOD = hex_rgb("#f0cf96")
+_COL_STICK_TIP = hex_rgb("#fff6de")
+_COL_STICK_BOW = hex_rgb("#ec263c")
+_COL_STICK_GLOW = hex_rgb("#ffd868")
+_COL_TEAPOT_CEL = hex_rgb("#48d4c2")
+_COL_TEAPOT_GOLD = hex_rgb("#ffe066")
+_COL_TEAPOT_GLOW = hex_rgb("#60f8e8")
+_COL_HP_BAND = hex_rgb("#242a44")
+_COL_HP_CYAN = hex_rgb("#32f0ff")
+_COL_HP_PINK = hex_rgb("#ff54d2")
+_COL_HP_GLOW = hex_rgb("#96a8ff")
+_COL_STAR_FACE = hex_rgb("#ffda54")
+_COL_STAR_GLOW = hex_rgb("#ffe064")
+_COL_TREE_WARM_GLOW = hex_rgb("#ffb848")
+_COL_WREATH_LIGHT = hex_rgb("#ffdc68")
+_COL_VELVET_TINT = np.array([0.16, 0.06, 0.08], F32)
+
 _LIGHT_PALETTE = np.array(
     [
         hex_rgb("#ff3648"),  # festive ruby crimson
@@ -134,6 +188,50 @@ def _xform_verts(verts: np.ndarray, origin: np.ndarray, R: np.ndarray | None, sc
     if R is not None:
         vw = vw @ R.T
     return (vw + origin[None, :]).astype(F32)
+
+
+def _compute_tri_normals(verts: np.ndarray, tris: np.ndarray) -> np.ndarray:
+    """Precompute unit outward triangle normals once at mesh build time."""
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    return normalize3(np.cross(v1 - v0, v2 - v0))
+
+
+def _cull_front_mesh(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    cols: np.ndarray,
+    mats: np.ndarray,
+    em: np.ndarray,
+    nrms: np.ndarray,
+    nz_min: float = -0.52,
+    ny_min: float = -0.88,
+):
+    """Drop triangles facing away from the front room hemisphere & compact vertex arrays."""
+    keep = (nrms[:, 2] >= F32(nz_min)) & (nrms[:, 1] >= F32(ny_min))
+    if keep.all() or not keep.any():
+        return verts, tris, cols, mats, em, nrms
+    kt = tris[keep]
+    used, inv = np.unique(kt.ravel(), return_inverse=True)
+    return (
+        verts[used].copy(),
+        inv.reshape(-1, 3).astype(I32),
+        cols[keep].copy(),
+        mats[keep].copy(),
+        em[keep].copy(),
+        nrms[keep].copy(),
+    )
+
+
+def _pos_key(origin: np.ndarray, yaw: float, scale: float) -> tuple:
+    return (
+        round(float(origin[0]), 4),
+        round(float(origin[1]), 4),
+        round(float(origin[2]), 4),
+        round(float(yaw), 4),
+        round(float(scale), 4),
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -529,23 +627,89 @@ def _build_dove_tail_mesh():
     return mp.build()
 
 
+def _build_dove_body_and_halo_meshes():
+    """Sculpted alabaster-white dove body, neck, head with serene eyes, golden beak & floating halo!"""
+    mp_b = _MeshPack()
+    white = hex_rgb("#fdfcf8")
+    ivory = hex_rgb("#f4f6fc")
+    pearl = hex_rgb("#d6dff2")
+    eye_col = hex_rgb("#1c2032")
+    beak_col = hex_rgb("#ffba32")
+
+    # Plump sculpted dove body (octahedron + breast swell) tilted slightly upward
+    mp_b.add_octa(0.0, 0.20, 0.03, 0.135, 0.120, 0.200, white, mat=MAT_CHAR, emissive=0.42)
+    mp_b.add_octa(0.0, 0.23, 0.09, 0.105, 0.105, 0.115, ivory, mat=MAT_CHAR, emissive=0.42)
+    # Graceful upturned neck
+    mp_b.add_prism_seg((0.0, 0.24, 0.11), (0.0, 0.37, 0.18), 0.078, 0.062, white, mat=MAT_CHAR, emissive=0.40)
+    # Serene rounded head + two tiny gentle dark eyes + golden beak
+    mp_b.add_octa(0.0, 0.42, 0.20, 0.094, 0.088, 0.102, white, mat=MAT_CHAR, emissive=0.44)
+    mp_b.add_box(-0.056, 0.43, 0.260, 0.018, 0.018, 0.014, eye_col, mat=MAT_CHAR)
+    mp_b.add_box(+0.056, 0.43, 0.260, 0.018, 0.018, 0.014, eye_col, mat=MAT_CHAR)
+    mp_b.add_prism_seg((0.0, 0.415, 0.278), (0.0, 0.395, 0.395), 0.028, 0.008, beak_col, mat=MAT_GLOW, emissive=0.52)
+    # Soft pearl breast shadow tuft
+    mp_b.add_octa(0.0, 0.14, 0.02, 0.095, 0.055, 0.130, pearl, mat=MAT_CHAR, emissive=0.28)
+
+    # Gleaming 8-segment 3D golden halo ring centered at origin (animated bob in draw!)
+    mp_h = _MeshPack()
+    gold_halo = hex_rgb("#ffe058")
+    n_h = 8
+    r_h = 0.160
+    ang = np.linspace(0.0, math.tau, n_h, endpoint=False, dtype=F32)
+    pts = [(float(math.cos(a) * r_h), 0.0, float(math.sin(a) * r_h)) for a in ang]
+    for i in range(n_h):
+        mp_h.add_prism_seg(pts[i], pts[(i + 1) % n_h], 0.019, 0.019, gold_halo, mat=MAT_STAR, emissive=0.88)
+
+    # 8-ray delicate golden sunburst star flare behind the dove (single fast mesh, crisp even in wide shots!)
+    mp_r = _MeshPack()
+    ray_v: list[list[float]] = []
+    ray_t: list[list[int]] = []
+    ray_c: list[np.ndarray] = []
+    c_hi = hex_rgb("#ffe678")
+    c_lo = hex_rgb("#f6be3e")
+    for i in range(8):
+        a = i * (math.tau / 8.0) + 0.38
+        r_len = 0.78 if (i % 2 == 0) else 0.58
+        w_base = 0.080 if (i % 2 == 0) else 0.056
+        ca, sa = math.cos(a), math.sin(a)
+        px, py = -sa * w_base, ca * w_base
+        b = len(ray_v)
+        ray_v.append([px, py, 0.0])
+        ray_v.append([-px, -py, 0.0])
+        ray_v.append([ca * r_len, sa * r_len, 0.0])
+        ray_t.append([b, b + 1, b + 2])
+        ray_c.append(c_hi if (i % 2 == 0) else c_lo)
+    mp_r.add_mesh(np.asarray(ray_v, F32), np.asarray(ray_t, I32), np.asarray(ray_c, F32), MAT_STAR, emissive=0.98)
+
+    return mp_b.build(), mp_h.build(), mp_r.build()
+
+
 _DOVE_WING_L = _build_dove_wing_mesh(-1.0)
 _DOVE_WING_R = _build_dove_wing_mesh(+1.0)
 _DOVE_TAIL = _build_dove_tail_mesh()
-_DOVE_HALO_ANG = np.linspace(0.0, math.tau, 11, dtype=F32)
-_DOVE_RAY_ANG = np.linspace(0.0, math.pi, 4, endpoint=False, dtype=F32)  # 4 diameter lines = 8 rays!
+_DOVE_BODY, _DOVE_HALO, _DOVE_SUNBURST = _build_dove_body_and_halo_meshes()
+
+# Precomputed static concatenated index/color/mat/emissive for single-call Dove batch!
+_DOVE_BATCH_META = None
 
 
-def _dove_head_surface(lx, ly, lz, base_col):
-    """Serene gentle dark eyes on the alabaster dove head."""
-    out = base_col.copy()
-    eye_col = hex_rgb("#1c2032")
-    e_l = ((lx + F32(0.56)) / F32(0.18)) ** 2 + ((ly - F32(0.12)) / F32(0.18)) ** 2 + ((lz - F32(0.56)) / F32(0.24)) ** 2
-    e_r = ((lx - F32(0.56)) / F32(0.18)) ** 2 + ((ly - F32(0.12)) / F32(0.18)) ** 2 + ((lz - F32(0.56)) / F32(0.24)) ** 2
-    is_eye = (e_l < F32(1.0)) | (e_r < F32(1.0))
-    if is_eye.any():
-        out[is_eye] = eye_col
-    return out
+def _get_dove_batch_meta():
+    global _DOVE_BATCH_META
+    if _DOVE_BATCH_META is None:
+        wl_v, wl_t, wl_c, wl_m, wl_e = _DOVE_WING_L
+        wr_v, wr_t, wr_c, wr_m, wr_e = _DOVE_WING_R
+        tl_v, tl_t, tl_c, tl_m, tl_e = _DOVE_TAIL
+        bd_v, bd_t, bd_c, bd_m, bd_e = _DOVE_BODY
+        hl_v, hl_t, hl_c, hl_m, hl_e = _DOVE_HALO
+        o1 = len(wl_v)
+        o2 = o1 + len(wr_v)
+        o3 = o2 + len(tl_v)
+        o4 = o3 + len(bd_v)
+        tris = np.concatenate((wl_t, wr_t + I32(o1), tl_t + I32(o2), bd_t + I32(o3), hl_t + I32(o4)), axis=0)
+        cols = np.concatenate((wl_c, wr_c, tl_c, bd_c, hl_c), axis=0)
+        mats = np.concatenate((wl_m, wr_m, tl_m, bd_m, hl_m), axis=0)
+        ems = np.concatenate((wl_e, wr_e, tl_e, bd_e, hl_e), axis=0)
+        _DOVE_BATCH_META = (tris, cols, mats, ems)
+    return _DOVE_BATCH_META
 
 
 def draw_holy_spirit_dove_3d(
@@ -558,6 +722,7 @@ def draw_holy_spirit_dove_3d(
     energy: float = 0.5,
     light_dir=(0.3, 0.85, 0.4),
     point_lights=None,
+    splat_collector: list | None = None,
 ) -> None:
     """Radiant sculpted alabaster-white 3D Holy Spirit Dove crowning the Christmas tree."""
     sc = float(scale)
@@ -568,118 +733,74 @@ def draw_holy_spirit_dove_3d(
     ldir, pls = _prep_lights(light_dir, point_lights)
 
     en = float(max(0.0, min(1.5, energy)))
-    hover = 0.020 * math.sin(t * 2.1)
-    flap = 0.085 * math.sin(t * 2.2) + 0.035 * en * math.sin(t * 4.4)
-    aura_pulse = 0.88 + 0.12 * math.sin(t * 3.0) + 0.16 * en
+    hover = 0.022 * math.sin(t * 2.1)
+    flap = 0.105 * math.sin(t * 2.3) + 0.038 * en * math.sin(t * 4.6)
+    aura_pulse = 0.92 + 0.12 * math.sin(t * 3.0) + 0.16 * en
 
     dove_base = origin + F32(sc) * (R @ v3(0.0, hover, 0.0))
-    aura_center = _xform_pt(dove_base, R, sc, (0.0, 0.28, -0.14))
+    aura_center = _xform_pt(dove_base, R, sc, (0.0, 0.29, -0.14))
 
-    # 1. Warm golden sunburst aura behind the dove (contrasts warmly behind pure alabaster feathers!)
-    st = fb.get_stamper()
-    sx, sy, sd, ok = cam.project(aura_center)
-    if bool(ok):
-        st.soft_splat(
-            fb, sx, sy, sd + F32(0.16),
-            np.clip(cam.pixel_radius(0.92 * sc, sd), F32(2.4), F32(7.8)),
-            hex_rgb("#f0a628") * F32(0.24 * aura_pulse),
-            additive=True, mat_id=MAT_GLOW, depth_test=True,
+    # 1. Warm golden sunburst aura behind the dove (optionally batched into parent tree splat!)
+    if splat_collector is not None:
+        splat_collector.append(
+            (aura_center.reshape(1, 3), np.array([1.08 * sc], F32), (_COL_GOLD_SUN * F32(0.32 * aura_pulse)).reshape(1, 3), F32(0.16), F32(2.6), F32(8.8))
         )
+    else:
+        st = fb.get_stamper()
+        sx, sy, sd, ok = cam.project(aura_center)
+        if bool(ok):
+            st.soft_splat(
+                fb, sx, sy, sd + F32(0.16),
+                np.clip(cam.pixel_radius(1.08 * sc, sd), F32(2.6), F32(8.8)),
+                _COL_GOLD_SUN * F32(0.32 * aura_pulse),
+                additive=True, mat_id=MAT_GLOW, depth_test=True,
+            )
 
-    # 4 crossing golden sunburst diameter rays (= 8 crisp golden rays, half the draw overhead!)
-    n_rays = len(_DOVE_RAY_ANG)
-    r_p0 = np.empty((n_rays, 3), F32)
-    r_p1 = np.empty((n_rays, 3), F32)
-    r_col = np.empty((n_rays, 3), F32)
-    rot_ray = t * 0.18 + 0.38
-    for i in range(n_rays):
-        ang = float(_DOVE_RAY_ANG[i]) + rot_ray
-        r_len = (0.64 if (i % 2 == 0) else 0.50) * (0.95 + 0.08 * math.sin(t * 3.2 + i))
-        ca, sa = math.cos(ang), math.sin(ang)
-        r_p0[i] = _xform_pt(dove_base, R, sc, (-ca * r_len, 0.28 - sa * r_len, -0.14))
-        r_p1[i] = _xform_pt(dove_base, R, sc, (+ca * r_len, 0.28 + sa * r_len, -0.14))
-        r_col[i] = hex_rgb("#f8c848") * F32((0.40 if (i % 2 == 0) else 0.28) * aura_pulse)
-    draw_line_3d(fb, cam, r_p0, r_p1, r_col, width_px=0.95, mat_id=MAT_STAR, additive=True, alpha=0.78, glow=0.45)
+    # Rotating 8-ray golden sunburst flare mesh behind the alabaster dove (1 fast translucent call!)
+    sb_v, sb_t, sb_c, sb_m, sb_e = _DOVE_SUNBURST
+    ray_sc = sc * (0.96 + 0.07 * math.sin(t * 3.0))
+    R_sb = (R @ _rot_z(t * 0.22)).astype(F32)
+    sb_w = _xform_verts(sb_v, aura_center, R_sb, ray_sc)
+    rasterize_triangles(
+        fb, cam, sb_w, sb_t, sb_c * F32(0.64 * aura_pulse), mat_ids=sb_m,
+        light_dir=ldir, cull_back=False, emissive=sb_e * F32(0.66 * aura_pulse),
+        alpha=0.64,
+    )
 
-    # 2. Broad outstretched fluttering alabaster wings + fanned tail (1 batched call!)
-    wl_v, wl_t, wl_c, wl_m, wl_e = _DOVE_WING_L
-    wr_v, wr_t, wr_c, wr_m, wr_e = _DOVE_WING_R
-    tl_v, tl_t, tl_c, tl_m, tl_e = _DOVE_TAIL
+    # 2. Single ultra-fast batched draw of outstretched wings, fanned tail, body, head, beak & golden halo!
+    wl_v = _DOVE_WING_L[0]
+    wr_v = _DOVE_WING_R[0]
+    tl_v = _DOVE_TAIL[0]
+    bd_v = _DOVE_BODY[0]
+    hl_v = _DOVE_HALO[0]
+    all_t, all_c, all_m, all_e = _get_dove_batch_meta()
 
     sh_l = _xform_pt(dove_base, R, sc, (-0.07, 0.23, 0.02))
     sh_r = _xform_pt(dove_base, R, sc, (+0.07, 0.23, 0.02))
     R_wl = (R @ _rot_z(-flap) @ _rot_y(-0.10)).astype(F32)
     R_wr = (R @ _rot_z(+flap) @ _rot_y(+0.10)).astype(F32)
-    R_tl = (R @ _rot_x(0.05 * math.sin(t * 2.2 - 0.5))).astype(F32)
+    R_tl = (R @ _rot_x(0.06 * math.sin(t * 2.3 - 0.5))).astype(F32)
+    halo_y = 0.585 + 0.016 * math.sin(t * 2.8)
+    halo_c = _xform_pt(dove_base, R, sc, (0.0, halo_y, 0.19))
+    R_halo = (R @ _rot_x(-0.22)).astype(F32)
 
-    vw_l = _xform_verts(wl_v, sh_l, R_wl, sc)
-    vw_r = _xform_verts(wr_v, sh_r, R_wr, sc)
-    vw_t = _xform_verts(tl_v, dove_base, R_tl, sc)
-
-    n_vl, n_vr = len(vw_l), len(vw_r)
-    all_v = np.concatenate((vw_l, vw_r, vw_t), axis=0)
-    all_t = np.concatenate((wl_t, wr_t + I32(n_vl), tl_t + I32(n_vl + n_vr)), axis=0)
-    all_c = np.concatenate((wl_c, wr_c, tl_c), axis=0)
-    all_m = np.concatenate((wl_m, wr_m, tl_m), axis=0)
-    all_e = np.concatenate((wl_e, wr_e, tl_e), axis=0)
+    all_v = np.concatenate(
+        (
+            _xform_verts(wl_v, sh_l, R_wl, sc),
+            _xform_verts(wr_v, sh_r, R_wr, sc),
+            _xform_verts(tl_v, dove_base, R_tl, sc),
+            _xform_verts(bd_v, dove_base, R, sc),
+            _xform_verts(hl_v, halo_c, R_halo, sc),
+        ),
+        axis=0,
+    )
 
     rasterize_triangles(
         fb, cam, all_v, all_t, all_c, mat_ids=all_m,
         light_dir=ldir, light_col=(1.0, 0.97, 0.90),
-        amb_sky=(0.48, 0.50, 0.58), amb_gnd=(0.30, 0.28, 0.26),
-        point_lights=pls, cull_back=False, emissive=all_e,
-        spec_strength=0.22, spec_power=22.0,
-    )
-
-    # 3. Graceful arched alabaster body, upturned neck, serene head & tiny golden beak
-    white = hex_rgb("#fdfcf8")
-    gold_rim = hex_rgb("#ffd668")
-    body_c = _xform_pt(dove_base, R, sc, (0.0, 0.20, 0.03))
-    R_body = (R @ _rot_x(-0.34)).astype(F32)
-    draw_ellipsoid_3d(
-        fb, cam, body_c, (0.125 * sc, 0.115 * sc, 0.185 * sc), white,
-        rot=R_body, mat_id=MAT_CHAR, light_dir=ldir,
-        amb_sky=(0.48, 0.50, 0.58), amb_gnd=(0.30, 0.28, 0.26),
-        point_lights=pls, spec=0.24, emissive=0.38,
-        rim_color=gold_rim, rim_strength=0.36,
-    )
-    neck_a = _xform_pt(dove_base, R, sc, (0.0, 0.24, 0.11))
-    neck_b = _xform_pt(dove_base, R, sc, (0.0, 0.37, 0.18))
-    draw_capsule_3d(
-        fb, cam, neck_a, neck_b, 0.080 * sc, white, r1=0.062 * sc,
-        mat_id=MAT_CHAR, light_dir=ldir,
-        amb_sky=(0.48, 0.50, 0.58), amb_gnd=(0.30, 0.28, 0.26),
-        point_lights=pls, spec=0.20, emissive=0.38,
-    )
-    head_c = _xform_pt(dove_base, R, sc, (0.0, 0.42, 0.20))
-    draw_ellipsoid_3d(
-        fb, cam, head_c, (0.088 * sc, 0.084 * sc, 0.096 * sc), white,
-        rot=R, mat_id=MAT_CHAR, light_dir=ldir,
         amb_sky=(0.50, 0.52, 0.60), amb_gnd=(0.30, 0.28, 0.26),
-        point_lights=pls, spec=0.22, emissive=0.38,
-        surface_fn=_dove_head_surface, rim_color=gold_rim, rim_strength=0.35,
-    )
-    beak_a = _xform_pt(dove_base, R, sc, (0.0, 0.415, 0.275))
-    beak_b = _xform_pt(dove_base, R, sc, (0.0, 0.395, 0.380))
-    draw_capsule_3d(
-        fb, cam, beak_a, beak_b, 0.028 * sc, hex_rgb("#ffba32"), r1=0.008 * sc,
-        mat_id=MAT_GLOW, light_dir=ldir, point_lights=pls, spec=0.40, emissive=0.40,
-    )
-
-    # 4. Delicate floating golden halo ring above the dove's head (10 crisp segments!)
-    halo_y = 0.58 + 0.014 * math.sin(t * 2.8)
-    halo_r = 0.155
-    R_halo = (R @ _rot_x(-0.20)).astype(F32)
-    halo_c = _xform_pt(dove_base, R, sc, (0.0, halo_y, 0.19))
-    n_h = len(_DOVE_HALO_ANG) - 1
-    h_pts = np.stack(
-        (np.cos(_DOVE_HALO_ANG) * F32(halo_r), np.zeros(n_h + 1, F32), np.sin(_DOVE_HALO_ANG) * F32(halo_r)),
-        axis=-1,
-    )
-    h_w = _xform_verts(h_pts, halo_c, R_halo, sc)
-    draw_line_3d(
-        fb, cam, h_w[:-1], h_w[1:], hex_rgb("#ffd84e"),
-        width_px=1.35, mat_id=MAT_STAR, additive=False, alpha=0.96, glow=0.48,
+        point_lights=pls, cull_back=False, emissive=all_e,
+        spec_strength=0.26, spec_power=24.0,
     )
 
 
@@ -806,12 +927,18 @@ def _add_baked_garland_ribbon(mp: _MeshPack, pts: np.ndarray, col: np.ndarray, h
     tris: list[list[int]] = []
     cols: list[np.ndarray] = []
     for i in range(n - 1):
+        # Skip segments deeply occluded on the rear (-Z) side of the tree
+        mid_z = 0.5 * (float(pts[i][2]) + float(pts[i + 1][2]))
+        mid_r = max(math.hypot(0.5 * (float(pts[i][0]) + float(pts[i + 1][0])), mid_z), 1e-4)
+        if mid_z / mid_r < -0.42:
+            continue
         a, b = i * 2, (i + 1) * 2
         # Outward facing double-sided shimmer ribbon
         tris.extend(([a, b, b + 1], [a, b + 1, a + 1]))
         sh = F32(0.92 + 0.16 * (i & 1))
         cols.extend((col * sh, col * sh * F32(0.90)))
-    mp.add_mesh(np.asarray(verts, F32), np.asarray(tris, I32), np.asarray(cols, F32), MAT_METAL, emissive=0.38)
+    if tris:
+        mp.add_mesh(np.asarray(verts, F32), np.asarray(tris, I32), np.asarray(cols, F32), MAT_METAL, emissive=0.38)
 
 
 def _get_tree_template(variant: str) -> dict:
@@ -907,7 +1034,7 @@ def _get_tree_template(variant: str) -> dict:
         g_pts[i] = [math.cos(ang) * gr, gy, math.sin(ang) * gr]
     _add_baked_garland_ribbon(mp, g_pts, garland_col, half_h=0.042)
 
-    # 5. 44 Glossy Multicolored 3D Glass Ornament Baubles + Specular Glints
+    # 5. Glossy Multicolored 3D Glass Ornament Baubles + Specular Glints (front/side hemisphere!)
     bauble_pal = (
         hex_rgb("#ec2038"),  # crimson
         hex_rgb("#ffc836"),  # gold
@@ -930,16 +1057,21 @@ def _get_tree_template(variant: str) -> dict:
         bx, bz = math.cos(ang) * br, math.sin(ang) * br
         rad = float(0.102 + 0.024 * (1.0 - u) + rng.uniform(-0.008, 0.010))
         bcol = bauble_pal[bi % len(bauble_pal)]
-        mp.add_octa(bx, by, bz, rad, rad * 1.05, rad, bcol, mat=MAT_METAL, emissive=0.26, yaw=ang)
+        # Skip baking baubles deeply occluded on the rear (-Z) side of the pine cone (never seen by camera!)
+        if math.sin(ang) < -0.35:
+            continue
+        mp.add_octa(bx, by, bz, rad, rad * 1.05, rad, bcol, mat=MAT_METAL, emissive=0.28, yaw=ang)
         bauble_glints.append([bx + math.cos(ang) * rad * 0.55, by + rad * 0.35, bz + math.sin(ang) * rad * 0.55])
         bauble_glint_cols.append(bcol * F32(0.45) + hex_rgb("#ffffff") * F32(0.55))
 
-    # 6. 8 Hanging Striped Candy Canes & 8 Small Golden Star Ornaments
+    # 6. Hanging Striped Candy Canes & Small Golden Star Ornaments (visible front/side hemisphere!)
     candy_r = hex_rgb("#ec2438")
     candy_w = hex_rgb("#fff8f4")
     for ci in range(8):
         cy = 1.25 + ci * 0.38
         ang = ci * 2.15 + 1.10
+        if math.sin(ang) < -0.28:
+            ang = math.pi - ang  # wrap to lush visible front hemisphere!
         cr = _tree_surface_r(cy) + 0.075
         cx, cz = math.cos(ang) * cr, math.sin(ang) * cr
         out_x, out_z = math.cos(ang), math.sin(ang)
@@ -956,14 +1088,16 @@ def _get_tree_template(variant: str) -> dict:
     for si in range(8):
         sy = 1.48 + si * 0.39
         ang = si * 2.55 + 0.25
+        if math.sin(ang) < -0.28:
+            ang = math.pi - ang
         sr = _tree_surface_r(sy) + 0.080
         mp.add_star_3d(
             math.cos(ang) * sr, sy, math.sin(ang) * sr,
-            r_outer=0.120, r_inner=0.048, depth=0.028,
-            color=star_gold, n_pts=4, mat=MAT_STAR, emissive=0.55, yaw=-ang + math.pi * 0.5,
+            r_outer=0.122, r_inner=0.050, depth=0.028,
+            color=star_gold, n_pts=4, mat=MAT_STAR, emissive=0.58, yaw=-ang + math.pi * 0.5,
         )
 
-    # 7. Festive Ring of 11 Varied Wrapped Presents Nested Under the Lower Branches!
+    # 7. Festive Ring of Varied Wrapped Presents Nested Under the Front/Side Lower Branches!
     gift_specs = (
         (0.18, 1.24, 0.44, 0.34, 0.40, "#d92638", "#ffd44c"),
         (0.76, 1.32, 0.38, 0.30, 0.36, "#2874e8", "#f6f8ff"),
@@ -971,10 +1105,6 @@ def _get_tree_template(variant: str) -> dict:
         (1.86, 1.36, 0.36, 0.28, 0.34, "#ff6ea8", "#fff6d8"),
         (2.42, 1.24, 0.44, 0.34, 0.38, "#9654f0", "#5eeeff"),
         (2.98, 1.30, 0.42, 0.32, 0.38, "#f0942e", "#e8283c"),
-        (3.56, 1.22, 0.46, 0.36, 0.40, "#24b8b8", "#ffe060"),
-        (4.12, 1.34, 0.38, 0.30, 0.36, "#e8344c", "#50e888"),
-        (4.68, 1.20, 0.44, 0.34, 0.42, "#f0c83c", "#d8263c"),
-        (5.22, 1.32, 0.40, 0.30, 0.36, "#3688f4", "#ff84c0"),
         (5.76, 1.16, 0.36, 0.28, 0.34, "#e8edf8", "#e82c40"),
     )
     for gi, (ga, gr, gsx, gsy, gsz, bhex, rhex) in enumerate(gift_specs):
@@ -1000,14 +1130,29 @@ def _get_tree_template(variant: str) -> dict:
         bulb_ph[i] = float(rng.uniform(0.0, math.tau))
         bulb_frq[i] = float(rng.uniform(2.0, 3.8))
 
+    mesh = mp.build()
+    mv, mt, mc, mm, me = mesh
+    mn = _compute_tri_normals(mv, mt)
+    mesh_front = _cull_front_mesh(mv, mt, mc, mm, me, mn, nz_min=-0.56, ny_min=-0.92)
+
+    g_arr = np.asarray(bauble_glints, F32)
+    g_xz = g_arr[:, [0, 2]]
+    g_xz = g_xz / np.maximum(np.linalg.norm(g_xz, axis=-1, keepdims=True), F32(1e-4))
+    b_xz = bulb_pts[:, [0, 2]]
+    b_xz = b_xz / np.maximum(np.linalg.norm(b_xz, axis=-1, keepdims=True), F32(1e-4))
+
     data = {
-        "mesh": mp.build(),
+        "mesh": (mv, mt, mc, mm, me, mn),
+        "mesh_front": mesh_front,
         "bulb_pts": bulb_pts,
+        "bulb_xz": b_xz,
         "bulb_cols": bulb_cols,
         "bulb_ph": bulb_ph,
         "bulb_frq": bulb_frq,
-        "glint_pts": np.asarray(bauble_glints, F32),
+        "glint_pts": g_arr,
+        "glint_xz": g_xz,
         "glint_cols": np.asarray(bauble_glint_cols, F32),
+        "world_cache": {},
     }
     _TREE_CACHE[key] = data
     return data
@@ -1016,15 +1161,14 @@ def _get_tree_template(variant: str) -> dict:
 def _sway_bauble_surface(lx, ly, lz, base_col):
     """Crimson-and-gold striped glossy bauble pattern for Chonk's paw-batting ornament."""
     out = base_col.copy()
-    gold = hex_rgb("#ffe060")
     band = np.abs(ly) < F32(0.18)
     zigzag = np.abs(ly - F32(0.32) * np.sin(np.arctan2(lx, lz) * F32(6.0))) < F32(0.11)
     m = band | zigzag
     if m.any():
-        out[m] = gold
+        out[m] = _COL_GOLD_STRIPE
     cap = ly > F32(0.80)
     if cap.any():
-        out[cap] = hex_rgb("#f5c238")
+        out[cap] = _COL_GOLD_CAP
     return out
 
 
@@ -1040,6 +1184,9 @@ def draw_christmas_tree_3d(
     light_dir=(0.3, 0.85, 0.4),
     point_lights=None,
     sway_bauble: float = 0.0,
+    include_static: bool = True,
+    include_dynamic: bool = True,
+    front_cull: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Huge sculpted 8-tier Christmas tree with tinsel, baubles, gifts & Holy Spirit Dove topper.
 
@@ -1050,18 +1197,40 @@ def draw_christmas_tree_3d(
     ldir, pls = _prep_lights(light_dir, point_lights)
     tmpl = _get_tree_template(variant)
 
-    # 1. Single ultra-fast batched draw of skirt, trunk, 8 fluted pine tiers, 3D tinsel, 44 baubles, canes, stars & 11 gifts!
-    mv, mt, mc, mm, me = tmpl["mesh"]
-    vw = _xform_verts(mv, origin, None, sc)
-    rasterize_triangles(
-        fb, cam, vw, mt, mc, mat_ids=mm,
-        light_dir=ldir, light_col=(0.98, 0.93, 0.84),
-        amb_sky=(0.28, 0.32, 0.40), amb_gnd=(0.16, 0.13, 0.11),
-        point_lights=pls, cull_back=True, emissive=me,
-        spec_strength=0.34, spec_power=28.0,
-    )
+    # Cache world-transformed static tree vertices, bulb positions & glint positions!
+    wcache = tmpl["world_cache"]
+    wkey = (bool(front_cull),) + _pos_key(origin, 0.0, sc)
+    wdata = wcache.get(wkey)
+    mv, mt, mc, mm, me, mn = tmpl["mesh_front"] if front_cull else tmpl["mesh"]
+    if wdata is None:
+        if len(wcache) >= 8:
+            wcache.clear()
+        vw = _xform_verts(mv, origin, None, sc)
+        gl_w = _xform_verts(tmpl["glint_pts"], origin, None, sc)
+        b_w = _xform_verts(tmpl["bulb_pts"], origin, None, sc)
+        core_w = np.stack(
+            (
+                origin + v3(0.0, 1.55 * sc, 0.45 * sc),
+                origin + v3(0.0, 2.75 * sc, 0.35 * sc),
+                origin + v3(0.0, 3.85 * sc, 0.22 * sc),
+            ),
+            axis=0,
+        ).astype(F32)
+        wdata = (vw, gl_w, b_w, core_w)
+        wcache[wkey] = wdata
+    else:
+        vw, gl_w, b_w, core_w = wdata
 
-    # 2. Prominent low front-right dangling shiny crimson-and-gold bauble (for Chonk to paw-bat!)
+    # 1. Single ultra-fast batched draw of skirt, trunk, 8 fluted pine tiers, 3D tinsel, baubles, canes, stars & gifts!
+    if include_static:
+        rasterize_triangles(
+            fb, cam, vw, mt, mc, normals=mn, mat_ids=mm,
+            light_dir=ldir, light_col=(0.98, 0.93, 0.84),
+            amb_sky=(0.28, 0.32, 0.40), amb_gnd=(0.16, 0.13, 0.11),
+            point_lights=pls, cull_back=True, emissive=me,
+            spec_strength=0.34, spec_power=28.0,
+        )
+
     sw = float(max(-1.05, min(1.05, sway_bauble)))
     anchor_w = origin + v3(1.02 * sc, 1.46 * sc, 1.30 * sc)
     cord_len = 0.30 * sc
@@ -1073,72 +1242,118 @@ def draw_christmas_tree_3d(
             math.sin(sw * 0.6) * 0.35 * cord_len,
         )
     ).astype(F32)
-    draw_line_3d(fb, cam, anchor_w, bauble_world_pos, hex_rgb("#ffd658"), width_px=0.95, mat_id=MAT_METAL)
+    dove_world_pos = (origin + v3(0.0, 4.98 * sc, 0.0)).astype(F32)
+
+    if not include_dynamic:
+        return dove_world_pos, bauble_world_pos
+
+    # 2. Prominent low front-right dangling shiny crimson-and-gold bauble (for Chonk to paw-bat!)
+    draw_line_3d(fb, cam, anchor_w, bauble_world_pos, _COL_GOLD_CORD, width_px=0.95, mat_id=MAT_METAL)
     draw_ellipsoid_3d(
-        fb, cam, bauble_world_pos, 0.145 * sc, hex_rgb("#e81c36"),
+        fb, cam, bauble_world_pos, 0.150 * sc, _COL_CRIMSON_BAUBLE,
         rot=_rot_z(sw * 0.85), mat_id=MAT_METAL, light_dir=ldir,
-        point_lights=pls, spec=0.88, spec_power=38.0, emissive=0.28,
-        surface_fn=_sway_bauble_surface, rim_color=hex_rgb("#ffe278"), rim_strength=0.35,
+        point_lights=pls, spec=0.88, spec_power=38.0, emissive=0.32,
+        surface_fn=_sway_bauble_surface, rim_color=_COL_GOLD_GLINT, rim_strength=0.38,
     )
 
-    # 3. Batched bauble specular highlights + 64 twinkling multicolored fairy-light bulbs!
+    # 3. Single Batched soft_splat: Bauble Glints + Inner Tree Glow + Twinkling Bulbs + Bauble Spark + Dove Aura!
     st = fb.get_stamper()
     bt = float(max(0.0, min(1.5, beat)))
     en = float(max(0.0, min(1.5, energy)))
 
-    gl_w = _xform_verts(tmpl["glint_pts"], origin, None, sc)
-    gx, gy, gd, gok = cam.project(gl_w)
-    if gok.any():
-        gi = np.flatnonzero(gok)
-        st.soft_splat(
-            fb, gx[gi], gy[gi], gd[gi] - F32(0.08),
-            np.clip(cam.pixel_radius(0.045 * sc, gd[gi]), F32(0.45), F32(1.05)),
-            tmpl["glint_cols"][gi] * F32(0.68 + 0.22 * bt),
-            additive=True, mat_id=MAT_GLOW, depth_test=True,
-        )
-
-    b_w = _xform_verts(tmpl["bulb_pts"], origin, None, sc)
-    bx, by, bd, bok = cam.project(b_w)
-    if bok.any():
-        bi = np.flatnonzero(bok)
-        tw = F32(0.46) + F32(0.54) * np.sin(F32(t) * tmpl["bulb_frq"][bi] + tmpl["bulb_ph"][bi])
-        tw = np.clip(tw * F32(0.82 + 0.28 * bt + 0.20 * en), F32(0.20), F32(1.40))
-        bcols = tmpl["bulb_cols"][bi] * tw[:, None]
-        st.soft_splat(
-            fb, bx[bi], by[bi], bd[bi] - F32(0.06),
-            np.clip(cam.pixel_radius(0.155 * sc, bd[bi]), F32(1.0), F32(2.9)),
-            bcols * F32(0.42), additive=True, mat_id=MAT_GLOW, depth_test=True,
-        )
-        st.soft_splat(
-            fb, bx[bi], by[bi], bd[bi] - F32(0.10),
-            np.clip(cam.pixel_radius(0.058 * sc, bd[bi]), F32(0.55), F32(1.30)),
-            (bcols * F32(0.75) + F32(0.30)), additive=True, mat_id=MAT_GLOW, depth_test=True,
-        )
-
-    if abs(sw) > 0.08:
-        sx, sy, sd, sok = cam.project(bauble_world_pos + v3(0.0, 0.06 * sc, 0.08 * sc))
-        if bool(sok):
-            st.soft_splat(
-                fb, sx, sy, sd - F32(0.08),
-                np.clip(cam.pixel_radius(0.16 * sc, sd), F32(0.9), F32(2.4)),
-                hex_rgb("#ffe888") * F32(min(1.0, abs(sw) * 1.3)),
-                additive=True, mat_id=MAT_STAR, depth_test=True,
-            )
-
     # 4. Radiant Holy Spirit Dove crowning the peak of the Christmas tree (~5.56u top)!
-    dove_world_pos = (origin + v3(0.0, 4.98 * sc, 0.0)).astype(F32)
+    dove_splats: list = []
     draw_holy_spirit_dove_3d(
-        fb, cam, dove_world_pos, yaw=0.0, scale=sc * 1.05,
-        t=t, energy=en, light_dir=ldir, point_lights=pls,
+        fb, cam, dove_world_pos, yaw=0.0, scale=sc * 1.06,
+        t=t, energy=en, light_dir=ldir, point_lights=pls, splat_collector=dove_splats,
     )
+
+    vx = float(cam.pos[0] - origin[0])
+    vz = float(cam.pos[2] - origin[2])
+    vn = max(math.hypot(vx, vz), 1e-4)
+    cvx, cvz = F32(vx / vn), F32(vz / vn)
+
+    s_pts_l: list[np.ndarray] = []
+    s_rad_l: list[np.ndarray] = []
+    s_col_l: list[np.ndarray] = []
+    s_dz_l: list[np.ndarray] = []
+    s_rlo_l: list[np.ndarray] = []
+    s_rhi_l: list[np.ndarray] = []
+
+    if dove_splats:
+        dp, dr, dc, ddz, rlo, rhi = dove_splats[0]
+        s_pts_l.append(dp)
+        s_rad_l.append(dr)
+        s_col_l.append(dc)
+        s_dz_l.append(np.array([ddz], F32))
+        s_rlo_l.append(np.array([rlo], F32))
+        s_rhi_l.append(np.array([rhi], F32))
+
+    # Warm inner golden holiday glow breathing softly through the pine boughs!
+    s_pts_l.append(core_w)
+    s_rad_l.append(np.array([1.25 * sc, 0.96 * sc, 0.68 * sc], F32))
+    s_col_l.append(np.broadcast_to((_COL_TREE_WARM_GLOW * F32(0.13 + 0.05 * bt + 0.04 * en)).reshape(1, 3), (3, 3)))
+    s_dz_l.append(np.full(3, F32(-0.18), F32))
+    s_rlo_l.append(np.full(3, F32(2.2), F32))
+    s_rhi_l.append(np.full(3, F32(8.5), F32))
+
+    g_front = (tmpl["glint_xz"][:, 0] * cvx + tmpl["glint_xz"][:, 1] * cvz) > F32(-0.18)
+    g_sel = np.flatnonzero(g_front)
+    if len(g_sel) > 0:
+        ng = len(g_sel)
+        s_pts_l.append(gl_w[g_sel])
+        s_rad_l.append(np.full(ng, F32(0.048 * sc), F32))
+        s_col_l.append(tmpl["glint_cols"][g_sel] * F32(0.72 + 0.24 * bt))
+        s_dz_l.append(np.full(ng, F32(-0.08), F32))
+        s_rlo_l.append(np.full(ng, F32(0.45), F32))
+        s_rhi_l.append(np.full(ng, F32(1.05), F32))
+
+    b_front = (tmpl["bulb_xz"][:, 0] * cvx + tmpl["bulb_xz"][:, 1] * cvz) > F32(-0.18)
+    b_sel = np.flatnonzero(b_front)
+    if len(b_sel) > 0:
+        nb = len(b_sel)
+        t32 = F32(t)
+        tw1 = np.sin(t32 * tmpl["bulb_frq"][b_sel] + tmpl["bulb_ph"][b_sel])
+        tw2 = np.cos(t32 * F32(1.7) + tmpl["bulb_ph"][b_sel] * F32(1.9))
+        tw = np.clip((F32(0.48) + F32(0.38) * tw1 + F32(0.18) * tw2) * F32(0.88 + 0.30 * bt + 0.22 * en), F32(0.24), F32(1.48))
+        bcols = tmpl["bulb_cols"][b_sel] * tw[:, None]
+        bw_sel = b_w[b_sel]
+        # Halo + core merged into ONE single batched projection + soft_splat!
+        s_pts_l.extend((bw_sel, bw_sel))
+        s_rad_l.extend((np.full(nb, F32(0.170 * sc), F32), np.full(nb, F32(0.060 * sc), F32)))
+        s_col_l.extend((bcols * F32(0.46), bcols * F32(0.78) + F32(0.32)))
+        s_dz_l.extend((np.full(nb, F32(-0.06), F32), np.full(nb, F32(-0.10), F32)))
+        s_rlo_l.extend((np.full(nb, F32(1.10), F32), np.full(nb, F32(0.55), F32)))
+        s_rhi_l.extend((np.full(nb, F32(3.10), F32), np.full(nb, F32(1.30), F32)))
+
+    if abs(sw) > 0.06:
+        s_pts_l.append((bauble_world_pos + v3(0.0, 0.06 * sc, 0.08 * sc)).reshape(1, 3))
+        s_rad_l.append(np.array([0.18 * sc], F32))
+        s_col_l.append((_COL_GOLD_GLINT * F32(min(1.1, abs(sw) * 1.4))).reshape(1, 3))
+        s_dz_l.append(np.array([-0.08], F32))
+        s_rlo_l.append(np.array([0.95], F32))
+        s_rhi_l.append(np.array([2.60], F32))
+
+    all_pts = np.concatenate(s_pts_l, axis=0)
+    sx, sy, sd, ok = cam.project(all_pts)
+    if ok.any():
+        vi = np.flatnonzero(ok)
+        all_rad = np.concatenate(s_rad_l, axis=0)[vi]
+        all_col = np.concatenate(s_col_l, axis=0)[vi]
+        all_dz = np.concatenate(s_dz_l, axis=0)[vi]
+        all_rlo = np.concatenate(s_rlo_l, axis=0)[vi]
+        all_rhi = np.concatenate(s_rhi_l, axis=0)[vi]
+        rpx = np.clip(cam.pixel_radius(all_rad, sd[vi]), all_rlo, all_rhi)
+        st.soft_splat(fb, sx[vi], sy[vi], sd[vi] + all_dz, rpx, all_col, additive=True, mat_id=MAT_GLOW, depth_test=True)
+
     return dove_world_pos, bauble_world_pos
 
 
 # -----------------------------------------------------------------------------
 # 3. Loving 3D Nativity Set / Crèche (~2.6w x 2.0h at scale=1.0)
 # -----------------------------------------------------------------------------
-def _build_nativity_static_mesh():
-    """Pre-cache table, stable, manger, Mary, Joseph, 2 lambs, donkey, Magi & Star in 1 mesh!"""
+def _build_nativity_static_mesh(snow_dusted: bool = False):
+    """Pre-cache table, stable, manger, Mary, Joseph, Baby Jesus, 2 lambs, donkey, Magi & Star in 1 mesh!"""
     mp = _MeshPack()
 
     wood_dark = hex_rgb("#482a16")
@@ -1156,7 +1371,7 @@ def _build_nativity_static_mesh():
                face_tint=(1.0, 0.85, 1.18, 0.6, 0.94, 0.94))
     mp.add_box(0.0, 0.49, 0.0, 1.20, 0.032, 0.58, wood_dark, mat=MAT_WOOD)
     mp.add_box(0.0, 0.608, 0.02, 1.24, 0.008, 0.60, runner_red, mat=MAT_TERRAIN)
-    mp.add_box(0.0, 0.614, 0.58, 1.24, 0.008, 0.035, runner_gold, mat=MAT_METAL, emissive=0.10)
+    mp.add_box(0.0, 0.614, 0.58, 1.24, 0.008, 0.035, runner_gold, mat=MAT_METAL, emissive=0.12)
     for lx in (-1.12, 1.12):
         for lz in (-0.50, 0.50):
             mp.add_box(lx, 0.26, lz, 0.065, 0.26, 0.065, wood_dark, mat=MAT_WOOD)
@@ -1180,7 +1395,7 @@ def _build_nativity_static_mesh():
     mp.add_box(0.0, 1.66, -0.45, 0.62, 0.10, 0.030, wood_mid, mat=MAT_WOOD)
     mp.add_box(0.0, 1.82, -0.45, 0.30, 0.08, 0.028, wood_mid, mat=MAT_WOOD)
 
-    # Rustic pitched shingled gable roof
+    # Rustic pitched shingled gable roof (+ optional sparkling winter snow blanket in courtyard!)
     mp.add_box(-0.62, 1.72, 0.00, 0.72, 0.048, 0.62, wood_roof, roll=0.39, mat=MAT_WOOD,
                face_tint=(1.0, 0.88, 1.18, 0.68, 0.94, 0.94))
     mp.add_box(+0.62, 1.72, 0.00, 0.72, 0.048, 0.62, wood_roof, roll=-0.39, mat=MAT_WOOD,
@@ -1189,20 +1404,32 @@ def _build_nativity_static_mesh():
         mp.add_box(-sx_off, 1.76 + sy_off, 0.00, 0.22, 0.026, 0.635, wood_roof_hi, roll=0.39, mat=MAT_WOOD)
         mp.add_box(+sx_off, 1.76 + sy_off, 0.00, 0.22, 0.026, 0.635, wood_roof_hi, roll=-0.39, mat=MAT_WOOD)
     mp.add_box(0.0, 1.98, 0.00, 0.075, 0.062, 0.65, wood_warm, mat=MAT_WOOD)
+    if snow_dusted:
+        snow_c = hex_rgb("#edf5ff")
+        mp.add_box(-0.60, 1.78, 0.00, 0.70, 0.032, 0.63, snow_c, roll=0.39, mat=MAT_SNOW, emissive=0.14)
+        mp.add_box(+0.60, 1.78, 0.00, 0.70, 0.032, 0.63, snow_c, roll=-0.39, mat=MAT_SNOW, emissive=0.14)
+        mp.add_box(0.0, 2.04, 0.00, 0.095, 0.038, 0.66, snow_c, mat=MAT_SNOW, emissive=0.16)
+
+    # Tiny cozy hanging stable brass lantern under the gable peak
+    mp.add_box(0.0, 1.70, 0.36, 0.045, 0.070, 0.045, hex_rgb("#ffe07c"), mat=MAT_GLOW, emissive=1.15)
+    mp.add_box(0.0, 1.78, 0.36, 0.060, 0.016, 0.060, hex_rgb("#c8983c"), mat=MAT_METAL)
 
     # 4. Gleaming Radiant Star of Bethlehem Hovering Above Roof Peak!
-    mp.add_star_3d(0.0, 2.24, 0.08, r_outer=0.25, r_inner=0.070, depth=0.046,
-                   color=hex_rgb("#fff096"), n_pts=4, mat=MAT_STAR, emissive=0.88)
+    mp.add_star_3d(0.0, 2.24, 0.08, r_outer=0.26, r_inner=0.072, depth=0.046,
+                   color=hex_rgb("#fff096"), n_pts=4, mat=MAT_STAR, emissive=0.92)
 
-    # 5. Sculpted Dark-Walnut X-Leg Manger + Warm Golden Hay Bed (center: x=0, y=0.64..0.88, z=0.10)
+    # 5. Sculpted Dark-Walnut X-Leg Manger + Warm Golden Hay Bed + Baked Baby Jesus (for fast wide shots!)
     for mx in (-0.19, 0.19):
         mp.add_box(mx, 0.73, 0.10, 0.028, 0.135, 0.032, wood_dark, pitch=0.52, mat=MAT_WOOD)
         mp.add_box(mx, 0.73, 0.10, 0.028, 0.135, 0.032, wood_dark, pitch=-0.52, mat=MAT_WOOD)
     mp.add_box(0.0, 0.81, 0.19, 0.23, 0.060, 0.024, wood_mid, pitch=-0.38, mat=MAT_WOOD)
     mp.add_box(0.0, 0.81, 0.01, 0.23, 0.060, 0.024, wood_mid, pitch=+0.38, mat=MAT_WOOD)
-    mp.add_box(0.0, 0.83, 0.10, 0.20, 0.042, 0.095, straw_hi, mat=MAT_TERRAIN, emissive=0.16)
+    mp.add_box(0.0, 0.83, 0.10, 0.20, 0.042, 0.095, straw_hi, mat=MAT_TERRAIN, emissive=0.22)
+    # Baked swaddled Baby Jesus + peaceful head (overdrawn smoothly with ellipsoids in close-up!)
+    mp.add_octa(0.04, 0.87, 0.11, 0.115, 0.065, 0.072, _COL_SWADDLE, mat=MAT_CHAR, emissive=0.28)
+    mp.add_octa(-0.07, 0.92, 0.14, 0.062, 0.062, 0.062, _COL_SKIN_BABY, mat=MAT_CHAR, emissive=0.28)
 
-    # 6. Mary (Kneeling Gently Left of Manger: Rich Sky-Blue Veil & Mantle Over Cream Robe)
+    # 6. Mary (Kneeling Gently Left of Manger: Rich Sky-Blue Veil & Mantle Over Cream Robe + Face)
     mary_x, mary_z, mary_yaw = -0.48, 0.02, 0.44
     cream = hex_rgb("#f0e6d2")
     mary_blue = hex_rgb("#266ed4")
@@ -1213,10 +1440,11 @@ def _build_nativity_static_mesh():
                    shell_col=mary_blue, top_col=mary_blue_hi, mat=MAT_CHAR, emissive=0.06)
     mp.add_box(mary_x - 0.02, 1.19, mary_z - 0.03, 0.114, 0.118, 0.104, mary_blue_hi,
                yaw=mary_yaw, pitch=0.18, mat=MAT_CHAR, emissive=0.08)
+    mp.add_octa(-0.45, 1.18, 0.05, 0.086, 0.086, 0.086, _COL_SKIN_BABY, mat=MAT_CHAR, emissive=0.12)
     mp.add_prism_seg((mary_x + 0.05, 1.00, mary_z + 0.06), (mary_x + 0.14, 0.94, mary_z + 0.12),
                      0.040, 0.032, mary_blue_hi, mat=MAT_CHAR, emissive=0.06)
 
-    # 7. Joseph (Kneeling Reverently Right of Manger: Rich Chestnut/Ochre Cloak + Shepherd's Staff)
+    # 7. Joseph (Kneeling Reverently Right of Manger: Rich Chestnut/Ochre Cloak + Face + Shepherd's Staff)
     jos_x, jos_z, jos_yaw = 0.49, -0.02, -0.46
     jos_tunic = hex_rgb("#683d20")
     jos_cloak = hex_rgb("#a8642c")
@@ -1227,6 +1455,8 @@ def _build_nativity_static_mesh():
                    shell_col=jos_cloak, top_col=jos_cloak_hi, mat=MAT_CHAR, emissive=0.05)
     mp.add_box(jos_x + 0.02, 1.30, jos_z - 0.02, 0.116, 0.112, 0.106, jos_cloak_hi,
                yaw=jos_yaw, pitch=0.16, mat=MAT_CHAR, emissive=0.05)
+    mp.add_octa(0.46, 1.29, 0.02, 0.090, 0.090, 0.090, _COL_SKIN_JOSEPH, mat=MAT_CHAR, emissive=0.10)
+    mp.add_octa(0.44, 1.23, 0.07, 0.070, 0.055, 0.060, _COL_BEARD_JOSEPH, mat=MAT_CHAR)
     # Rustic curved shepherd's staff
     staff_p0 = v3(jos_x + 0.22, 0.64, jos_z + 0.12)
     staff_p1 = v3(jos_x + 0.20, 1.34, jos_z + 0.14)
@@ -1240,10 +1470,10 @@ def _build_nativity_static_mesh():
     wool = hex_rgb("#f5f0e6")
     lamb_face = hex_rgb("#34251e")
     for lx, lz, fx in ((-0.82, 0.25, 1.0), (0.82, 0.26, -1.0)):
-        mp.add_octa(lx, 0.74, lz, 0.145, 0.110, 0.105, wool, mat=MAT_SNOW, emissive=0.08)
-        mp.add_octa(lx - fx * 0.06, 0.76, lz - 0.02, 0.105, 0.095, 0.095, wool * F32(0.96), mat=MAT_SNOW, emissive=0.08)
+        mp.add_octa(lx, 0.74, lz, 0.145, 0.110, 0.105, wool, mat=MAT_SNOW, emissive=0.10)
+        mp.add_octa(lx - fx * 0.06, 0.76, lz - 0.02, 0.105, 0.095, 0.095, wool * F32(0.96), mat=MAT_SNOW, emissive=0.10)
         mp.add_octa(lx + fx * 0.12, 0.80, lz + 0.04, 0.068, 0.064, 0.064, lamb_face, mat=MAT_CHAR)
-        mp.add_octa(lx + fx * 0.10, 0.86, lz + 0.03, 0.045, 0.038, 0.042, wool, mat=MAT_SNOW, emissive=0.10)
+        mp.add_octa(lx + fx * 0.10, 0.86, lz + 0.03, 0.045, 0.038, 0.042, wool, mat=MAT_SNOW, emissive=0.12)
         for ez in (-0.055, 0.055):
             mp.add_box(lx + fx * 0.10, 0.81, lz + 0.04 + ez, 0.022, 0.036, 0.018, lamb_face, mat=MAT_CHAR)
 
@@ -1261,16 +1491,62 @@ def _build_nativity_static_mesh():
     # 10. Gleaming Golden / Emerald / Ruby Magi Gift Vessels Near Front of Manger!
     mp.add_frustum(-0.26, 0.64, 0.38, 0.058, 0.074, 0.12, n_seg=7,
                    shell_col=hex_rgb("#ffc838"), top_col=hex_rgb("#fff09c"),
-                   mat=MAT_METAL, emissive=0.32)
-    mp.add_octa(0.00, 0.71, 0.42, 0.072, 0.068, 0.072, hex_rgb("#24d87c"), mat=MAT_METAL, emissive=0.30)
+                   mat=MAT_METAL, emissive=0.34)
+    mp.add_octa(0.00, 0.71, 0.42, 0.072, 0.068, 0.072, hex_rgb("#24d87c"), mat=MAT_METAL, emissive=0.32)
     mp.add_frustum(0.26, 0.64, 0.38, 0.052, 0.068, 0.13, n_seg=7,
                    shell_col=hex_rgb("#e82c4e"), top_col=hex_rgb("#ffd24c"),
-                   mat=MAT_METAL, emissive=0.30)
+                   mat=MAT_METAL, emissive=0.32)
 
+    mv, mt, mc, mm, me = mp.build()
+    mn = _compute_tri_normals(mv, mt)
+    # Pre-bake warm golden manger candlelight directly into emissive (zero per-frame point_lights loop!)
+    tri_cen = (mv[mt[:, 0]] + mv[mt[:, 1]] + mv[mt[:, 2]]) * F32(1.0 / 3.0)
+    dv_m = v3(0.0, 0.88, 0.11)[None, :] - tri_cen
+    d2_m = np.sum(dv_m * dv_m, axis=-1, keepdims=True)
+    d_m = np.sqrt(np.maximum(d2_m, F32(1e-6)))
+    ndp_m = np.maximum(np.sum(mn * (dv_m / d_m), axis=-1, keepdims=True), F32(0.0))
+    att_m = (F32(1.0) / (F32(1.0) + d2_m * F32(0.25))) * np.clip(F32(1.0) - d_m * F32(1.0 / 6.0), F32(0.0), F32(1.0))
+    me = (me + mc * _COL_GOLD_MANGER[None, :] * (F32(0.84) * (F32(0.18) + F32(0.82) * ndp_m) * att_m)).astype(F32)
+    return mv, mt, mc, mm, me, mn
+
+
+def _build_star_flare_mesh():
+    """Crisp 8-ray Star of Bethlehem golden flare mesh (wide-shot legible + zero draw_line_3d overhead!)."""
+    mp = _MeshPack()
+    verts: list[list[float]] = []
+    tris: list[list[int]] = []
+    cols: list[np.ndarray] = []
+    c_main = hex_rgb("#ffec8c")
+    c_diag = hex_rgb("#ffd660")
+    ray_specs = (
+        (0.0, +0.68, 0.088, c_main),
+        (0.0, -0.50, 0.082, c_main),
+        (+0.58, 0.0, 0.082, c_main),
+        (-0.58, 0.0, 0.082, c_main),
+        (+0.34, +0.34, 0.052, c_diag),
+        (-0.34, +0.34, 0.052, c_diag),
+        (+0.34, -0.34, 0.052, c_diag),
+        (-0.34, -0.34, 0.052, c_diag),
+    )
+    for rx, ry, hw, col in ray_specs:
+        ln = math.hypot(rx, ry)
+        px, py = -ry / ln * hw, rx / ln * hw
+        b = len(verts)
+        verts.append([px, py, 0.0])
+        verts.append([-px, -py, 0.0])
+        verts.append([rx, ry, 0.0])
+        tris.append([b, b + 1, b + 2])
+        cols.append(col)
+    mp.add_mesh(np.asarray(verts, F32), np.asarray(tris, I32), np.asarray(cols, F32), MAT_STAR, emissive=1.12)
     return mp.build()
 
 
-_NATIVITY_STATIC = _build_nativity_static_mesh()
+_NATIVITY_STATIC = _build_nativity_static_mesh(False)
+_NATIVITY_STATIC_SNOW = _build_nativity_static_mesh(True)
+_NATIVITY_STATIC_FRONT = _cull_front_mesh(*_NATIVITY_STATIC, nz_min=-0.52, ny_min=-0.86)
+_NATIVITY_STATIC_SNOW_FRONT = _cull_front_mesh(*_NATIVITY_STATIC_SNOW, nz_min=-0.52, ny_min=-0.86)
+_NATIVITY_STAR_FLARE = _build_star_flare_mesh()
+_NATIVITY_WORLD_CACHE: dict[tuple, tuple] = {}
 
 
 def draw_nativity_set_3d(
@@ -1282,6 +1558,10 @@ def draw_nativity_set_3d(
     t: float = 0.0,
     light_dir=(0.3, 0.85, 0.4),
     point_lights=None,
+    snow_dusted: bool = False,
+    include_static: bool = True,
+    include_dynamic: bool = True,
+    front_cull: bool = False,
 ) -> np.ndarray:
     """Loving 3D Nativity Set / Crèche with Baby Jesus, Mary, Joseph, lambs, donkey & Star.
 
@@ -1289,127 +1569,149 @@ def draw_nativity_set_3d(
     """
     origin = v3(pos)
     sc = max(float(scale), 1e-4)
-    R = _rot_y(float(yaw))
+    yw = float(yaw)
     ldir, pls = _prep_lights(light_dir, point_lights)
 
-    manger_world_pos = _xform_pt(origin, R, sc, (0.0, 0.88, 0.11))
+    if front_cull:
+        nv, nt, nc, nm, ne, nn = _NATIVITY_STATIC_SNOW_FRONT if snow_dusted else _NATIVITY_STATIC_FRONT
+    else:
+        nv, nt, nc, nm, ne, nn = _NATIVITY_STATIC_SNOW if snow_dusted else _NATIVITY_STATIC
+    wkey = (bool(snow_dusted), bool(front_cull)) + _pos_key(origin, yw, sc)
+    wdata = _NATIVITY_WORLD_CACHE.get(wkey)
+    if wdata is None:
+        if len(_NATIVITY_WORLD_CACHE) >= 8:
+            _NATIVITY_WORLD_CACHE.clear()
+        R = _rot_y(yw)
+        vw = _xform_verts(nv, origin, R, sc)
+        wn = (nn @ R.T).astype(F32)
+        manger_w = _xform_pt(origin, R, sc, (0.0, 0.88, 0.11))
+        jesus_head_w = _xform_pt(origin, R, sc, (-0.07, 0.92, 0.14))
+        star_w = _xform_pt(origin, R, sc, (0.0, 2.24, 0.08))
+        lantern_w = _xform_pt(origin, R, sc, (0.0, 1.70, 0.36))
+        glow_pts = np.stack((manger_w, jesus_head_w + v3(0.0, 0.02 * sc, -0.02 * sc), star_w, lantern_w), axis=0)
+        wdata = (R, vw, wn, manger_w, jesus_head_w, star_w, glow_pts)
+        _NATIVITY_WORLD_CACHE[wkey] = wdata
+    else:
+        R, vw, wn, manger_w, jesus_head_w, star_w, glow_pts = wdata
+
     candle_pulse = 0.92 + 0.08 * math.sin(t * 4.2) + 0.04 * math.sin(t * 7.1)
-    # Cozy warm candlelight illuminating the crèche without clipping Mary/Jesus into white!
-    manger_pl = (manger_world_pos, hex_rgb("#ffac38") * F32(0.82 * candle_pulse), 2.0 * sc)
-    cr_pls = pls + (manger_pl,)
+    manger_pl = (manger_w, _COL_GOLD_MANGER * F32(0.84 * candle_pulse), 2.1 * sc)
 
-    # 1. Single batched draw of table, stable, roof, manger, Mary, Joseph, lambs, donkey, Magi & Star!
-    nv, nt, nc, nm, ne = _NATIVITY_STATIC
-    vw = _xform_verts(nv, origin, R, sc)
+    # 1. Single batched draw of table, stable, roof, manger, Mary, Joseph, Baby Jesus, lambs, donkey, Magi & Star!
+    # Warm manger candlelight is pre-baked into `ne` (scaled gently by candle_pulse -> zero point_lights loop!)
+    if include_static:
+        rasterize_triangles(
+            fb, cam, vw, nt, nc, normals=wn, mat_ids=nm,
+            light_dir=ldir, light_col=(0.95, 0.88, 0.78),
+            amb_sky=(0.24, 0.25, 0.34), amb_gnd=(0.16, 0.12, 0.10),
+            point_lights=pls, cull_back=True, emissive=ne * F32(candle_pulse),
+            spec_strength=0.18, spec_power=22.0,
+        )
+
+    if not include_dynamic:
+        return manger_w
+
+    # 2. Close-up reverence polish (smooth ellipsoids + golden Starlight Beam onto Baby Jesus!)
+    cam_dist = float(np.linalg.norm(cam.pos - manger_w))
+    if cam_dist < 5.6:
+        cr_pls = pls + (manger_pl,)
+        R_baby = (R @ _rot_z(0.24)).astype(F32)
+        draw_ellipsoid_3d(
+            fb, cam, _xform_pt(origin, R, sc, (0.04, 0.87, 0.11)),
+            (0.120 * sc, 0.070 * sc, 0.076 * sc), _COL_SWADDLE, rot=R_baby,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls,
+            spec=0.14, emissive=0.26, rim_color=_COL_GOLD_HALO, rim_strength=0.38,
+        )
+        draw_ellipsoid_3d(
+            fb, cam, jesus_head_w, 0.066 * sc, _COL_SKIN_BABY,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls,
+            spec=0.12, emissive=0.28, rim_color=_COL_GOLD_BABY, rim_strength=0.45,
+        )
+        draw_ellipsoid_3d(
+            fb, cam, _xform_pt(origin, R, sc, (-0.45, 1.18, 0.05)), 0.090 * sc, _COL_SKIN_BABY,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.10, emissive=0.12,
+        )
+        draw_ellipsoid_3d(
+            fb, cam, _xform_pt(origin, R, sc, (0.46, 1.29, 0.02)), 0.094 * sc, _COL_SKIN_JOSEPH,
+            mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.08, emissive=0.10,
+        )
+        draw_ellipsoid_3d(
+            fb, cam, _xform_pt(origin, R, sc, (0.44, 1.23, 0.07)), (0.074 * sc, 0.058 * sc, 0.064 * sc),
+            _COL_BEARD_JOSEPH, mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.06,
+        )
+        # Soft sacred volumetric golden Starlight Beam descending gently from the Star onto Baby Jesus!
+        beam_int = 0.24 + 0.04 * math.sin(t * 2.2)
+        draw_volumetric_beam_3d(
+            fb, cam, star_w, manger_w + v3(0.0, -0.05 * sc, 0.0),
+            r_start=0.10 * sc, r_end=0.58 * sc,
+            color=_COL_GOLD_STAR, intensity=beam_int, mat_id=MAT_GLOW, depth_fade=True,
+        )
+
+    # 3. Radiant Star of Bethlehem 8-ray golden flare mesh (1 fast translucent call!)
+    star_pulse = 0.90 + 0.12 * math.sin(t * 2.6)
+    sf_v, sf_t, sf_c, sf_m, sf_e = _NATIVITY_STAR_FLARE
+    sf_sc = sc * (0.96 + 0.06 * math.sin(t * 2.6))
+    sf_w = _xform_verts(sf_v, star_w, R, sf_sc)
     rasterize_triangles(
-        fb, cam, vw, nt, nc, mat_ids=nm,
-        light_dir=ldir, light_col=(0.95, 0.88, 0.78),
-        amb_sky=(0.24, 0.25, 0.34), amb_gnd=(0.16, 0.12, 0.10),
-        point_lights=cr_pls, cull_back=True, emissive=ne,
-        spec_strength=0.18, spec_power=22.0,
+        fb, cam, sf_w, sf_t, sf_c * F32(0.72 * star_pulse), mat_ids=sf_m,
+        light_dir=ldir, cull_back=False, emissive=sf_e * F32(0.75 * star_pulse),
+        alpha=0.72,
     )
 
-    # 2. Baby Jesus in Creamy-White Swaddling Wrap + Peaceful Rosy Face
-    skin = hex_rgb("#ffdfc8")
-    swaddle = hex_rgb("#fbf5e6")
-    R_baby = (R @ _rot_z(0.24)).astype(F32)
-    draw_ellipsoid_3d(
-        fb, cam, _xform_pt(origin, R, sc, (0.04, 0.87, 0.11)),
-        (0.118 * sc, 0.068 * sc, 0.074 * sc), swaddle, rot=R_baby,
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls,
-        spec=0.14, emissive=0.24, rim_color=hex_rgb("#ffd668"), rim_strength=0.35,
-    )
-    jesus_head = _xform_pt(origin, R, sc, (-0.07, 0.92, 0.14))
-    draw_ellipsoid_3d(
-        fb, cam, jesus_head, 0.064 * sc, skin,
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls,
-        spec=0.12, emissive=0.26, rim_color=hex_rgb("#ffe070"), rim_strength=0.40,
-    )
-
-    # 3. Mary's & Joseph's Serene Faces Looking Lovingly Toward Baby Jesus
-    draw_ellipsoid_3d(
-        fb, cam, _xform_pt(origin, R, sc, (-0.45, 1.18, 0.05)), 0.088 * sc, skin,
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.10, emissive=0.10,
-    )
-    draw_ellipsoid_3d(
-        fb, cam, _xform_pt(origin, R, sc, (0.46, 1.29, 0.02)), 0.092 * sc, hex_rgb("#ecc8ae"),
-        mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.08, emissive=0.08,
-    )
-    draw_ellipsoid_3d(
-        fb, cam, _xform_pt(origin, R, sc, (0.44, 1.23, 0.07)), (0.072 * sc, 0.056 * sc, 0.062 * sc),
-        hex_rgb("#543420"), mat_id=MAT_CHAR, light_dir=ldir, point_lights=cr_pls, spec=0.06,
-    )
-
-    # 4. Radiant Star of Bethlehem 4 Crossing Golden Rays (4 diameter lines = 8 crisp rays!)
-    star_w = _xform_pt(origin, R, sc, (0.0, 2.24, 0.08))
-    star_pulse = 0.88 + 0.12 * math.sin(t * 2.6)
-    ray_pairs = (
-        ((0.0, -0.44, 0.0), (0.0, +0.58, 0.0), 0.78),
-        ((-0.54, 0.0, 0.0), (+0.54, 0.0, 0.0), 0.74),
-        ((-0.30, -0.30, 0.0), (+0.30, +0.30, 0.0), 0.42),
-        ((-0.30, +0.30, 0.0), (+0.30, -0.30, 0.0), 0.42),
-    )
-    rp0 = np.empty((4, 3), F32)
-    rp1 = np.empty((4, 3), F32)
-    rcols = np.empty((4, 3), F32)
-    for i, (a, b, gain) in enumerate(ray_pairs):
-        rp0[i] = _xform_pt(origin, R, sc, (a[0], 2.24 + a[1], 0.08 + a[2]))
-        rp1[i] = _xform_pt(origin, R, sc, (b[0], 2.24 + b[1], 0.08 + b[2]))
-        rcols[i] = hex_rgb("#ffe278") * F32(gain * star_pulse)
-    draw_line_3d(fb, cam, rp0, rp1, rcols, width_px=1.15, mat_id=MAT_STAR, additive=True, alpha=0.88, glow=0.65)
-
-    # Delicate warm golden manger halo & Star of Bethlehem bloom
+    # 4. Warm golden manger halo, Baby Jesus halo, Star of Bethlehem bloom & stable lantern glow!
     st = fb.get_stamper()
-    glow_pts = np.stack((manger_world_pos, jesus_head + v3(0.0, 0.02 * sc, -0.02 * sc), star_w), axis=0)
     gx, gy, gd, gok = cam.project(glow_pts)
     if gok.any():
         gi = np.flatnonzero(gok)
-        rads = np.array([0.46 * sc, 0.22 * sc, 0.44 * sc], F32)[gi]
+        rads = np.array([0.48 * sc, 0.24 * sc, 0.50 * sc, 0.28 * sc], F32)[gi]
         cols = np.stack(
             (
-                hex_rgb("#ffa834") * F32(0.24 * candle_pulse),
-                hex_rgb("#ffe678") * F32(0.36 * candle_pulse),
-                hex_rgb("#ffe478") * F32(0.50 * star_pulse),
+                _COL_GOLD_MANGER * F32(0.26 * candle_pulse),
+                _COL_GOLD_BABY * F32(0.42 * candle_pulse),
+                _COL_GOLD_STAR * F32(0.56 * star_pulse),
+                _COL_GOLD_CANDLE * F32(0.32 * candle_pulse),
             ),
             axis=0,
         )[gi]
         st.soft_splat(
             fb, gx[gi], gy[gi], gd[gi] - F32(0.06),
-            np.clip(cam.pixel_radius(rads, gd[gi]), F32(1.4), F32(6.0)),
+            np.clip(cam.pixel_radius(rads, gd[gi]), F32(1.4), F32(6.5)),
             cols, additive=True, mat_id=MAT_GLOW, depth_test=True,
         )
 
-    return manger_world_pos
+    return manger_w
 
 
 # -----------------------------------------------------------------------------
 # 4. Warm Stone-Masonry Fireplace Hearth + Crackling Fire + 8 Friend Stockings
 # -----------------------------------------------------------------------------
-def _build_hearth_static_mesh():
-    """Pre-cache stone-masonry hearth, cedar mantel, pine-holly garland, logs & 8 stockings."""
+def _build_hearth_static_mesh(snow_dusted: bool = False):
+    """Pre-cache stone-masonry hearth, cedar mantel, pine-holly garland, festive chimney wreath, logs & 8 stockings."""
     mp = _MeshPack()
 
     stone_a = hex_rgb("#5a4d47")
     stone_b = hex_rgb("#736156")
     stone_c = hex_rgb("#473e3a")
     stone_d = hex_rgb("#65554d")
-    brick_in = hex_rgb("#2e1712")
-    brick_glow = hex_rgb("#682412")
+    brick_in = hex_rgb("#301610")
+    brick_glow = hex_rgb("#882d14")
     wood_mantel = hex_rgb("#683d20")
     wood_hi = hex_rgb("#824e2a")
     pine_a = hex_rgb("#165a30")
     pine_b = hex_rgb("#247842")
     berry_r = hex_rgb("#ef2438")
+    bow_red = hex_rgb("#e02036")
+    bow_hi = hex_rgb("#ff485e")
     cuff_w = hex_rgb("#faf6f0")
     log_col = hex_rgb("#3a2216")
-    ember_col = hex_rgb("#ff5a16")
+    ember_col = hex_rgb("#ff6218")
 
-    # 1. Hearthstone Floor Apron & Warm Firebox Interior
-    mp.add_box(0.0, 0.07, 0.14, 1.48, 0.07, 0.66, stone_b, mat=MAT_TERRAIN,
+    # 1. Hearthstone Floor Apron & Warm Glowing Firebox Interior
+    mp.add_box(0.0, 0.07, 0.14, 1.50, 0.07, 0.68, stone_b, mat=MAT_TERRAIN,
                face_tint=(0.95, 0.80, 1.15, 0.5, 0.90, 0.90))
-    mp.add_box(0.0, 0.72, -0.38, 0.78, 0.62, 0.10, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.28))
-    mp.add_box(-0.78, 0.72, -0.02, 0.08, 0.62, 0.44, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.22))
-    mp.add_box(+0.78, 0.72, -0.02, 0.08, 0.62, 0.44, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.22))
+    mp.add_box(0.0, 0.74, -0.38, 0.82, 0.64, 0.10, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.42))
+    mp.add_box(-0.82, 0.74, -0.02, 0.08, 0.64, 0.44, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.32))
+    mp.add_box(+0.82, 0.74, -0.02, 0.08, 0.64, 0.44, brick_in, mat=MAT_TERRAIN, emissive=brick_glow * F32(0.32))
 
     # 2. Masonry Left/Right Pillars, Stone Keystone Lintel & Staggered Stone Chimney Breast!
     stones = (stone_a, stone_b, stone_c, stone_d)
@@ -1417,10 +1719,10 @@ def _build_hearth_static_mesh():
         ry = 0.28 + row * 0.255
         for side in (-1.0, 1.0):
             c_st = stones[(row + (0 if side < 0 else 2)) % 4]
-            mp.add_box(side * 1.10, ry, 0.02, 0.34, 0.122, 0.48, c_st, mat=MAT_TERRAIN,
+            mp.add_box(side * 1.14, ry, 0.02, 0.32, 0.122, 0.48, c_st, mat=MAT_TERRAIN,
                        face_tint=(1.04, 0.82, 1.10, 0.60, 0.92, 0.92))
     for li, lx in enumerate((-0.78, -0.26, 0.26, 0.78)):
-        mp.add_box(lx, 1.42, 0.04, 0.255, 0.125, 0.49, stones[(li + 1) % 4], mat=MAT_TERRAIN,
+        mp.add_box(lx, 1.44, 0.04, 0.255, 0.120, 0.49, stones[(li + 1) % 4], mat=MAT_TERRAIN,
                    face_tint=(1.05, 0.82, 1.12, 0.65, 0.92, 0.92))
     # Staggered multi-block stone chimney masonry above mantel (y = 1.72 .. 3.16)
     chim_rows = (
@@ -1433,13 +1735,35 @@ def _build_hearth_static_mesh():
         for ci, (cx, hx) in enumerate(zip(cxs, hxs)):
             mp.add_box(cx, ry, -0.04 - ri * 0.015, hx, 0.162, hz, stones[(ri * 3 + ci) % 4],
                        mat=MAT_TERRAIN, face_tint=(1.04, 0.80, 1.10, 0.60, 0.90, 0.90))
+    if snow_dusted:
+        snow_c = hex_rgb("#eef6ff")
+        mp.add_box(0.0, 3.09, -0.08, 1.02, 0.055, 0.39, snow_c, mat=MAT_SNOW, emissive=0.14)
+        mp.add_box(0.0, 1.71, 0.18, 1.54, 0.025, 0.54, snow_c, mat=MAT_SNOW, emissive=0.12)
 
-    # 3. Carved Cedar Timber Mantel Shelf (y = 1.54 .. 1.68)
-    mp.add_box(0.0, 1.61, 0.12, 1.52, 0.075, 0.56, wood_mantel, mat=MAT_WOOD,
+    # 3. Sculpted Lush Evergreen Christmas Wreath Mounted on the Chimney Breast (y=2.42, z=0.39)!
+    wr_cy, wr_cz, wr_r = 2.42, 0.40, 0.44
+    n_wr = 12
+    for wi in range(n_wr):
+        wa = wi * (math.tau / n_wr)
+        wx = math.cos(wa) * wr_r
+        wy = wr_cy + math.sin(wa) * wr_r
+        wc = pine_a if (wi % 2 == 0) else pine_b
+        mp.add_octa(wx, wy, wr_cz, 0.145, 0.145, 0.095, wc, mat=MAT_FOLIAGE, emissive=0.06, yaw=wa)
+        if wi % 3 == 0:
+            mp.add_octa(wx * 0.96, wy, wr_cz + 0.085, 0.042, 0.042, 0.042, berry_r, mat=MAT_GLOW, emissive=0.45)
+    # Bright Crimson Satin Bow + Ribbon Tails at Top/Bottom of Wreath!
+    bow_y = wr_cy - wr_r + 0.03
+    mp.add_octa(0.0, bow_y, wr_cz + 0.09, 0.080, 0.068, 0.060, bow_hi, mat=MAT_GLOW, emissive=0.28)
+    for side in (-1.0, 1.0):
+        mp.add_octa(side * 0.15, bow_y + 0.03, wr_cz + 0.085, 0.135, 0.082, 0.052, bow_red, mat=MAT_CHAR, emissive=0.22)
+        mp.add_box(side * 0.09, bow_y - 0.16, wr_cz + 0.075, 0.045, 0.155, 0.020, bow_red, roll=side * 0.24, mat=MAT_CHAR, emissive=0.18)
+
+    # 4. Carved Cedar Timber Mantel Shelf (y = 1.54 .. 1.68)
+    mp.add_box(0.0, 1.61, 0.12, 1.54, 0.075, 0.56, wood_mantel, mat=MAT_WOOD,
                face_tint=(1.08, 0.82, 1.22, 0.55, 0.95, 0.95))
-    mp.add_box(0.0, 1.52, 0.14, 1.44, 0.028, 0.50, wood_hi * F32(0.85), mat=MAT_WOOD)
+    mp.add_box(0.0, 1.52, 0.14, 1.46, 0.028, 0.50, wood_hi * F32(0.85), mat=MAT_WOOD)
 
-    # 4. Lush Pine-and-Holly Mantel Garland + Crimson Berries + 2 Mantel Candles
+    # 5. Lush Pine-and-Holly Mantel Garland + Crimson Berries + 2 Mantel Candles
     for gi in range(9):
         u = (gi / 8.0) * 2.0 - 1.0
         gx = u * 1.32
@@ -1447,34 +1771,92 @@ def _build_hearth_static_mesh():
         gc = pine_a if (gi % 2 == 0) else pine_b
         mp.add_octa(gx, gy, 0.58, 0.19, 0.10, 0.13, gc, mat=MAT_FOLIAGE, yaw=u * 0.4)
         if gi % 2 == 0:
-            mp.add_octa(gx + 0.04, gy + 0.04, 0.67, 0.042, 0.042, 0.042, berry_r, mat=MAT_GLOW, emissive=0.35)
-            mp.add_octa(gx - 0.04, gy - 0.02, 0.67, 0.038, 0.038, 0.038, berry_r, mat=MAT_GLOW, emissive=0.35)
+            mp.add_octa(gx + 0.04, gy + 0.04, 0.67, 0.044, 0.044, 0.044, berry_r, mat=MAT_GLOW, emissive=0.38)
+            mp.add_octa(gx - 0.04, gy - 0.02, 0.67, 0.040, 0.040, 0.040, berry_r, mat=MAT_GLOW, emissive=0.38)
     for cx in (-1.30, 1.30):
-        mp.add_frustum(cx, 1.685, 0.34, 0.068, 0.064, 0.24, n_seg=7,
+        mp.add_frustum(cx, 1.685, 0.34, 0.072, 0.068, 0.26, n_seg=7,
                        shell_col=hex_rgb("#fbf2dc"), top_col=hex_rgb("#fff6e4"),
-                       mat=MAT_CHAR, emissive=0.22)
+                       mat=MAT_CHAR, emissive=0.25)
 
-    # 5. Eight Color-Coded Christmas Stockings Hung Neatly Along the Mantel!
+    # 6. Eight Color-Coded Christmas Stockings Hung Neatly Along the Mantel (lean 2-box silhouette!)
     xs = np.linspace(-1.16, 1.16, 8)
     for si, (sx, scol) in enumerate(zip(xs, _STOCKING_COLORS)):
         tilt = 0.08 * math.sin(si * 1.4)
-        mp.add_box(float(sx), 1.49, 0.62, 0.088, 0.052, 0.052, cuff_w, roll=tilt, mat=MAT_SNOW, emissive=0.14)
-        mp.add_box(float(sx), 1.31, 0.62, 0.072, 0.140, 0.046, scol, roll=tilt, mat=MAT_CHAR, emissive=0.20)
-        mp.add_box(float(sx) + 0.048, 1.18, 0.625, 0.092, 0.054, 0.048, scol * F32(1.06), roll=tilt - 0.14,
-                   mat=MAT_CHAR, emissive=0.22)
-        mp.add_box(float(sx) + 0.115, 1.175, 0.628, 0.038, 0.048, 0.049, cuff_w, roll=tilt - 0.14,
-                   mat=MAT_SNOW, emissive=0.16)
+        mp.add_box(float(sx), 1.49, 0.62, 0.090, 0.054, 0.052, cuff_w, roll=tilt, mat=MAT_SNOW, emissive=0.18)
+        mp.add_box(float(sx) + 0.022, 1.28, 0.62, 0.088, 0.165, 0.046, scol, roll=tilt - 0.10,
+                   mat=MAT_CHAR, emissive=0.26)
 
-    # 6. Three Crossed Crackling Firewood Logs Cradling the Flames (clearly visible in front!)
-    mp.add_prism_seg((-0.48, 0.22, 0.16), (0.48, 0.24, 0.22), 0.088, 0.084, log_col, mat=MAT_WOOD)
-    mp.add_prism_seg((0.42, 0.22, -0.02), (-0.38, 0.36, 0.24), 0.082, 0.078, log_col, mat=MAT_WOOD)
-    mp.add_prism_seg((-0.30, 0.26, -0.10), (0.34, 0.42, 0.12), 0.076, 0.070, log_col, mat=MAT_WOOD)
-    mp.add_box(0.0, 0.17, 0.06, 0.48, 0.048, 0.22, ember_col, mat=MAT_FLAME, emissive=0.92)
+    # 7. Three Crossed Crackling Firewood Logs Cradling the Flames (clearly visible in front!)
+    mp.add_prism_seg((-0.52, 0.22, 0.16), (0.52, 0.24, 0.22), 0.088, 0.084, log_col, mat=MAT_WOOD)
+    mp.add_prism_seg((0.46, 0.22, -0.02), (-0.40, 0.36, 0.24), 0.082, 0.078, log_col, mat=MAT_WOOD)
+    mp.add_prism_seg((-0.34, 0.26, -0.10), (0.36, 0.42, 0.12), 0.076, 0.070, log_col, mat=MAT_WOOD)
+    mp.add_box(0.0, 0.17, 0.08, 0.56, 0.055, 0.24, ember_col, mat=MAT_FLAME, emissive=1.08)
 
-    return mp.build()
+    mv, mt, mc, mm, me = mp.build()
+    mn = _compute_tri_normals(mv, mt)
+    # Pre-bake local fireplace glow directly into hearth emissive (scaled live by `flk` -> zero point_lights loop!)
+    tri_cen = (mv[mt[:, 0]] + mv[mt[:, 1]] + mv[mt[:, 2]]) * F32(1.0 / 3.0)
+    dv_f = v3(0.0, 0.60, 0.12)[None, :] - tri_cen
+    d2_f = np.sum(dv_f * dv_f, axis=-1, keepdims=True)
+    d_f = np.sqrt(np.maximum(d2_f, F32(1e-6)))
+    ndp_f = np.maximum(np.sum(mn * (dv_f / d_f), axis=-1, keepdims=True), F32(0.0))
+    att_f = (F32(1.0) / (F32(1.0) + d2_f * F32(1.0 / 11.56))) * np.clip(F32(1.0) - d_f * F32(1.0 / 10.2), F32(0.0), F32(1.0))
+    me = (me + mc * _COL_FIRE_PL[None, :] * (F32(1.45) * (F32(0.18) + F32(0.82) * ndp_f) * att_f)).astype(F32)
+    return mv, mt, mc, mm, me, mn
 
 
-_HEARTH_STATIC = _build_hearth_static_mesh()
+def _build_hearth_flame_template():
+    """Precomputed vectorized arrays for 7 lively layered fireplace flame tongues & 8 wreath bulbs!"""
+    specs = (
+        (-0.38, -0.02, 0.20, 0.60, hex_rgb("#ff3e14"), 0.0),
+        (+0.36,  0.00, 0.19, 0.58, hex_rgb("#ff4c18"), 1.5),
+        (-0.18,  0.04, 0.22, 0.78, hex_rgb("#ff7a1e"), 2.7),
+        (+0.18,  0.03, 0.21, 0.74, hex_rgb("#ff9624"), 3.9),
+        (-0.04,  0.06, 0.20, 0.86, hex_rgb("#ffb832"), 5.1),
+        (+0.06,  0.08, 0.16, 0.68, hex_rgb("#ffe26c"), 0.9),
+        (0.00,   0.10, 0.12, 0.56, hex_rgb("#fff6b4"), 4.4),
+    )
+    nf = len(specs)
+    base_v = np.empty((nf, 5, 3), F32)
+    tris = np.empty((nf * 4, 3), I32)
+    cols = np.empty((nf * 4, 3), F32)
+    fxs = np.empty(nf, F32)
+    fzs = np.empty(nf, F32)
+    fhs = np.empty(nf, F32)
+    fph = np.empty(nf, F32)
+    for i, (fx, fz, fw, fh, fcol, ph) in enumerate(specs):
+        base_v[i, 0] = (fx - fw, 0.25, fz)
+        base_v[i, 1] = (fx + fw, 0.25, fz)
+        base_v[i, 2] = (fx, 0.25, fz + fw * 0.68)
+        base_v[i, 3] = (fx, 0.25, fz - fw * 0.68)
+        base_v[i, 4] = (fx, 0.25 + fh, fz)
+        b = i * 5
+        tris[i * 4 + 0] = (b, b + 2, b + 4)
+        tris[i * 4 + 1] = (b + 2, b + 1, b + 4)
+        tris[i * 4 + 2] = (b + 1, b + 3, b + 4)
+        tris[i * 4 + 3] = (b + 3, b, b + 4)
+        cols[i * 4 + 0] = fcol
+        cols[i * 4 + 1] = fcol * F32(1.08)
+        cols[i * 4 + 2] = fcol * F32(0.92)
+        cols[i * 4 + 3] = fcol
+        fxs[i], fzs[i], fhs[i], fph[i] = fx, fz, fh, ph
+
+    # 8 twinkling golden fairy lights embedded around the chimney wreath
+    wr_ang = np.linspace(0.0, math.tau, 8, endpoint=False, dtype=F32) + F32(0.25)
+    wr_pts = np.stack(
+        (np.cos(wr_ang) * F32(0.44), F32(2.42) + np.sin(wr_ang) * F32(0.44), np.full(8, F32(0.50), F32)),
+        axis=-1,
+    ).astype(F32)
+    em_idx = np.arange(12, dtype=F32)
+    return base_v, tris, cols, fxs, fzs, fhs, fph, wr_pts, em_idx
+
+
+_HEARTH_STATIC = _build_hearth_static_mesh(False)
+_HEARTH_STATIC_SNOW = _build_hearth_static_mesh(True)
+_HEARTH_STATIC_FRONT = _cull_front_mesh(*_HEARTH_STATIC, nz_min=-0.50, ny_min=-0.85)
+_HEARTH_STATIC_SNOW_FRONT = _cull_front_mesh(*_HEARTH_STATIC_SNOW, nz_min=-0.50, ny_min=-0.85)
+_HEARTH_FLAME_TMPL = _build_hearth_flame_template()
+_HEARTH_WORLD_CACHE: dict[tuple, tuple] = {}
 
 
 def draw_hearth_and_stockings_3d(
@@ -1487,96 +1869,116 @@ def draw_hearth_and_stockings_3d(
     kick: float = 0.0,
     light_dir=(0.3, 0.85, 0.4),
     point_lights=None,
+    snow_dusted: bool = False,
+    include_static: bool = True,
+    include_dynamic: bool = True,
+    front_cull: bool = False,
 ) -> np.ndarray:
-    """Warm stone fireplace hearth, crackling fire, pine garland & 8 color-coded stockings.
+    """Warm stone fireplace hearth, crackling fire, chimney wreath, pine garland & 8 color-coded stockings.
 
     Returns `fire_world_pos` as a float32 `(3,)` vector.
     """
     origin = v3(pos)
     sc = max(float(scale), 1e-4)
-    R = _rot_y(float(yaw))
+    yw = float(yaw)
     ldir, pls = _prep_lights(light_dir, point_lights)
     kk = float(max(0.0, min(1.5, kick)))
 
-    fire_world_pos = _xform_pt(origin, R, sc, (0.0, 0.56, 0.08))
-    flk = 0.90 + 0.12 * math.sin(t * 9.5) + 0.08 * math.sin(t * 15.2) + 0.28 * kk
-    hearth_pl = (fire_world_pos, hex_rgb("#ff8a34") * F32(1.35 * flk), 3.2 * sc)
-    h_pls = pls + (hearth_pl,)
+    if front_cull:
+        hv, ht, hc, hm, he, hn = _HEARTH_STATIC_SNOW_FRONT if snow_dusted else _HEARTH_STATIC_FRONT
+    else:
+        hv, ht, hc, hm, he, hn = _HEARTH_STATIC_SNOW if snow_dusted else _HEARTH_STATIC
+    base_fv, f_tris, f_cols, fxs, fzs, fhs, fph, wr_local, em_idx = _HEARTH_FLAME_TMPL
 
-    # 1. Static masonry hearth, mantel, pine garland, logs & 8 stockings (1 batched call!)
-    hv, ht, hc, hm, he = _HEARTH_STATIC
-    vw = _xform_verts(hv, origin, R, sc)
+    wkey = (bool(snow_dusted), bool(front_cull)) + _pos_key(origin, yw, sc)
+    wdata = _HEARTH_WORLD_CACHE.get(wkey)
+    if wdata is None:
+        if len(_HEARTH_WORLD_CACHE) >= 8:
+            _HEARTH_WORLD_CACHE.clear()
+        R = _rot_y(yw)
+        vw = _xform_verts(hv, origin, R, sc)
+        wn = (hn @ R.T).astype(F32)
+        fire_w = _xform_pt(origin, R, sc, (0.0, 0.60, 0.12))
+        c_l = _xform_pt(origin, R, sc, (-1.30, 2.00, 0.34))
+        c_r = _xform_pt(origin, R, sc, (+1.30, 2.00, 0.34))
+        wr_w = _xform_verts(wr_local, origin, R, sc)
+        static_splat_pts = np.concatenate((np.stack((fire_w, c_l, c_r), axis=0), wr_w), axis=0)
+        wdata = (R, vw, wn, fire_w, static_splat_pts)
+        _HEARTH_WORLD_CACHE[wkey] = wdata
+    else:
+        R, vw, wn, fire_w, static_splat_pts = wdata
+
+    flk = 0.92 + 0.12 * math.sin(t * 9.5) + 0.08 * math.sin(t * 15.2) + 0.32 * kk
+
+    # 1. Static masonry hearth, mantel, chimney wreath, pine garland, logs & 8 stockings (pre-baked firelight!)
+    if include_static:
+        rasterize_triangles(
+            fb, cam, vw, ht, hc, normals=wn, mat_ids=hm,
+            light_dir=ldir, light_col=(1.0, 0.93, 0.82),
+            amb_sky=(0.26, 0.26, 0.34), amb_gnd=(0.20, 0.14, 0.10),
+            point_lights=pls, cull_back=True, emissive=he * F32(flk),
+            spec_strength=0.14, spec_power=16.0,
+        )
+
+    if not include_dynamic:
+        return fire_w
+
+    # 2. Vectorized 7-Tongue Animated Layered 3D Crackling Fire Flames!
+    t32 = F32(t)
+    fv = base_fv.copy()
+    sway = F32(0.095) * np.sin(t32 * F32(8.0) + fph) + F32(0.045) * np.sin(t32 * F32(13.6) + fph * F32(1.7))
+    h_dyn = fhs * (F32(0.88) + F32(0.22) * np.sin(t32 * F32(9.4) + fph) + F32(0.32 * kk))
+    fv[:, 4, 0] = fxs + sway
+    fv[:, 4, 1] = F32(0.25) + h_dyn
+    fv[:, 4, 2] = fzs + sway * F32(0.30)
+    fv_w = _xform_verts(fv.reshape(-1, 3), origin, R, sc)
     rasterize_triangles(
-        fb, cam, vw, ht, hc, mat_ids=hm,
-        light_dir=ldir, light_col=(1.0, 0.93, 0.82),
-        amb_sky=(0.26, 0.26, 0.34), amb_gnd=(0.20, 0.14, 0.10),
-        point_lights=h_pls, cull_back=True, emissive=he,
-        spec_strength=0.14, spec_power=16.0,
+        fb, cam, fv_w, f_tris, f_cols,
+        mat_ids=MAT_FLAME, light_dir=ldir, cull_back=False, emissive=1.10,
     )
 
-    # 2. Animated Layered 3D Crackling Fire Flames rising cleanly behind the crossed logs!
-    f_verts: list[list[float]] = []
-    f_tris: list[list[int]] = []
-    f_cols: list[np.ndarray] = []
-    flame_specs = (
-        (-0.28, -0.02, 0.18, 0.54, hex_rgb("#ff4818"), 0.0),
-        (+0.26,  0.00, 0.17, 0.52, hex_rgb("#ff541c"), 1.6),
-        (-0.08,  0.04, 0.22, 0.70, hex_rgb("#ff8c24"), 2.9),
-        (+0.10,  0.02, 0.20, 0.64, hex_rgb("#ffae2e"), 4.2),
-        (0.00,   0.08, 0.14, 0.52, hex_rgb("#fff096"), 5.4),
-    )
-    for fx, fz, fw, fh, fcol, ph in flame_specs:
-        sway = 0.08 * math.sin(t * 7.8 + ph) + 0.04 * math.sin(t * 13.4 + ph * 1.7)
-        h_dyn = fh * (0.86 + 0.20 * math.sin(t * 9.2 + ph) + 0.28 * kk)
-        b = len(f_verts)
-        f_verts.append([fx - fw, 0.26, fz])
-        f_verts.append([fx + fw, 0.26, fz])
-        f_verts.append([fx, 0.26, fz + fw * 0.68])
-        f_verts.append([fx, 0.26, fz - fw * 0.68])
-        f_verts.append([fx + sway, 0.26 + h_dyn, fz + sway * 0.30])
-        f_tris.extend(([b, b + 2, b + 4], [b + 2, b + 1, b + 4], [b + 1, b + 3, b + 4], [b + 3, b, b + 4]))
-        f_cols.extend((fcol, fcol * F32(1.08), fcol * F32(0.92), fcol))
-    fv_w = _xform_verts(np.asarray(f_verts, F32), origin, R, sc)
-    rasterize_triangles(
-        fb, cam, fv_w, np.asarray(f_tris, I32), np.asarray(f_cols, F32),
-        mat_ids=MAT_FLAME, light_dir=ldir, cull_back=False, emissive=1.02,
-    )
-
-    # 3. Warm Firebox Glow + 2 Mantel Candle Flames + 10 Rising Embers (batched soft_splat!)
+    # 3. Single Batched soft_splat: Firebox Glow + 2 Mantel Candles + 8 Wreath Fairy Lights + 12 Rising Embers!
     st = fb.get_stamper()
-    n_em = 10
-    p_list = [
-        fire_world_pos,
-        _xform_pt(origin, R, sc, (-1.30, 1.98, 0.34)),
-        _xform_pt(origin, R, sc, (+1.30, 1.98, 0.34)),
-    ]
-    r_list = [0.64 * sc, 0.11 * sc, 0.11 * sc]
-    c_list = [
-        hex_rgb("#ff8a2e") * F32(0.42 * flk),
-        hex_rgb("#ffe072") * F32(0.95 * (0.9 + 0.1 * math.sin(t * 11.0))),
-        hex_rgb("#ffe072") * F32(0.95 * (0.9 + 0.1 * math.sin(t * 11.5 + 1.2))),
-    ]
-    for ei in range(n_em):
-        u = (t * 0.75 + ei / n_em) % 1.0
-        ex = 0.38 * math.sin(ei * 2.3 + t * 2.5)
-        ey = 0.34 + 0.88 * u
-        ez = 0.06 + 0.10 * math.cos(ei * 1.9 + t * 2.0)
-        p_list.append(_xform_pt(origin, R, sc, (ex, ey, ez)))
-        r_list.append((0.048 * (1.0 - 0.55 * u)) * sc)
-        c_list.append(hex_rgb("#ffaa38") * F32(1.15 * math.sin(math.pi * u)))
-    pts_a = np.asarray(p_list, F32)
-    rads_a = np.asarray(r_list, F32)
-    cols_a = np.asarray(c_list, F32)
+    u_em = (t32 * F32(0.78) + em_idx * F32(1.0 / 12.0)) % F32(1.0)
+    em_loc = np.stack(
+        (
+            F32(0.42) * np.sin(em_idx * F32(2.3) + t32 * F32(2.6)),
+            F32(0.34) + F32(0.96) * u_em,
+            F32(0.08) + F32(0.12) * np.cos(em_idx * F32(1.9) + t32 * F32(2.1)),
+        ),
+        axis=-1,
+    )
+    em_w = _xform_verts(em_loc, origin, R, sc)
+
+    pts_a = np.concatenate((static_splat_pts, em_w), axis=0)
     sx, sy, sd, ok = cam.project(pts_a)
     if ok.any():
+        r_stat = np.array([0.82 * sc, 0.14 * sc, 0.14 * sc] + [0.095 * sc] * 8, F32)
+        r_em = (F32(0.052) * (F32(1.0) - F32(0.55) * u_em)) * F32(sc)
+        rads_a = np.concatenate((r_stat, r_em), axis=0)
+
+        tw_wr = F32(0.55) + F32(0.45) * np.sin(t32 * F32(3.6) + np.arange(8, dtype=F32) * F32(1.1))
+        c_top = np.stack(
+            (
+                _COL_FIRE_GLOW * F32(0.54 * flk),
+                _COL_GOLD_CANDLE * F32(1.05 * (0.9 + 0.1 * math.sin(t * 11.0))),
+                _COL_GOLD_CANDLE * F32(1.05 * (0.9 + 0.1 * math.sin(t * 11.5 + 1.2))),
+            ),
+            axis=0,
+        )
+        c_wr = _COL_WREATH_LIGHT[None, :] * tw_wr[:, None]
+        em_fade = np.sin(F32(math.pi) * u_em)
+        c_em = _COL_EMBER_HI[None, :] * (F32(1.22) * em_fade)[:, None]
+        cols_a = np.concatenate((c_top, c_wr, c_em), axis=0)
+
         vi = np.flatnonzero(ok)
         st.soft_splat(
             fb, sx[vi], sy[vi], sd[vi] - F32(0.08),
-            np.clip(cam.pixel_radius(rads_a[vi], sd[vi]), F32(0.55), F32(6.0)),
+            np.clip(cam.pixel_radius(rads_a[vi], sd[vi]), F32(0.55), F32(7.0)),
             cols_a[vi], additive=True, mat_id=MAT_FLAME, depth_test=True,
         )
 
-    return fire_world_pos
+    return fire_w
 
 
 # -----------------------------------------------------------------------------
@@ -1643,22 +2045,20 @@ def _plush_face_surface(lx, ly, lz, base_col):
     """Crisp kawaii smiley face with bold eyes, rosy cheeks & happy grin for VRAM & star plushies!"""
     out = base_col.copy()
     em = np.zeros_like(out)
-    dark = hex_rgb("#0c1414")
-    blush = hex_rgb("#ff6896")
     front = lz > F32(0.22)
     if front.any():
         # Bold cute dark eyes
         e_l = front & (((lx + F32(0.32)) ** 2 + (ly - F32(0.14)) ** 2) < F32(0.032))
         e_r = front & (((lx - F32(0.32)) ** 2 + (ly - F32(0.14)) ** 2) < F32(0.032))
-        out[e_l | e_r] = dark
+        out[e_l | e_r] = _COL_PLUSH_DARK
         # Rosy pink cheek ovals
         bl = front & ((((lx + F32(0.52)) / F32(0.18)) ** 2 + ((ly + F32(0.06)) / F32(0.12)) ** 2) < F32(1.0))
         br = front & ((((lx - F32(0.52)) / F32(0.18)) ** 2 + ((ly + F32(0.06)) / F32(0.12)) ** 2) < F32(1.0))
-        out[bl | br] = blush
-        em[bl | br] = blush * F32(0.20)
+        out[bl | br] = _COL_PLUSH_BLUSH
+        em[bl | br] = _COL_PLUSH_BLUSH * F32(0.20)
         # Bold joyful smile arc
         sm = front & (np.abs(lx) < F32(0.26)) & (np.abs(ly - (F32(-0.22) + F32(1.6) * lx * lx)) < F32(0.072))
-        out[sm] = dark
+        out[sm] = _COL_PLUSH_DARK
     return out, em
 
 
@@ -1696,83 +2096,76 @@ def _draw_gift_surprise(
         )
         draw_ellipsoid_3d(
             fb, cam, _xform_pt(center, R, u_sc, (0.0, 0.0, 0.14)),
-            (0.29 * u_sc, 0.23 * u_sc, 0.12 * u_sc), hex_rgb("#48e482"),
+            (0.29 * u_sc, 0.23 * u_sc, 0.12 * u_sc), _COL_VRAM_FACE,
             rot=R, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls,
             spec=0.16, emissive=0.14, surface_fn=_plush_face_surface,
         )
-        glow_col = hex_rgb("#3cf080")
+        glow_col = _COL_VRAM_GLOW
 
     elif k == "cat_yarn":
         draw_ellipsoid_3d(
-            fb, cam, _xform_pt(center, R, u_sc, (-0.06, 0.02, 0.0)), 0.30 * u_sc, hex_rgb("#dc2038"),
+            fb, cam, _xform_pt(center, R, u_sc, (-0.06, 0.02, 0.0)), 0.30 * u_sc, _COL_YARN_RED,
             rot=(R @ _rot_y(t * 0.8)).astype(F32), mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls,
             spec=0.14, emissive=0.18, surface_fn=_yarn_ball_surface,
         )
         draw_ellipsoid_3d(
-            fb, cam, _xform_pt(center, R, u_sc, (0.25, -0.06, 0.14)), 0.135 * u_sc, hex_rgb("#ffe048"),
+            fb, cam, _xform_pt(center, R, u_sc, (0.25, -0.06, 0.14)), 0.135 * u_sc, _COL_YARN_BELL,
             mat_id=MAT_METAL, light_dir=ldir, point_lights=pls, spec=0.88, spec_power=36.0, emissive=0.36,
         )
         p0 = _xform_pt(center, R, u_sc, (-0.10, -0.18, 0.22))
         p1 = _xform_pt(center, R, u_sc, (0.08, -0.26, 0.38))
         p2 = _xform_pt(center, R, u_sc, (0.24, -0.34, 0.32))
-        draw_line_3d(fb, cam, np.stack((p0, p1)), np.stack((p1, p2)), hex_rgb("#f0344c"), width_px=1.6, mat_id=MAT_CHAR)
-        glow_col = hex_rgb("#ffbe48")
+        draw_line_3d(fb, cam, np.stack((p0, p1)), np.stack((p1, p2)), _COL_YARN_STR, width_px=1.6, mat_id=MAT_CHAR)
+        glow_col = _COL_YARN_GLOW
 
     elif k == "drumsticks":
-        wood = hex_rgb("#f0cf96")
-        tip = hex_rgb("#fff6de")
         for side in (-1.0, 1.0):
             a = _xform_pt(center, R, u_sc, (-side * 0.26, -0.26, 0.0))
             b = _xform_pt(center, R, u_sc, (+side * 0.30, +0.34, 0.04 * side))
             draw_capsule_3d(
-                fb, cam, a, b, 0.048 * u_sc, wood, r1=0.030 * u_sc,
+                fb, cam, a, b, 0.048 * u_sc, _COL_STICK_WOOD, r1=0.030 * u_sc,
                 mat_id=MAT_WOOD, light_dir=ldir, point_lights=pls, spec=0.35, emissive=0.24,
             )
             draw_ellipsoid_3d(
-                fb, cam, b, 0.056 * u_sc, tip, mat_id=MAT_GLOW, light_dir=ldir,
+                fb, cam, b, 0.056 * u_sc, _COL_STICK_TIP, mat_id=MAT_GLOW, light_dir=ldir,
                 point_lights=pls, spec=0.45, emissive=0.42,
             )
         for side in (-1.0, 1.0):
             draw_ellipsoid_3d(
                 fb, cam, _xform_pt(center, R, u_sc, (side * 0.11, 0.04, 0.07)),
-                (0.11 * u_sc, 0.07 * u_sc, 0.06 * u_sc), hex_rgb("#ec263c"),
+                (0.11 * u_sc, 0.07 * u_sc, 0.06 * u_sc), _COL_STICK_BOW,
                 rot=R, mat_id=MAT_GLOW, light_dir=ldir, point_lights=pls, emissive=0.30,
             )
-        glow_col = hex_rgb("#ffd868")
+        glow_col = _COL_STICK_GLOW
 
     elif k == "teapot":
-        cel = hex_rgb("#48d4c2")
-        gold = hex_rgb("#ffe066")
         draw_ellipsoid_3d(
-            fb, cam, center, (0.28 * u_sc, 0.22 * u_sc, 0.26 * u_sc), cel,
+            fb, cam, center, (0.28 * u_sc, 0.22 * u_sc, 0.26 * u_sc), _COL_TEAPOT_CEL,
             rot=R, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls,
             spec=0.72, spec_power=34.0, emissive=0.22,
         )
         draw_ellipsoid_3d(
-            fb, cam, _xform_pt(center, R, u_sc, (0.0, 0.24, 0.0)), 0.08 * u_sc, gold,
+            fb, cam, _xform_pt(center, R, u_sc, (0.0, 0.24, 0.0)), 0.08 * u_sc, _COL_TEAPOT_GOLD,
             mat_id=MAT_METAL, light_dir=ldir, point_lights=pls, spec=0.80, emissive=0.34,
         )
         draw_capsule_3d(
             fb, cam, _xform_pt(center, R, u_sc, (0.20, -0.02, 0.0)),
             _xform_pt(center, R, u_sc, (0.40, 0.18, 0.0)),
-            0.052 * u_sc, cel, r1=0.032 * u_sc, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
+            0.052 * u_sc, _COL_TEAPOT_CEL, r1=0.032 * u_sc, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
         )
         draw_capsule_3d(
             fb, cam, _xform_pt(center, R, u_sc, (-0.22, 0.14, 0.0)),
             _xform_pt(center, R, u_sc, (-0.36, 0.00, 0.0)),
-            0.038 * u_sc, cel, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
+            0.038 * u_sc, _COL_TEAPOT_CEL, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
         )
         draw_capsule_3d(
             fb, cam, _xform_pt(center, R, u_sc, (-0.36, 0.00, 0.0)),
             _xform_pt(center, R, u_sc, (-0.22, -0.14, 0.0)),
-            0.038 * u_sc, cel, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
+            0.038 * u_sc, _COL_TEAPOT_CEL, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls, emissive=0.20,
         )
-        glow_col = hex_rgb("#60f8e8")
+        glow_col = _COL_TEAPOT_GLOW
 
     elif k == "headphones":
-        band = hex_rgb("#242a44")
-        cyan = hex_rgb("#32f0ff")
-        pink = hex_rgb("#ff54d2")
         pts_arc = [
             _xform_pt(center, R, u_sc, (-0.30, -0.02, 0.0)),
             _xform_pt(center, R, u_sc, (-0.22, 0.24, 0.0)),
@@ -1782,20 +2175,20 @@ def _draw_gift_surprise(
         ]
         for i in range(len(pts_arc) - 1):
             draw_capsule_3d(
-                fb, cam, pts_arc[i], pts_arc[i + 1], 0.050 * u_sc, band,
+                fb, cam, pts_arc[i], pts_arc[i + 1], 0.050 * u_sc, _COL_HP_BAND,
                 mat_id=MAT_METAL, light_dir=ldir, point_lights=pls, spec=0.45,
             )
         draw_ellipsoid_3d(
             fb, cam, _xform_pt(center, R, u_sc, (-0.31, -0.06, 0.0)),
-            (0.12 * u_sc, 0.19 * u_sc, 0.16 * u_sc), cyan, rot=R,
+            (0.12 * u_sc, 0.19 * u_sc, 0.16 * u_sc), _COL_HP_CYAN, rot=R,
             mat_id=MAT_GLOW, light_dir=ldir, point_lights=pls, spec=0.65, emissive=0.52,
         )
         draw_ellipsoid_3d(
             fb, cam, _xform_pt(center, R, u_sc, (+0.31, -0.06, 0.0)),
-            (0.12 * u_sc, 0.19 * u_sc, 0.16 * u_sc), pink, rot=R,
+            (0.12 * u_sc, 0.19 * u_sc, 0.16 * u_sc), _COL_HP_PINK, rot=R,
             mat_id=MAT_GLOW, light_dir=ldir, point_lights=pls, spec=0.65, emissive=0.52,
         )
-        glow_col = hex_rgb("#96a8ff")
+        glow_col = _COL_HP_GLOW
 
     elif k == "star_plush":
         sv, st_i, sc_a, sm_a, se_a = _STAR_PLUSH_TMPL
@@ -1805,14 +2198,14 @@ def _draw_gift_surprise(
         )
         draw_ellipsoid_3d(
             fb, cam, _xform_pt(center, R, u_sc, (0.0, 0.0, 0.10)),
-            (0.21 * u_sc, 0.19 * u_sc, 0.10 * u_sc), hex_rgb("#ffda54"),
+            (0.21 * u_sc, 0.19 * u_sc, 0.10 * u_sc), _COL_STAR_FACE,
             rot=R, mat_id=MAT_CHAR, light_dir=ldir, point_lights=pls,
             spec=0.14, emissive=0.16, surface_fn=_plush_face_surface,
         )
-        glow_col = hex_rgb("#ffe064")
+        glow_col = _COL_STAR_GLOW
 
     else:
-        glow_col = hex_rgb("#ffe278")
+        glow_col = _COL_GOLD_STAR
 
     sx, sy, sd, ok = cam.project(center)
     if bool(ok):
@@ -1844,8 +2237,8 @@ def draw_gift_box_3d(
         sx = sy = sz = max(float(size), 0.05)
     else:
         sx, sy, sz = (max(float(v), 0.05) for v in size)
-    bcol = _to_rgb(box_col, hex_rgb("#d62839"))
-    rcol = _to_rgb(ribbon_col, hex_rgb("#ffd152"))
+    bcol = _to_rgb(box_col, _COL_GIFT_DEF_BOX)
+    rcol = _to_rgb(ribbon_col, _COL_GIFT_DEF_RIB)
     ldir, pls = _prep_lights(light_dir, point_lights)
     R = _rot_y(float(yaw))
 
@@ -2017,6 +2410,7 @@ def draw_cocoa_mug_3d(
     goblet: bool = False,
     light_dir=(0.3, 0.85, 0.4),
     point_lights=None,
+    steam_collector: list | None = None,
 ) -> None:
     """Festive cocoa mug with marshmallows & rising steam (or golden holiday goblet)."""
     origin = v3(pos)
@@ -2026,51 +2420,133 @@ def draw_cocoa_mug_3d(
     if goblet:
         gv, gt, gc, gm, ge = _GOBLET_TMPL
         rasterize_triangles(
-            fb, cam, _xform_verts(gv, origin, R, 1.0), gt, gc, mat_ids=gm,
+            fb, cam, _xform_verts(gv, origin, R, 1.08), gt, gc, mat_ids=gm,
             light_dir=ldir, point_lights=pls, cull_back=True,
-            emissive=ge, spec_strength=0.78, spec_power=34.0,
+            emissive=ge, spec_strength=0.80, spec_power=34.0,
         )
-        steam_y = 0.13
+        steam_y = 0.14
     else:
         mv, mt, mc, mm, me, tint_mask = _MUG_TMPL
-        col = _to_rgb(mug_col, hex_rgb("#d62b3b"))
+        col = _to_rgb(mug_col, _COL_MUG_DEF)
         cols = mc.copy()
         cols[tint_mask] = cols[tint_mask] * col[None, :]
         em = me.copy()
-        em[tint_mask] = cols[tint_mask] * F32(0.18)
+        em[tint_mask] = cols[tint_mask] * F32(0.24)
         rasterize_triangles(
-            fb, cam, _xform_verts(mv, origin, R, 1.0), mt, cols, mat_ids=mm,
+            fb, cam, _xform_verts(mv, origin, R, 1.12), mt, cols, mat_ids=mm,
             light_dir=ldir, point_lights=pls, cull_back=True,
-            emissive=em, spec_strength=0.42, spec_power=28.0,
+            emissive=em, spec_strength=0.45, spec_power=28.0,
         )
-        steam_y = 0.09
+        steam_y = 0.10
 
     if steam:
         n_st = 3
-        s_pts = np.empty((n_st, 3), F32)
-        s_rad = np.empty(n_st, F32)
-        s_col = np.empty((n_st, 3), F32)
-        for i in range(n_st):
-            u = (t * 0.72 + i / n_st) % 1.0
-            s_pts[i] = origin + v3(
-                0.036 * math.sin(t * 3.0 + i * 2.1 + u * 5.0),
-                steam_y + 0.25 * u,
-                0.025 * math.cos(t * 2.5 + i * 1.7),
-            )
-            s_rad[i] = 0.044 + 0.038 * u
-            s_col[i] = hex_rgb("#f4f8ff") * F32(0.48 * math.sin(math.pi * u))
+        t32 = F32(t)
+        ii = np.arange(n_st, dtype=F32)
+        u = (t32 * F32(0.75) + ii * F32(1.0 / n_st)) % F32(1.0)
+        s_pts = origin[None, :] + np.stack(
+            (
+                F32(0.040) * np.sin(t32 * F32(3.0) + ii * F32(2.1) + u * F32(5.0)),
+                F32(steam_y) + F32(0.28) * u,
+                F32(0.025) * np.cos(t32 * F32(2.5) + ii * F32(1.7)),
+            ),
+            axis=-1,
+        )
+        s_rad = F32(0.048) + F32(0.042) * u
+        s_col = _COL_STEAM[None, :] * (F32(0.55) * np.sin(F32(math.pi) * u))[:, None]
+        if steam_collector is not None:
+            steam_collector.append((s_pts, s_rad, s_col))
+            return
         sx, sy, sd, ok = cam.project(s_pts)
         if ok.any():
             vi = np.flatnonzero(ok)
             fb.get_stamper().soft_splat(
                 fb, sx[vi], sy[vi], sd[vi] - F32(0.05),
-                np.clip(cam.pixel_radius(s_rad[vi], sd[vi]), F32(0.70), F32(2.2)),
+                np.clip(cam.pixel_radius(s_rad[vi], sd[vi]), F32(0.70), F32(2.4)),
                 s_col[vi], additive=True, mat_id=None, depth_test=True,
             )
 
 
+def draw_cocoa_mugs_batch_3d(
+    fb: FrameBuffer3D,
+    cam: Camera3D,
+    mug_specs: Sequence[tuple[np.ndarray, float, np.ndarray, float, bool]],
+    light_dir=(0.3, 0.85, 0.4),
+    point_lights=None,
+    steam_collector: list | None = None,
+) -> None:
+    """Render all held cocoa mugs & golden goblets in ONE batched `rasterize_triangles` call!
+
+    Each entry in `mug_specs` is `(pos3, yaw, mug_col3, t_phase, is_goblet)`.
+    """
+    if not mug_specs:
+        return
+    ldir, pls = _prep_lights(light_dir, point_lights)
+    mv, mt, mc, mm, me, tint_mask = _MUG_TMPL
+    gv, gt, gc, gm, ge = _GOBLET_TMPL
+
+    v_parts: list[np.ndarray] = []
+    t_parts: list[np.ndarray] = []
+    c_parts: list[np.ndarray] = []
+    m_parts: list[np.ndarray] = []
+    e_parts: list[np.ndarray] = []
+    v_off = 0
+    ii = np.arange(3, dtype=F32)
+
+    for pos, yaw, mug_col, t_ph, is_gob in mug_specs:
+        origin = v3(pos)
+        R = _rot_y(float(yaw))
+        if is_gob:
+            v_parts.append(_xform_verts(gv, origin, R, 1.08))
+            t_parts.append(gt + I32(v_off))
+            c_parts.append(gc)
+            m_parts.append(gm)
+            e_parts.append(ge)
+            v_off += len(gv)
+            steam_y = 0.14
+        else:
+            col = _to_rgb(mug_col, _COL_MUG_DEF)
+            cols = mc.copy()
+            cols[tint_mask] = cols[tint_mask] * col[None, :]
+            em = me.copy()
+            em[tint_mask] = cols[tint_mask] * F32(0.24)
+            v_parts.append(_xform_verts(mv, origin, R, 1.12))
+            t_parts.append(mt + I32(v_off))
+            c_parts.append(cols)
+            m_parts.append(mm)
+            e_parts.append(em)
+            v_off += len(mv)
+            steam_y = 0.10
+
+        if steam_collector is not None:
+            t32 = F32(t_ph)
+            u = (t32 * F32(0.75) + ii * F32(1.0 / 3.0)) % F32(1.0)
+            s_pts = origin[None, :] + np.stack(
+                (
+                    F32(0.040) * np.sin(t32 * F32(3.0) + ii * F32(2.1) + u * F32(5.0)),
+                    F32(steam_y) + F32(0.28) * u,
+                    F32(0.025) * np.cos(t32 * F32(2.5) + ii * F32(1.7)),
+                ),
+                axis=-1,
+            )
+            s_rad = F32(0.048) + F32(0.042) * u
+            s_col = _COL_STEAM[None, :] * (F32(0.55) * np.sin(F32(math.pi) * u))[:, None]
+            steam_collector.append((s_pts, s_rad, s_col))
+
+    rasterize_triangles(
+        fb, cam,
+        np.concatenate(v_parts, axis=0),
+        np.concatenate(t_parts, axis=0),
+        np.concatenate(c_parts, axis=0),
+        mat_ids=np.concatenate(m_parts, axis=0),
+        light_dir=ldir, point_lights=pls, cull_back=True,
+        emissive=np.concatenate(e_parts, axis=0),
+        spec_strength=0.58, spec_power=30.0,
+    )
+
+
 # -----------------------------------------------------------------------------
-# 8. Tangled 3D Fairy-Light Strand (for Claude on the Ladder & Tree Decorating!)
+# 8. Tangled 3D Fairy-Light Strand, Lush Ceiling Swag Garlands & Batched 3D Hearts
 # -----------------------------------------------------------------------------
 def draw_tangled_lights_3d(
     fb: FrameBuffer3D,
@@ -2080,34 +2556,27 @@ def draw_tangled_lights_3d(
     beat: float = 0.0,
     bulb_scale: float = 1.0,
     active: float = 1.0,
+    draw_wire: bool = True,
 ) -> None:
-    """Smooth 3D fairy-light wire connecting `points` with glowing multicolored bulbs."""
+    """Smooth vectorized 3D fairy-light wire connecting `points` with glowing multicolored bulbs."""
     pts = np.asarray(points, F32)
     if pts.ndim != 2 or len(pts) < 2 or pts.shape[1] != 3:
         return
 
-    sub_n = 2 if len(pts) > 6 else 3
-    n_seg = len(pts) - 1
-    wire = np.empty((n_seg * sub_n + 1, 3), F32)
-    for i in range(n_seg):
-        p0, p1 = pts[i], pts[i + 1]
-        span = float(np.linalg.norm(p1 - p0))
-        sag = min(0.14, span * 0.16)
-        for k in range(sub_n):
-            u = k / sub_n
-            pt = p0 * F32(1.0 - u) + p1 * F32(u)
-            pt[1] -= F32(4.0 * sag * u * (1.0 - u))
-            wire[i * sub_n + k] = pt
-    wire[-1] = pts[-1]
+    p0 = pts[:-1]
+    p1 = pts[1:]
+    spans = np.linalg.norm(p1 - p0, axis=-1)
+    sags = np.minimum(F32(0.14), spans * F32(0.16))
+    mids = (p0 + p1) * F32(0.5)
+    mids[:, 1] -= sags
 
-    draw_line_3d(
-        fb, cam, wire[:-1], wire[1:], hex_rgb("#1c3c26"),
-        width_px=1.0, mat_id=MAT_FOLIAGE, additive=False, alpha=0.88,
-    )
+    if draw_wire:
+        draw_line_3d(
+            fb, cam, p0, p1, _COL_WIRE_DARK,
+            width_px=1.0, mat_id=MAT_FOLIAGE, additive=False, alpha=0.88,
+        )
 
-    bulb_pts = wire[1::2]
-    if len(bulb_pts) == 0:
-        bulb_pts = wire
+    bulb_pts = mids
     nb = len(bulb_pts)
     act = float(max(0.0, min(1.5, active)))
     bt = float(max(0.0, min(1.5, beat)))
@@ -2130,28 +2599,200 @@ def draw_tangled_lights_3d(
         return
 
     ph = np.arange(nb, dtype=F32)[vi] * F32(0.95)
-    tw = (F32(0.56) + F32(0.44) * np.sin(F32(t * 4.2) - ph)) * F32(act * (0.88 + 0.34 * bt))
+    tw = (F32(0.62) + F32(0.38) * np.sin(F32(t * 4.4) - ph)) * F32(act * (0.96 + 0.36 * bt))
     bcol = base_c[vi] * tw[:, None]
     st.soft_splat(
         fb, bx[vi], by[vi], bd[vi] - F32(0.05),
-        np.clip(cam.pixel_radius(0.145 * bsc, bd[vi]), F32(1.1), F32(3.2)),
-        bcol * F32(0.48), additive=True, mat_id=MAT_GLOW, depth_test=True,
+        np.clip(cam.pixel_radius(0.175 * bsc, bd[vi]), F32(1.2), F32(3.6)),
+        bcol * F32(0.56), additive=True, mat_id=MAT_GLOW, depth_test=True,
     )
     st.soft_splat(
         fb, bx[vi], by[vi], bd[vi] - F32(0.08),
-        np.clip(cam.pixel_radius(0.056 * bsc, bd[vi]), F32(0.60), F32(1.45)),
-        bcol * F32(0.82) + F32(0.28 * min(act, 1.0)),
+        np.clip(cam.pixel_radius(0.068 * bsc, bd[vi]), F32(0.65), F32(1.60)),
+        bcol * F32(0.88) + F32(0.34 * min(act, 1.0)),
         additive=True, mat_id=MAT_GLOW, depth_test=True,
+    )
+
+
+_GARLAND_SWAG_CACHE: dict[tuple, tuple] = {}
+
+
+def _get_swag_garland(x0: float, x1: float, y_top: float, z: float, sag: float, n_swags: int, with_pine: bool):
+    key = (round(x0, 2), round(x1, 2), round(y_top, 2), round(z, 2), round(sag, 2), int(n_swags), bool(with_pine))
+    cached = _GARLAND_SWAG_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_GARLAND_SWAG_CACHE) >= 8:
+        _GARLAND_SWAG_CACHE.clear()
+
+    mp = _MeshPack()
+    pine_a = hex_rgb("#16582e")
+    pine_b = hex_rgb("#247840")
+    bow_r = hex_rgb("#e02038")
+    bow_hi = hex_rgb("#ff5268")
+    gold_pin = hex_rgb("#ffd658")
+
+    bulbs_list: list[list[float]] = []
+    n_per = 10
+    span_x = (x1 - x0) / n_swags
+    for si in range(n_swags):
+        sx0 = x0 + si * span_x
+        sx1 = sx0 + span_x
+        for k in range(n_per):
+            u = k / n_per
+            u_next = (k + 1) / n_per
+            px0 = sx0 + span_x * u
+            py0 = y_top - sag * 4.0 * u * (1.0 - u)
+            px1 = sx0 + span_x * u_next
+            py1 = y_top - sag * 4.0 * u_next * (1.0 - u_next)
+            if with_pine:
+                pc = pine_a if ((si * n_per + k) % 2 == 0) else pine_b
+                mp.add_prism_seg((px0, py0, z), (px1, py1, z), 0.085, 0.085, pc, mat=MAT_FOLIAGE, emissive=0.08)
+            else:
+                mp.add_prism_seg((px0, py0, z), (px1, py1, z), 0.022, 0.022, _COL_WIRE_DARK, mat=MAT_METAL)
+            if k % 2 == 1:
+                bulbs_list.append([0.5 * (px0 + px1), 0.5 * (py0 + py1) - 0.05, z + 0.07])
+        # Crimson bow at each interior & outer swag pin!
+        if with_pine:
+            for side in (-1.0, 1.0):
+                mp.add_octa(sx0 + side * 0.13, y_top - 0.02, z + 0.08, 0.12, 0.075, 0.05, bow_r, mat=MAT_CHAR, emissive=0.22)
+            mp.add_octa(sx0, y_top - 0.02, z + 0.10, 0.065, 0.065, 0.05, bow_hi, mat=MAT_GLOW, emissive=0.35)
+    if with_pine:
+        for side in (-1.0, 1.0):
+            mp.add_octa(x1 + side * 0.13, y_top - 0.02, z + 0.08, 0.12, 0.075, 0.05, bow_r, mat=MAT_CHAR, emissive=0.22)
+        mp.add_octa(x1, y_top - 0.02, z + 0.10, 0.065, 0.065, 0.05, gold_pin, mat=MAT_GLOW, emissive=0.35)
+
+    mv, mt, mc, mm, me = mp.build()
+    mn = _compute_tri_normals(mv, mt)
+    mv, mt, mc, mm, me, mn = _cull_front_mesh(mv, mt, mc, mm, me, mn, nz_min=-0.50, ny_min=-0.95)
+    bulbs = np.asarray(bulbs_list, F32)
+    nb = len(bulbs)
+    b_cols = _LIGHT_PALETTE[np.arange(nb) % len(_LIGHT_PALETTE)]
+    b_ph = np.arange(nb, dtype=F32) * F32(0.85)
+    res = (mv, mt, mc, mm, me, mn, bulbs, b_cols, b_ph)
+    _GARLAND_SWAG_CACHE[key] = res
+    return res
+
+
+def draw_festive_garland_3d(
+    fb: FrameBuffer3D,
+    cam: Camera3D,
+    x0: float,
+    x1: float,
+    y_top: float,
+    z: float,
+    sag: float = 0.52,
+    n_swags: int = 3,
+    with_pine: bool = True,
+    t: float = 0.0,
+    beat: float = 0.0,
+    active: float = 1.0,
+    light_dir=(0.2, 0.8, 0.55),
+    include_static: bool = True,
+    include_dynamic: bool = True,
+) -> None:
+    """Lush pre-cached scalloped evergreen & glowing fairy-light swag garland (1 mesh + 1 splat!)."""
+    mv, mt, mc, mm, me, mn, bulbs, b_cols, b_ph = _get_swag_garland(x0, x1, y_top, z, sag, n_swags, with_pine)
+    if include_static:
+        rasterize_triangles(
+            fb, cam, mv, mt, mc, normals=mn, mat_ids=mm,
+            light_dir=light_dir, light_col=(1.0, 0.94, 0.82),
+            amb_sky=(0.30, 0.28, 0.34), amb_gnd=(0.18, 0.14, 0.12),
+            cull_back=True, emissive=me, spec_strength=0.16,
+        )
+    if not include_dynamic or active <= 0.02:
+        return
+    bx, by, bd, ok = cam.project(bulbs)
+    if not ok.any():
+        return
+    vi = np.flatnonzero(ok)
+    tw = (F32(0.64) + F32(0.36) * np.sin(F32(t * 3.8) - b_ph[vi])) * F32(active * (0.98 + 0.32 * beat))
+    cols = b_cols[vi] * tw[:, None]
+    # Merge halo + bright core into ONE single soft_splat call!
+    bxs = np.concatenate((bx[vi], bx[vi]), axis=0)
+    bys = np.concatenate((by[vi], by[vi]), axis=0)
+    bds = np.concatenate((bd[vi] - F32(0.06), bd[vi] - F32(0.10)), axis=0)
+    r1 = np.clip(cam.pixel_radius(0.22, bd[vi]), F32(1.4), F32(3.8))
+    r2 = np.clip(cam.pixel_radius(0.085, bd[vi]), F32(0.75), F32(1.65))
+    c_all = np.concatenate((cols * F32(0.55), cols * F32(0.88) + F32(0.32 * min(active, 1.0))), axis=0)
+    fb.get_stamper().soft_splat(
+        fb, bxs, bys, bds, np.concatenate((r1, r2), axis=0),
+        c_all, additive=True, mat_id=MAT_GLOW, depth_test=True,
+    )
+
+
+def _build_heart_unit_mesh():
+    """Plump sculpted 3D heart template (24 tris) for ultra-fast single-batch floating hearts!"""
+    mp = _MeshPack()
+    white = np.ones(3, F32)
+    mp.add_octa(-0.24, 0.14, 0.0, 0.28, 0.28, 0.20, white, mat=MAT_GLOW)
+    mp.add_octa(+0.24, 0.14, 0.0, 0.28, 0.28, 0.20, white, mat=MAT_GLOW)
+    mp.add_prism_seg((0.0, 0.10, 0.0), (0.0, -0.42, 0.0), 0.32, 0.04, white, mat=MAT_GLOW)
+    return mp.build()
+
+
+_HEART_UNIT = _build_heart_unit_mesh()
+
+
+def draw_hearts_batch_3d(
+    fb: FrameBuffer3D,
+    cam: Camera3D,
+    hearts_spec: Sequence[tuple[np.ndarray, float, float, np.ndarray, float]],
+    light_dir=(0.25, 0.72, 0.65),
+) -> None:
+    """Render all active 3D floating hearts in ONE batched `rasterize_triangles` call!
+
+    Each item in `hearts_spec` is `(center3, scale, yaw, color3, emissive_gain)`.
+    """
+    if not hearts_spec:
+        return
+    hv, ht, hc, hm, _ = _HEART_UNIT
+    nv = len(hv)
+    nt = len(ht)
+    v_parts = []
+    t_parts = []
+    c_parts = []
+    e_parts = []
+    v_off = 0
+    for center, sc, yaw, col, em_g in hearts_spec:
+        if sc < 0.04:
+            continue
+        R = _rot_y(float(yaw))
+        v_parts.append(_xform_verts(hv, v3(center), R, float(sc)))
+        t_parts.append(ht + I32(v_off))
+        c_i = hc * v3(col)[None, :]
+        c_parts.append(c_i)
+        e_parts.append(c_i * F32(em_g))
+        v_off += nv
+    if not v_parts:
+        return
+    rasterize_triangles(
+        fb, cam,
+        np.concatenate(v_parts, axis=0),
+        np.concatenate(t_parts, axis=0),
+        np.concatenate(c_parts, axis=0),
+        mat_ids=MAT_GLOW,
+        light_dir=light_dir,
+        cull_back=True,
+        emissive=np.concatenate(e_parts, axis=0),
+        spec_strength=0.45,
     )
 
 
 # -----------------------------------------------------------------------------
 # 9. Overhead Double-Strand Festive Catenary Lights (`draw_lmg_lights_3d`)
 # -----------------------------------------------------------------------------
-_LMG_U1_WIRE = np.linspace(0.0, 1.0, 13, dtype=F32)
-_LMG_U2_WIRE = np.linspace(0.0, 1.0, 17, dtype=F32)
+_LMG_U1_WIRE = np.linspace(0.0, 1.0, 11, dtype=F32)
+_LMG_U2_WIRE = np.linspace(0.0, 1.0, 15, dtype=F32)
 _LMG_U1_BULB = np.linspace(0.04, 0.96, 20, dtype=F32)
 _LMG_U2_BULB = np.linspace(0.04, 0.96, 24, dtype=F32)
+_LMG_Y1_WIRE = (-F32(1.84) * _LMG_U1_WIRE * (F32(1.0) - _LMG_U1_WIRE)).astype(F32)
+_LMG_Y2_WIRE = (-(F32(0.22) + F32(0.54) * np.abs(np.sin(_LMG_U2_WIRE * F32(math.tau))))).astype(F32)
+_LMG_Y1_BULB = (-F32(1.84) * _LMG_U1_BULB * (F32(1.0) - _LMG_U1_BULB)).astype(F32)
+_LMG_Y2_BULB = (-(F32(0.22) + F32(0.54) * np.abs(np.sin(_LMG_U2_BULB * F32(math.tau))))).astype(F32)
+_LMG_NB = len(_LMG_U1_BULB) + len(_LMG_U2_BULB)
+_LMG_BASE_COLS = _LIGHT_PALETTE[np.arange(_LMG_NB) % len(_LIGHT_PALETTE)]
+_LMG_PHASES = (np.arange(_LMG_NB, dtype=F32) * F32(0.62)).astype(F32)
 
 
 def draw_lmg_lights_3d(
@@ -2173,14 +2814,14 @@ def draw_lmg_lights_3d(
     a = float(max(0.0, min(1.0, active_alpha)))
     bt = float(max(0.0, min(1.5, beat)))
 
-    # Lean 12+16 wire segments (zero glow overhead; 44 bright fairy bulbs carry the lush bloom!)
+    # Lean pre-indexed wire segments (zero per-frame sin/hex_rgb overhead!)
     s1 = anc[None, :] + rdir[None, :] * ((_LMG_U1_WIRE - F32(0.5)) * F32(w))[:, None]
-    s1[:, 1] -= F32(1.84) * _LMG_U1_WIRE * (F32(1.0) - _LMG_U1_WIRE)
+    s1[:, 1] += _LMG_Y1_WIRE
 
     s2 = anc[None, :] + rdir[None, :] * ((_LMG_U2_WIRE - F32(0.5)) * F32(w))[:, None]
-    s2[:, 1] -= F32(0.22) + F32(0.54) * np.abs(np.sin(_LMG_U2_WIRE * F32(math.tau)))
+    s2[:, 1] += _LMG_Y2_WIRE
 
-    wire_col = hex_rgb("#1c3424") * F32(1.0 - 0.5 * a) + hex_rgb("#c49646") * F32(0.5 * a)
+    wire_col = _COL_WIRE_LMG_OFF * F32(1.0 - 0.5 * a) + _COL_WIRE_LMG_ON * F32(0.5 * a)
     p0 = np.concatenate((s1[:-1], s2[:-1]), axis=0)
     p1 = np.concatenate((s1[1:], s2[1:]), axis=0)
     draw_line_3d(
@@ -2192,33 +2833,30 @@ def draw_lmg_lights_3d(
         return
 
     b1 = anc[None, :] + rdir[None, :] * ((_LMG_U1_BULB - F32(0.5)) * F32(w))[:, None]
-    b1[:, 1] -= F32(1.84) * _LMG_U1_BULB * (F32(1.0) - _LMG_U1_BULB)
+    b1[:, 1] += _LMG_Y1_BULB
     b2 = anc[None, :] + rdir[None, :] * ((_LMG_U2_BULB - F32(0.5)) * F32(w))[:, None]
-    b2[:, 1] -= F32(0.22) + F32(0.54) * np.abs(np.sin(_LMG_U2_BULB * F32(math.tau)))
+    b2[:, 1] += _LMG_Y2_BULB
 
     bulbs = np.concatenate((b1, b2), axis=0)
-    nb = len(bulbs)
     bx, by, bd, ok = cam.project(bulbs)
     if not ok.any():
         return
     vi = np.flatnonzero(ok)
 
-    idx = np.arange(nb)[vi]
-    base_c = _LIGHT_PALETTE[idx % len(_LIGHT_PALETTE)]
-    chase = F32(0.52) + F32(0.48) * np.sin(F32(t * 4.6) - idx.astype(F32) * F32(0.62))
-    gain = chase * F32(a * (0.92 + 0.36 * bt))
-    bcol = base_c * gain[:, None]
+    chase = F32(0.52) + F32(0.48) * np.sin(F32(t * 4.6) - _LMG_PHASES[vi])
+    gain = chase * F32(a * (0.94 + 0.36 * bt))
+    bcol = _LMG_BASE_COLS[vi] * gain[:, None]
 
     st = fb.get_stamper()
     st.soft_splat(
         fb, bx[vi], by[vi], bd[vi] - F32(0.06),
         np.clip(cam.pixel_radius(0.25, bd[vi]), F32(1.4), F32(4.2)),
-        bcol * F32(0.46), additive=True, mat_id=MAT_GLOW, depth_test=True,
+        bcol * F32(0.48), additive=True, mat_id=MAT_GLOW, depth_test=True,
     )
     st.soft_splat(
         fb, bx[vi], by[vi], bd[vi] - F32(0.10),
         np.clip(cam.pixel_radius(0.095, bd[vi]), F32(0.75), F32(1.85)),
-        bcol * F32(0.85) + F32(0.32 * a), additive=True, mat_id=MAT_STAR, depth_test=True,
+        bcol * F32(0.86) + F32(0.32 * a), additive=True, mat_id=MAT_STAR, depth_test=True,
     )
 
 
@@ -2267,7 +2905,7 @@ def draw_lmg_lights_overlay(canvas, active_alpha: float, t: float, beat: float) 
     y_top, y_mid, y_bot = 4, 5, 6
 
     # Soft feathered dark velvet backing (gentler on outer rows 4 & 6, deeper behind row 5 text!)
-    tint = np.array([0.16, 0.06, 0.08], F32)
+    tint = _COL_VELVET_TINT
     canvas.shade(x0, y_top, bw, 1, factor=1.0 - 0.42 * a_s, tint=tint, tint_amt=0.07 * a_s)
     canvas.shade(x0, y_bot, bw, 1, factor=1.0 - 0.42 * a_s, tint=tint, tint_amt=0.07 * a_s)
     canvas.shade(x0 - 2, y_mid, 2, 1, factor=1.0 - 0.36 * a_s, tint=tint, tint_amt=0.06 * a_s)
@@ -2345,7 +2983,10 @@ __all__ = [
     "draw_gift_box_3d",
     "draw_step_ladder_3d",
     "draw_cocoa_mug_3d",
+    "draw_cocoa_mugs_batch_3d",
     "draw_tangled_lights_3d",
+    "draw_festive_garland_3d",
+    "draw_hearts_batch_3d",
     "draw_lmg_lights_3d",
     "draw_lmg_lights_overlay",
 ]

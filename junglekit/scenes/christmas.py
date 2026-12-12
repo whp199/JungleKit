@@ -68,24 +68,25 @@ from ._gfx3d import (
     MAT_WOOD,
     Camera3D,
     FrameBuffer3D,
-    add_bloom,
-    apply_vignette,
     blit_semantic,
     draw_capsule_3d,
     draw_ellipsoid_3d,
     draw_line_3d,
+    draw_volumetric_beam_3d,
     hex_rgb,
     normalize3,
     rasterize_triangles,
-    tonemap_soft,
     v3,
 )
 from .base import Scene
 from .christmas_props import (
     draw_christmas_tree_3d,
     draw_cocoa_mug_3d,
+    draw_cocoa_mugs_batch_3d,
+    draw_festive_garland_3d,
     draw_gift_box_3d,
     draw_hearth_and_stockings_3d,
+    draw_hearts_batch_3d,
     draw_lmg_lights_3d,
     draw_lmg_lights_overlay,
     draw_nativity_set_3d,
@@ -103,17 +104,53 @@ ROOM_CEIL_Y = 6.20
 TREE_POS = np.array([0.00, 0.0, -2.65], F32)
 TREE_SCALE = 0.88
 
-HEARTH_POS = np.array([-4.30, 0.0, -3.55], F32)
-HEARTH_YAW = 0.44
+HEARTH_POS = np.array([-4.55, 0.0, -3.50], F32)
+HEARTH_YAW = 0.50
 HEARTH_SCALE = 0.96
 
-NATIVITY_POS = np.array([3.78, 0.0, -2.35], F32)
-NATIVITY_YAW = -0.46
+NATIVITY_POS = np.array([4.05, 0.0, -2.50], F32)
+NATIVITY_YAW = -0.50
 NATIVITY_SCALE = 0.96
 
 LADDER_POS = np.array([-1.36, 0.0, -1.58], F32)
 LADDER_YAW = 0.56
 LADDER_SCALE = 0.86
+
+# Pre-hoisted float32 color constants (zero per-frame hex_rgb allocations!)
+_C_AURORA_A = hex_rgb("#2af2be")
+_C_AURORA_B = hex_rgb("#9a62ff")
+_C_STAR_BETH = hex_rgb("#ffea98")
+_C_PINE_DK = hex_rgb("#0b1c2a")
+_C_PINE_SN = hex_rgb("#a8cae6")
+_C_HILL_SN = hex_rgb("#243958")
+_C_HILL_RIM = hex_rgb("#8eb2d4")
+_C_COT_ROOF = hex_rgb("#dceafa")
+_C_COT_WALL = hex_rgb("#1c1a2a")
+_C_COT_WIN = hex_rgb("#ffbe54")
+_C_FROST = hex_rgb("#c8e2ff")
+_C_MARBLE_SPEC = hex_rgb("#ffde9c")
+_C_SNOW_SPARK = hex_rgb("#ffffff")
+_C_WHITE = np.ones(3, F32)
+_C_LAMP_GLOW = hex_rgb("#ffc85c")
+_C_SCONCE_FLAME = hex_rgb("#ffcb62")
+_C_CANDLE_HALO = hex_rgb("#ffd870")
+_C_CLAUDE_ORN = hex_rgb("#ffd644")
+_C_MANGER_GLOW = hex_rgb("#ffd678")
+_C_EMBER_A = hex_rgb("#ff9830")
+_C_EMBER_B = hex_rgb("#ffe066")
+_C_EMBER_INIT = hex_rgb("#ffbc48")
+_C_NAT_DUST_A = hex_rgb("#ffe688")
+_C_NAT_DUST_B = hex_rgb("#fff8e4")
+_C_RUG_HOLLY = hex_rgb("#1c6238")
+_C_STAR_PAL = np.array([[1.00, 0.98, 0.90], [0.76, 0.90, 1.00], [1.00, 0.88, 0.72]], F32)
+_C_BAUBLE_PAL = (hex_rgb("#ffd854"), hex_rgb("#ff5668"), _C_WHITE)
+_C_GIFT_PAL = (hex_rgb("#ffe064"), hex_rgb("#ff76b8"), hex_rgb("#68ecff"), _C_WHITE)
+_C_TOAST_PAL = (hex_rgb("#ffe470"), hex_rgb("#fff8dc"), hex_rgb("#ffae48"))
+_C_HEART_PAL = (hex_rgb("#ff5ea2"), hex_rgb("#ff92c8"), hex_rgb("#ffd658"))
+_CHAR_LIGHT_DIR = normalize3((0.18, 0.46, 0.87))
+_PROP_LIGHT_DIR = normalize3((0.22, 0.78, 0.58))
+_HEART_LIGHT_DIR = normalize3((0.25, 0.72, 0.65))
+_LUMA3 = np.array([0.2126, 0.7152, 0.0722], F32)
 
 ALL_FRIENDS: tuple[str, ...] = (
     "gemma",
@@ -329,6 +366,33 @@ _CANDLE_POSITIONS: tuple[tuple[float, float], ...] = (
     (5.55, -1.90),
 )
 
+# Warm glowing cabin sconces in cozy_lodge (back pillars + left/right side walls!)
+_LODGE_SCONCE_POS = np.array(
+    [
+        [-3.15, 3.48, -4.80],
+        [+3.15, 3.48, -4.80],
+        [-6.95, 3.30, -1.45],
+        [+6.95, 3.30, -1.45],
+    ],
+    dtype=F32,
+)
+
+# All 12 sanctuary candelabra flame tips in starlight_chapel
+_CHAPEL_CANDLE_FLAMES = np.array(
+    [
+        [cx + ox, 2.24, cz]
+        for (cx, cz) in _CANDLE_POSITIONS
+        for ox in (-0.22, 0.0, 0.22)
+    ],
+    dtype=F32,
+)
+
+# All 4 Victorian streetlamp lantern centers in snowy_courtyard
+_COURTYARD_LAMP_CENTERS = np.array(
+    [[lx, 3.88, lz] for (lx, lz) in _LAMP_POSITIONS],
+    dtype=F32,
+)
+
 # -----------------------------------------------------------------------------
 # Small Math, Mesh Builder & 3D Helper Primitives (Zero Cross-Scene Coupling)
 # -----------------------------------------------------------------------------
@@ -465,21 +529,21 @@ class _StaticMeshPack:
         self._e.append(np.full(nt, emissive, F32))
         self._vc += 2 * n_seg
 
-    def build(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        return (
-            np.concatenate(self._v, axis=0).astype(F32),
-            np.concatenate(self._t, axis=0).astype(I32),
-            np.concatenate(self._c, axis=0).astype(F32),
-            np.concatenate(self._m, axis=0).astype(U8),
-            np.concatenate(self._e, axis=0).astype(F32),
-        )
+    def build(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        v = np.concatenate(self._v, axis=0).astype(F32)
+        t = np.concatenate(self._t, axis=0).astype(I32)
+        c = np.concatenate(self._c, axis=0).astype(F32)
+        m = np.concatenate(self._m, axis=0).astype(U8)
+        e = np.concatenate(self._e, axis=0).astype(F32)
+        nrm = normalize3(np.cross(v[t[:, 1]] - v[t[:, 0]], v[t[:, 2]] - v[t[:, 0]]))
+        return v, t, c, m, e, nrm
 
 
 def _build_variant_architecture() -> dict[str, tuple]:
     """Precompute lean single-batch architectural accents for all 3 holiday variants."""
     meshes: dict[str, tuple] = {}
 
-    # --- 1. Cozy Lodge: cedar ceiling rafters, timber pillars, window sills & wall sconces ---
+    # --- 1. Cozy Lodge: cedar ceiling rafters, timber pillars, window sills & glowing back + side sconces ---
     mp = _StaticMeshPack()
     beam = hex_rgb("#482613")
     beam_dk = hex_rgb("#2e160a")
@@ -491,6 +555,10 @@ def _build_variant_architecture() -> dict[str, tuple]:
     # Corner & flank vertical cedar posts
     for px in (-6.85, -3.15, 3.15, 6.85):
         mp.add_box(px, 3.05, -5.08, 0.18, 3.05, 0.16, beam_dk, mat=MAT_WOOD)
+    # Side-wall timber pilasters for rich cabin depth
+    for sgn in (-1.0, 1.0):
+        mp.add_box(sgn * 7.08, 3.05, -1.45, 0.14, 3.05, 0.18, beam_dk, mat=MAT_WOOD)
+        mp.add_box(sgn * 7.08, 3.05,  1.65, 0.14, 3.05, 0.18, beam_dk, mat=MAT_WOOD)
     # Mullioned cabin window frames & sills (left & right flanking tree)
     for wx in (-2.05, 2.05):
         mp.add_box(wx, 1.66, -5.12, 0.86, 0.08, 0.13, beam, mat=MAT_WOOD)
@@ -501,10 +569,13 @@ def _build_variant_architecture() -> dict[str, tuple]:
         mp.add_box(wx, 3.02, -5.14, 0.035, 1.32, 0.04, beam_dk, mat=MAT_WOOD)
         mp.add_box(wx, 2.58, -5.14, 0.78, 0.035, 0.04, beam_dk, mat=MAT_WOOD)
         mp.add_box(wx, 3.48, -5.14, 0.78, 0.035, 0.04, beam_dk, mat=MAT_WOOD)
-    # Warm brass cabin sconces
+    # Warm brass cabin sconces (back pillars + side walls!)
     for sx in (-3.15, 3.15):
-        mp.add_box(sx, 3.25, -4.90, 0.07, 0.14, 0.06, brass, mat=MAT_METAL)
-        mp.add_cyl(sx, 3.44, -4.84, 0.075, 0.22, glow, n_seg=6, mat=MAT_GLOW, emissive=0.95)
+        mp.add_box(sx, 3.25, -4.90, 0.08, 0.15, 0.06, brass, mat=MAT_METAL)
+        mp.add_cyl(sx, 3.45, -4.84, 0.082, 0.24, glow, n_seg=6, mat=MAT_GLOW, emissive=1.15)
+    for sgn in (-1.0, 1.0):
+        mp.add_box(sgn * 7.00, 3.08, -1.45, 0.06, 0.15, 0.08, brass, mat=MAT_METAL)
+        mp.add_cyl(sgn * 6.94, 3.28, -1.45, 0.082, 0.24, glow, n_seg=6, mat=MAT_GLOW, emissive=1.15)
     meshes["cozy_lodge"] = mp.build()
 
     # --- 2. Starlight Hall: Gothic stone pilasters, vault ribs & 4 golden candelabras ---
@@ -585,28 +656,87 @@ def _build_sky_backdrop_data():
 _SKY_STARS, _VILLAGE_COTTAGES = _build_sky_backdrop_data()
 
 
-def _draw_heart_3d(
-    fb: FrameBuffer3D,
-    cam: Camera3D,
-    center: np.ndarray,
-    scale: float,
-    yaw: float,
-    col: np.ndarray,
-    emissive: float,
-    light_dir: np.ndarray,
+# -----------------------------------------------------------------------------
+# Fast Fused Holiday Post-Processing (Warm Bloom + Filmic Tonemap + Vignette)
+# -----------------------------------------------------------------------------
+_XMAS_VIG_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+_BLOOM_WARM = np.array([1.06, 1.00, 0.90], F32)
+
+
+def _soften3x3_fast(a: np.ndarray) -> np.ndarray:
+    """Fast 3x3 box blur by shifted adds (edge-replicated)."""
+    b = a.copy()
+    b[1:] += a[:-1]
+    b[:-1] += a[1:]
+    b[0] += a[0]
+    b[-1] += a[-1]
+    c = b.copy()
+    c[:, 1:] += b[:, :-1]
+    c[:, :-1] += b[:, 1:]
+    c[:, 0] += b[:, 0]
+    c[:, -1] += b[:, -1]
+    c *= F32(1.0 / 9.0)
+    return c
+
+
+def _postprocess_holiday_inplace(
+    rgb: np.ndarray,
+    bloom_th: float,
+    bloom_str: float,
+    exposure: float,
+    vig_str: float,
 ) -> None:
-    """Compact plump glowing 3D floating heart (two lobes + pointed bottom)."""
-    sc = float(scale)
-    if sc < 0.04:
-        return
-    R = _rot_y(yaw)
-    kw = dict(mat_id=MAT_GLOW, emissive=emissive, spec=0.45, light_dir=light_dir)
-    for sx in (-1.0, 1.0):
-        lobe = center + F32(sc) * (R @ np.array([sx * 0.24, 0.14, 0.0], F32))
-        draw_ellipsoid_3d(fb, cam, lobe, (0.28 * sc, 0.28 * sc, 0.20 * sc), col, rot=R, **kw)
-    tip = center + F32(sc) * (R @ np.array([0.0, -0.40, 0.0], F32))
-    mid = center + F32(sc) * (R @ np.array([0.0, 0.06, 0.0], F32))
-    draw_capsule_3d(fb, cam, mid, tip, 0.30 * sc, col, r1=0.06 * sc, **kw)
+    """Fused in-place warm holiday bloom + fast algebraic filmic shoulder + vignette (finite & in [0, 1])."""
+    H, W = rgb.shape[:2]
+    if not np.isfinite(rgb).all():
+        np.nan_to_num(rgb, copy=False, nan=0.0, posinf=4.0, neginf=0.0)
+    np.maximum(rgb, F32(0.0), out=rgb)
+
+    # 1) Half-res silky warm bloom (2x2 downsample + 2x 3x3 half-res blur + fast upsample!)
+    if bloom_str > 0.0 and H >= 4 and W >= 4:
+        mx = rgb.max(axis=-1, keepdims=True)
+        excess = np.maximum(mx - F32(bloom_th), F32(0.0))
+        if excess.any():
+            bright = rgb * (excess / np.maximum(mx, F32(1e-5)))
+            h2, w2 = H // 2, W // 2
+            sub = bright[: h2 * 2, : w2 * 2]
+            small = (sub[0::2, 0::2] + sub[0::2, 1::2] + sub[1::2, 0::2] + sub[1::2, 1::2]) * F32(0.25)
+            blurred = _soften3x3_fast(_soften3x3_fast(small)) * (_BLOOM_WARM * F32(bloom_str))
+            rgb[: h2 * 2 : 2, : w2 * 2 : 2] += blurred
+            rgb[1 : h2 * 2 : 2, : w2 * 2 : 2] += blurred
+            rgb[: h2 * 2 : 2, 1 : w2 * 2 : 2] += blurred
+            rgb[1 : h2 * 2 : 2, 1 : w2 * 2 : 2] += blurred
+            if H > h2 * 2:
+                rgb[-1, : w2 * 2 : 2] += blurred[-1]
+                rgb[-1, 1 : w2 * 2 : 2] += blurred[-1]
+            if W > w2 * 2:
+                rgb[: h2 * 2 : 2, -1] += blurred[:, -1]
+                rgb[1 : h2 * 2 : 2, -1] += blurred[:, -1]
+
+    # 2) Exposure + fast C1-smooth algebraic filmic shoulder above knee 0.56 (no tanh / no fancy mask!)
+    if exposure != 1.0:
+        rgb *= F32(exposure)
+    knee = F32(0.56)
+    span = F32(0.44)
+    d = np.maximum(rgb - knee, F32(0.0))
+    np.minimum(rgb, knee, out=rgb)
+    rgb += (span * d) / (span + d)
+
+    # 3) Cached elliptical corner vignette
+    if vig_str > 0.0:
+        vkey = (H, W, int(round(vig_str * 1000)))
+        vmask = _XMAS_VIG_CACHE.get(vkey)
+        if vmask is None:
+            if len(_XMAS_VIG_CACHE) >= 8:
+                _XMAS_VIG_CACHE.clear()
+            ny = np.linspace(-1.0, 1.0, H, dtype=F32)[:, None]
+            nx = np.linspace(-1.0, 1.0, W, dtype=F32)[None, :]
+            r2 = (nx * nx + ny * ny) * F32(0.5)
+            vmask = np.clip(F32(1.0) - F32(vig_str) * r2, F32(0.25), F32(1.0))[..., None]
+            _XMAS_VIG_CACHE[vkey] = vmask
+        rgb *= vmask
+
+    np.clip(rgb, F32(0.0), F32(1.0), out=rgb)
 
 
 def _draw_mini_scarf_3d(
@@ -622,7 +752,7 @@ def _draw_mini_scarf_3d(
     light_dir: np.ndarray,
     point_lights,
 ) -> None:
-    """Cute tiny festive knit scarf collar + swaying tail (used on Claude & outdoor courtyard)."""
+    """Cute tiny festive knit scarf collar + swaying tail (baked into character sprite!)."""
     R = _rot_y(yaw)
     sc = float(scale)
     sw = 0.04 * math.sin(t * 2.8 + float(pos[0]))
@@ -641,8 +771,27 @@ def _draw_mini_scarf_3d(
 
 
 # -----------------------------------------------------------------------------
-# Dynamic Pool Data Structures (Tiny Fixed O(1) Footprint!)
+# Dynamic Pool & Exact 3D Character Depth-Sprite Cache Structures (Tiny O(1) RAM!)
 # -----------------------------------------------------------------------------
+@dataclass
+class _CharSpriteEntry:
+    rgb: np.ndarray
+    dz: np.ndarray
+    mat: np.ndarray
+    solid: np.ndarray
+    aura_mask: np.ndarray | None
+    aura_rgb: np.ndarray | None
+    ax: float
+    ay: float
+    rel_yaw: float
+    cam_elev: float
+    sc_px: float
+    z_scale: float
+    state_key: tuple
+    render_frame: int
+    render_t: float
+
+
 @dataclass
 class _HeartParticle:
     x: float
@@ -701,6 +850,26 @@ class ChristmasScene(Scene):
         self._fb: FrameBuffer3D | None = None
         self._held = None
         self._cam = Camera3D(pos=(0.0, 2.52, 7.10), target=(0.0, 2.08, -1.68), fov_deg=53.0, W=140, H=88)
+
+        # Exact 3D character depth-sprite cache (100% public Camera3D/FrameBuffer3D API, <300 KB RAM!)
+        self._char_sprites: dict[str, _CharSpriteEntry] = {}
+        self._sprite_fb: FrameBuffer3D | None = None
+        self._sprite_cam = Camera3D(W=48, H=64)
+        self._tint_buf = np.ones(3, F32)
+        self._frame_seq = 0
+
+        # Static 3D world layer cache (backdrop + arch + static hearth/tree/nativity/garland; ~0.5 MB RAM!)
+        # Automatically refreshes EVERY frame during camera pans and every ~4 frames (~7.5 Hz) during steady shots!
+        self._static_rgb: np.ndarray | None = None
+        self._static_zbuf: np.ndarray | None = None
+        self._static_matbuf: np.ndarray | None = None
+        self._static_look = ""
+        self._static_t = -1e9
+        self._static_cam_pos = np.zeros(3, F32)
+        self._static_cam_tgt = np.zeros(3, F32)
+        self._static_cam_fov = 0.0
+        self._static_cam_roll = 0.0
+        self._static_lmg_a = -1.0
 
         # Smooth velocity-capped camera state (ZERO darting / ZERO whip-pans!)
         self._cam_pos = np.array([0.0, 2.52, 7.10], F32)
@@ -813,15 +982,21 @@ class ChristmasScene(Scene):
 
     def resize(self, w: int, h: int) -> None:
         self._held = None
+        self._char_sprites.clear()
+        self._static_t = -1e9
         if self._fb is not None:
             self._fb.resize(max(2, h * 2), max(1, w))
 
     def on_variant(self) -> None:
         self._held = None
+        # Do NOT clear `_char_sprites`: `state_key` tracks `outdoor`, so lodge <-> chapel reuses sprites instantly!
+        self._static_t = -1e9
         self._cam_snap = True
 
     def on_enter(self) -> None:
         self._held = None
+        self._char_sprites.clear()
+        self._static_t = -1e9
         self._cam_snap = True
         self._init_char_poses()
         # Seed a few gentle warm golden embers/sparkles so frame 0 glows warmly
@@ -829,7 +1004,7 @@ class ChristmasScene(Scene):
             self._spawn_sparkle(
                 self._fire_world + np.array([self.rng.uniform(-0.3, 0.3), self.rng.uniform(0.1, 0.5), 0.1], F32),
                 np.array([self.rng.uniform(-0.18, 0.18), self.rng.uniform(0.35, 0.75), self.rng.uniform(-0.1, 0.18)], F32),
-                hex_rgb("#ffbc48"),
+                _C_EMBER_INIT,
                 life=float(self.rng.uniform(1.2, 2.2)),
                 size=0.075,
             )
@@ -838,6 +1013,14 @@ class ChristmasScene(Scene):
         if self._fb is not None:
             self._fb.release()
             self._fb = None
+        if self._sprite_fb is not None:
+            self._sprite_fb.release()
+            self._sprite_fb = None
+        self._static_rgb = None
+        self._static_zbuf = None
+        self._static_matbuf = None
+        self._static_t = -1e9
+        self._char_sprites.clear()
         self._held = None
 
     def keep_clear(self) -> tuple[int, int, int, int] | None:
@@ -877,75 +1060,75 @@ class ChristmasScene(Scene):
         out: dict[str, tuple[np.ndarray, float]] = {}
 
         if vig == "celebration":
-            # Grand wide cozy semicircle: ALL 8 friends clearly separated + Fireplace & Nativity clearly visible!
-            out["dipsy"] = (np.array([-3.38, 0.0, 0.12], F32), 0.36)
-            out["mini"] = (np.array([-2.38, 0.0, 0.72], F32), 0.22)
-            out["claude"] = (np.array([-1.46, 0.0, -0.35], F32), 0.18)
-            out["gemma"] = (np.array([-0.55, 0.0, 1.06], F32), 0.06)
-            out["neon"] = (np.array([0.55, 0.0, 1.04], F32), -0.08)
-            out["chonk"] = (np.array([1.44, 0.0, -0.40], F32), -0.26)
-            out["kimi"] = (np.array([2.34, 0.0, 0.68], F32), -0.24)
-            out["inky"] = (np.array([3.32, 0.0, 0.18], F32), -0.38)
+            # Grand wide cozy semicircle: ALL 8 friends clearly separated + UNOBSTRUCTED crackling Fireplace & Nativity!
+            out["dipsy"] = (np.array([-3.75, 0.0, 1.32], F32), 0.42)
+            out["mini"] = (np.array([-2.05, 0.0, 1.05], F32), 0.24)
+            out["claude"] = (np.array([-1.34, 0.0, -0.25], F32), 0.18)
+            out["gemma"] = (np.array([-0.54, 0.0, 1.24], F32), 0.08)
+            out["neon"] = (np.array([0.56, 0.0, 1.20], F32), -0.08)
+            out["chonk"] = (np.array([1.36, 0.0, -0.35], F32), -0.28)
+            out["kimi"] = (np.array([2.06, 0.0, 1.02], F32), -0.24)
+            out["inky"] = (np.array([3.68, 0.0, 1.28], F32), -0.44)
 
         elif vig == "decorate":
-            # Hilarious tree-decorating choreography with WIDE-OPEN center sightline:
+            # Hilarious tree-decorating choreography with WIDE-OPEN sightline to fireplace, ladder, tree & Nativity:
             # Claude wobbling tangled on the step-ladder + Gemma smugly pointing + Chonk batting bauble!
             out["claude"] = (self._ladder_top.copy(), 0.32)
-            out["gemma"] = (np.array([-2.14, 0.0, -0.78], F32), 0.56)
+            out["gemma"] = (np.array([-2.04, 0.0, -0.54], F32), 0.56)
             # Chonk stands right beside the low dangling crimson-gold bauble, 100% unobstructed!
             bx, bz = float(self._bauble_world[0]), float(self._bauble_world[2])
-            cx_ch, cz_ch = bx + 0.44, bz + 0.46
+            cx_ch, cz_ch = bx + 0.46, bz + 0.46
             out["chonk"] = (np.array([cx_ch, 0.0, cz_ch], F32), _yaw_toward(cx_ch, cz_ch, bx, bz))
-            # Friends framing cleanly on the left & right wings handing ornaments & cheering (ZERO occlusion!)
-            out["dipsy"] = (np.array([-3.32, 0.0, 0.15], F32), 0.48)
-            out["mini"] = (np.array([-2.62, 0.0, 0.96], F32), 0.34)
-            out["neon"] = (np.array([2.24, 0.0, 0.92], F32), -0.36)
-            out["kimi"] = (np.array([2.98, 0.0, 0.18], F32), -0.52)
-            out["inky"] = (np.array([3.52, 0.0, -0.74], F32), -0.70)
+            # Friends framing cleanly on left & right wings handing ornaments & cheering (ZERO overlap!)
+            out["dipsy"] = (np.array([-3.68, 0.0, 1.28], F32), 0.50)
+            out["mini"] = (np.array([-2.52, 0.0, 1.38], F32), 0.34)
+            out["neon"] = (np.array([2.12, 0.0, 1.26], F32), -0.36)
+            out["kimi"] = (np.array([2.96, 0.0, 0.52], F32), -0.50)
+            out["inky"] = (np.array([3.78, 0.0, 1.10], F32), -0.62)
 
         elif vig == "gifts":
             # 4 facing Cloud <-> Local gift-exchange pairs cleanly framed across the cozy hearth rug!
             pair_centers = (
-                (0.00, 1.02, 0.92),   # Hero front center duo!
-                (-2.28, 0.24, 0.78),  # Cozy fireside left duo
-                (2.28, 0.24, 0.78),   # Nativity-side right duo
-                (0.00, -0.68, 0.86),  # Tree-side center-back duo
+                (0.00, 1.08, 0.98),   # Hero front center duo!
+                (-2.35, 0.32, 0.84),  # Cozy fireside left duo
+                (2.35, 0.32, 0.84),   # Nativity-side right duo
+                (0.00, -0.68, 0.88),  # Tree-side center-back duo
             )
             for idx, (giver, recv, _, _) in enumerate(self._gift_pairs):
                 px, pz, sep = pair_centers[idx]
                 gx, gz = px - sep * 0.52, pz + (0.06 if idx == 0 else 0.0)
                 rx, rz = px + sep * 0.52, pz - (0.04 if idx == 0 else 0.0)
-                out[giver] = (np.array([gx, 0.0, gz], F32), 1.08)
-                out[recv] = (np.array([rx, 0.0, rz], F32), -1.08)
+                out[giver] = (np.array([gx, 0.0, gz], F32), 1.06)
+                out[recv] = (np.array([rx, 0.0, rz], F32), -1.06)
 
         elif vig == "toast":
-            # All 8 friends in a joyful tight semicircle clinking steaming cocoa mugs & goblets!
+            # All 8 friends in a graceful sweeping fellowship U-arc clinking mugs (hearth & Nativity still glow!)
             arc = (
-                ("dipsy", -2.72, -0.22),
-                ("mini", -1.96, 0.38),
-                ("claude", -1.16, 0.78),
-                ("gemma", -0.38, 0.96),
-                ("neon", 0.40, 0.94),
-                ("chonk", 1.18, 0.74),
-                ("kimi", 1.96, 0.36),
-                ("inky", 2.72, -0.20),
+                ("dipsy", -3.48, 0.98),
+                ("mini", -2.32, 0.48),
+                ("claude", -1.42, 0.90),
+                ("gemma", -0.46, 1.18),
+                ("neon", 0.46, 1.16),
+                ("chonk", 1.42, 0.86),
+                ("kimi", 2.32, 0.46),
+                ("inky", 3.48, 0.94),
             )
             for name, ax, az in arc:
-                yaw = _yaw_toward(ax, az, 0.0, 3.4)
+                yaw = _yaw_toward(ax, az, 0.0, 3.8)
                 out[name] = (np.array([ax, 0.0, az], F32), yaw)
 
         else:  # "nativity"
-            # Serene reverent gathering admiring the illuminated Nativity Set at NATIVITY_POS!
+            # Serene reverent Renaissance framing admiring the illuminated Nativity Set at NATIVITY_POS!
             mx, mz = float(self._manger_world[0]), float(self._manger_world[2])
             spots = (
-                ("gemma", 1.92, -1.68),
-                ("dipsy", 1.48, -0.92),
-                ("claude", 4.96, -1.55),
-                ("kimi", 4.82, -0.78),
-                ("neon", 0.95, -1.55),
-                ("mini", 0.80, -0.45),
-                ("chonk", 2.18, -2.92),
-                ("inky", 5.26, -2.38),
+                ("gemma", 2.22, -1.68),
+                ("dipsy", 1.56, -0.58),
+                ("claude", 5.32, -1.42),
+                ("kimi", 5.18, -0.62),
+                ("neon", 1.08, -1.58),
+                ("mini", 1.02, 0.14),
+                ("chonk", 2.48, -2.42),
+                ("inky", 5.92, -1.78),
             )
             for name, sx, sz in spots:
                 yaw = _yaw_toward(sx, sz, mx, mz)
@@ -1042,7 +1225,6 @@ class ChristmasScene(Scene):
 
     def _spawn_hearts(self, origin: np.ndarray, count: int = 3) -> None:
         rng = self.rng
-        hpal = (hex_rgb("#ff5ea2"), hex_rgb("#ff92c8"), hex_rgb("#ffd658"))
         for _ in range(count):
             if len(self._hearts) >= 6:
                 self._hearts.pop(0)
@@ -1058,7 +1240,7 @@ class ChristmasScene(Scene):
                     life=float(rng.uniform(2.0, 3.1)),
                     scale=float(rng.uniform(0.20, 0.30)),
                     yaw=float(rng.uniform(-0.5, 0.5)),
-                    col=hpal[int(rng.integers(0, len(hpal)))],
+                    col=_C_HEART_PAL[int(rng.integers(0, len(_C_HEART_PAL)))],
                 )
             )
 
@@ -1078,44 +1260,48 @@ class ChristmasScene(Scene):
         d = self._vig_pan_dir
         s = self._vig_side
 
+        # Gentle camera headroom lift whenever the /lmg/ marquee glows so it sits cleanly ABOVE the Dove!
+        lmg_lift = 0.28 * self._lmg_alpha
+        lmg_back = 0.35 * self._lmg_alpha
+
         if self._vig == "celebration":
-            # Grand Cozy Wide: frames Dove topper cleanly around row 10-11 (well below HUD 0..3 & /lmg/ 4..6!)
+            # Grand Cozy Wide: frames Dove topper cleanly below HUD & /lmg/ + opens Fireplace & Nativity!
             pan = (su - 0.5) * 0.90 * d + dx * 0.20
-            push = (su - 0.5) * 0.30
-            pos = np.array([pan, 2.58 + dy * 0.10, 7.28 - push + dz * 0.14], F32)
-            tgt = np.array([pan * 0.20, 2.16 + dy * 0.04, -1.68], F32)
-            fov = 53.5 + self._vig_fov_off * 0.4
+            push = (su - 0.5) * 0.28
+            pos = np.array([pan, 2.58 + dy * 0.10, 7.55 - push + dz * 0.14 + lmg_back], F32)
+            tgt = np.array([pan * 0.20, 2.22 + dy * 0.04 + lmg_lift, -1.68], F32)
+            fov = 54.0 + self._vig_fov_off * 0.4
             roll = 0.004 * math.sin(self.t * 0.35)
 
         elif self._vig == "decorate":
-            # Medium-wide comedy framing: Claude wobbling tangled on ladder + Gemma pointing + Chonk batting bauble + Dove cleanly below /lmg/!
+            # Medium-wide comedy framing: Claude wobbling tangled on ladder + Gemma pointing + Chonk batting bauble!
             pan = (su - 0.5) * 0.74 * d + dx * 0.14
-            pos = np.array([-0.08 + pan, 2.38 + dy * 0.08, 6.08 - su * 0.22], F32)
-            tgt = np.array([-0.06 + pan * 0.16, 2.12 + dy * 0.04, -1.80], F32)
-            fov = 52.5 + self._vig_fov_off * 0.4
+            pos = np.array([-0.08 + pan, 2.38 + dy * 0.08, 6.28 - su * 0.22 + lmg_back], F32)
+            tgt = np.array([-0.06 + pan * 0.16, 2.18 + dy * 0.04 + lmg_lift, -1.80], F32)
+            fov = 53.0 + self._vig_fov_off * 0.4
             roll = 0.004 * math.sin(self.t * 0.42)
 
         elif self._vig == "gifts":
             # Cozy hero framing of ALL 4 gift-opening pairs (front hero pair close-up!) + full Dove tree behind!
             pan = (su - 0.5) * 0.68 * d + dx * 0.14
-            pos = np.array([0.08 * s + pan, 1.98 + dy * 0.08, 5.52 - su * 0.22], F32)
-            tgt = np.array([pan * 0.16, 1.72 + dy * 0.03, -0.35], F32)
-            fov = 51.0 + self._vig_fov_off * 0.5
+            pos = np.array([0.08 * s + pan, 2.02 + dy * 0.08, 5.72 - su * 0.22 + lmg_back], F32)
+            tgt = np.array([pan * 0.16, 1.78 + dy * 0.03 + lmg_lift, -0.35], F32)
+            fov = 51.5 + self._vig_fov_off * 0.5
             roll = 0.003 * math.sin(self.t * 0.40)
 
         elif self._vig == "toast":
-            # Warm fellowship semicircle glide as all 8 friends raise & clink steaming cocoa mugs under the Dove tree!
+            # Warm fellowship U-arc glide as all 8 friends raise & clink steaming cocoa mugs under the Dove tree!
             pan = (su - 0.5) * 1.05 * d + dx * 0.16
-            pos = np.array([pan, 2.22 + dy * 0.08, 6.22 - su * 0.20], F32)
-            tgt = np.array([pan * 0.24, 1.98 + dy * 0.03, -0.82], F32)
-            fov = 52.0 + self._vig_fov_off * 0.4
+            pos = np.array([pan, 2.34 + dy * 0.08, 6.72 - su * 0.20 + lmg_back], F32)
+            tgt = np.array([pan * 0.22, 2.14 + dy * 0.03 + lmg_lift, -0.95], F32)
+            fov = 53.0 + self._vig_fov_off * 0.4
             roll = 0.004 * math.sin(self.t * 0.45)
 
         else:  # "nativity"
             # Reverent, serene candlelit glide framing Baby Jesus in the illuminated Nativity Set + admiring friends!
             pan = (su - 0.5) * 0.55 * d + dx * 0.08
-            pos = np.array([2.40 + pan, 1.88 + dy * 0.06, 1.86 - su * 0.22], F32)
-            tgt = np.array([3.45 + pan * 0.12, 1.24 + dy * 0.02, -2.28], F32)
+            pos = np.array([2.65 + pan, 1.90 + dy * 0.06, 1.85 - su * 0.22], F32)
+            tgt = np.array([3.72 + pan * 0.12, 1.26 + dy * 0.02, -2.42], F32)
             fov = 48.0 + self._vig_fov_off * 0.4
             roll = 0.0
 
@@ -1158,6 +1344,7 @@ class ChristmasScene(Scene):
     # ------------------------------------------------------------------ update
     def update(self, dt: float, telem: Telemetry | None = None):
         super().update(dt, telem)
+        self._frame_seq += 1
         dt_c = min(0.08, max(0.0, float(dt)))
         if telem is None:
             telem = Telemetry.synthetic(self.t, self.default_genre)
@@ -1278,7 +1465,7 @@ class ChristmasScene(Scene):
                 self._burst_sparkles(
                     self._bauble_world,
                     4,
-                    (hex_rgb("#ffd854"), hex_rgb("#ff5668"), hex_rgb("#ffffff")),
+                    _C_BAUBLE_PAL,
                     speed=0.75,
                 )
             if self._pop_cd <= 0.0 and self._vig_t > 1.4:
@@ -1309,7 +1496,7 @@ class ChristmasScene(Scene):
                     self._burst_sparkles(
                         mid,
                         10 if idx == 0 else 5,
-                        (hex_rgb("#ffe064"), hex_rgb("#ff76b8"), hex_rgb("#68ecff"), hex_rgb("#ffffff")),
+                        _C_GIFT_PAL,
                         speed=1.15,
                     )
                     self._spawn_hearts(mid + v3(0.0, 0.28, 0.0), count=3 if idx == 0 else 1)
@@ -1333,7 +1520,7 @@ class ChristmasScene(Scene):
                     # Sparkle burst at clinking mug height between front pairs!
                     for pair_a, pair_b in (("gemma", "neon"), ("claude", "mini"), ("chonk", "kimi")):
                         mid = 0.5 * (self._char_pos[pair_a] + self._char_pos[pair_b]) + v3(0.0, 1.38, 0.25)
-                        self._burst_sparkles(mid, 3, (hex_rgb("#ffe470"), hex_rgb("#fff8dc"), hex_rgb("#ffae48")), speed=0.65)
+                        self._burst_sparkles(mid, 3, _C_TOAST_PAL, speed=0.65)
                     if self.rng.random() < 0.45:
                         self._spawn_hearts(v3(0.0, 1.65, 0.85), count=1)
             if self._pop_cd <= 0.0 and self._vig_t > 1.2:
@@ -1348,7 +1535,7 @@ class ChristmasScene(Scene):
                 self._spawn_sparkle(
                     self._manger_world + np.array([self.rng.uniform(-0.85, 0.85), self.rng.uniform(0.05, 0.75), self.rng.uniform(-0.45, 0.45)], F32),
                     np.array([self.rng.uniform(-0.08, 0.08), self.rng.uniform(0.22, 0.48), self.rng.uniform(-0.08, 0.08)], F32),
-                    hex_rgb("#ffe688") if self.rng.random() < 0.7 else hex_rgb("#fff8e4"),
+                    _C_NAT_DUST_A if self.rng.random() < 0.7 else _C_NAT_DUST_B,
                     life=float(self.rng.uniform(1.8, 3.0)),
                     size=0.072,
                 )
@@ -1358,7 +1545,7 @@ class ChristmasScene(Scene):
             self._spawn_sparkle(
                 self._fire_world + np.array([self.rng.uniform(-0.35, 0.35), self.rng.uniform(0.05, 0.35), self.rng.uniform(-0.15, 0.20)], F32),
                 np.array([self.rng.uniform(-0.16, 0.16), self.rng.uniform(0.45, 0.95), self.rng.uniform(-0.10, 0.16)], F32),
-                hex_rgb("#ff9830") if self.rng.random() < 0.6 else hex_rgb("#ffe066"),
+                _C_EMBER_A if self.rng.random() < 0.6 else _C_EMBER_B,
                 life=float(self.rng.uniform(0.9, 1.7)),
                 size=0.068,
             )
@@ -1401,281 +1588,249 @@ class ChristmasScene(Scene):
 
     # ------------------------------------------------------------------ analytic room / hall / courtyard
     def _render_world_backdrop(self, fb: FrameBuffer3D, cam: Camera3D, look: dict) -> None:
-        """Ultra-fast analytic winter night sky, aurora, frosted windows, cabin/chapel walls & floor!"""
+        """Ultra-fast row/col-sliced walls, ornate rugs, floor light pools & window-culled winter night sky!"""
         style = look["style"]
+        indoor = bool(look["indoor"])
         t = self.t
         ux, uy, uz = cam.unnorm_rays()
-        rx, ry, rz = cam.ray_dirs()
+        H, W = fb.H, fb.W
         cx, cy, cz = float(cam.pos[0]), float(cam.pos[1]), float(cam.pos[2])
+        fire_flk = F32(0.88 + 0.14 * math.sin(t * 7.8) + 0.18 * self._kick_s)
 
-        # --- 1. Deep Winter Night Sky (visible through frosted windows OR open courtyard!) ---
-        up_t = np.clip((ry + F32(0.06)) / F32(0.72), F32(0.0), F32(1.0))
-        lo_m = np.clip(up_t * F32(2.2), F32(0.0), F32(1.0))[..., None]
-        hi_m = np.clip((up_t - F32(0.32)) / F32(0.68), F32(0.0), F32(1.0))[..., None]
-        sky = look["sky_hor"] * (F32(1.0) - lo_m) + look["sky_mid"] * lo_m
-        sky = sky * (F32(1.0) - hi_m) + look["sky_top"] * hi_m
-
-        # Shimmering Aurora Borealis in Starlight Hall & Snowy Courtyard!
-        if look["has_aurora"]:
-            az = np.arctan2(rx, -rz)
-            wave = F32(0.16 if style == "chapel" else 0.24) + F32(0.065) * np.sin(az * F32(3.2) + F32(t * 0.45)) + F32(0.035) * np.cos(az * F32(5.4) - F32(t * 0.30))
-            band = np.exp(-np.square((ry - wave) * F32(8.0))) * np.clip((ry + F32(0.02)) * F32(5.0), F32(0.0), F32(1.0))
-            curt = F32(0.58) + F32(0.42) * np.sin(az * F32(14.0) + F32(t * 0.90))
-            mix_a = F32(0.50) + F32(0.50) * np.sin(az * F32(2.4) + F32(t * 0.35))
-            a_col = hex_rgb("#2af2be") * mix_a[..., None] + hex_rgb("#9a62ff") * (F32(1.0) - mix_a[..., None])
-            sky = sky + a_col * ((band * curt * F32(0.86 if style == "chapel" else 0.36))[..., None])
-
-        # Radiant Star of Bethlehem glowing in the winter twilight sky (visible through right Gothic arch & courtyard!)
-        sdir = normalize3(v3(0.20 if style == "chapel" else 0.24, 0.20 if style == "chapel" else 0.30, -0.94))
-        sdot = rx * sdir[0] + ry * sdir[1] + rz * sdir[2]
-        star_halo = np.exp(-np.maximum(F32(1.0) - sdot, F32(0.0)) * F32(75.0))
-        star_core = np.exp(-np.maximum(F32(1.0) - sdot, F32(0.0)) * F32(1400.0))
-        sky = sky + hex_rgb("#ffea98") * ((star_halo * F32(0.58) + star_core * F32(1.35))[..., None])
-
-        fb.rgb[:] = sky
         fb.zbuf.fill(F32(1e6))
         fb.matbuf.fill(U8(MAT_SKY))
 
-        # Distant moonlit snow-dusted pine ridge + cozy warm-windowed village cottages!
-        az = np.arctan2(rx, -rz)
-        pine_h = (
-            F32(0.075)
-            + F32(0.050) * np.abs(np.sin(az * F32(19.0) + F32(0.6)))
-            + F32(0.030) * np.abs(np.cos(az * F32(37.0)))
-        )
-        hit_pine = (rz < F32(-0.10)) & (ry < pine_h) & (ry > F32(-0.08))
-        if hit_pine.any():
-            py_i, px_i = np.nonzero(hit_pine)
-            tip = np.exp(-np.maximum(pine_h[py_i, px_i] - ry[py_i, px_i], F32(0.0)) * F32(55.0))
-            pcol = hex_rgb("#0b1c2a")[None, :] * (F32(1.0) - tip[:, None] * F32(0.45)) + hex_rgb("#a8cae6")[None, :] * (tip[:, None] * F32(0.55))
-            fb.rgb[py_i, px_i] = pcol
-            fb.zbuf[py_i, px_i] = F32(28.0)
-            fb.matbuf[py_i, px_i] = U8(MAT_FOLIAGE)
+        win_frost_data = None
 
-        if style == "courtyard":
-            c_u, c_w, c_h = _VILLAGE_COTTAGES
-            in_c = (az[..., None] >= (c_u - c_w * F32(0.5))[None, None, :]) & (az[..., None] <= (c_u + c_w * F32(0.5))[None, None, :])
-            # Gabled roof peak for each village cottage!
-            rel_u = np.abs(az[..., None] - c_u[None, None, :]) / np.maximum(c_w[None, None, :] * F32(0.5), F32(1e-3))
-            roof_h = c_h[None, None, :] * (F32(1.0) - F32(0.32) * np.clip(rel_u, F32(0.0), F32(1.0)))
-            cot_h = np.max(np.where(in_c, roof_h, F32(-1.0)), axis=-1)
-            hit_c = (rz < F32(-0.15)) & (ry < cot_h) & (ry > F32(-0.05))
-            if hit_c.any():
-                cy_i, cx_i = np.nonzero(hit_c)
-                au_c, el_c, ch_c = az[cy_i, cx_i], ry[cy_i, cx_i], cot_h[cy_i, cx_i]
-                is_roof = (ch_c - el_c) < F32(0.022)
-                ccol = np.where(is_roof[:, None], hex_rgb("#dceafa")[None, :], hex_rgb("#1c1a2a")[None, :])
-                # Warm golden glowing village cottage windows!
-                wx_f = (au_c * F32(72.0)) % F32(1.0)
-                wy_f = (el_c * F32(72.0)) % F32(1.0)
-                lit_w = (~is_roof) & (el_c > F32(0.015)) & (wx_f > F32(0.28)) & (wx_f < F32(0.72)) & (wy_f > F32(0.24)) & (wy_f < F32(0.74))
-                if lit_w.any():
-                    ccol[lit_w] = hex_rgb("#ffbe54") * F32(0.88 + 0.10 * math.sin(t * 2.1))
-                fb.rgb[cy_i, cx_i] = ccol
-                fb.zbuf[cy_i, cx_i] = F32(26.0)
-                fb.matbuf[cy_i, cx_i] = np.where(lit_w, U8(MAT_GLOW), np.where(is_roof, U8(MAT_SNOW), U8(MAT_WOOD)))
-
-        # Twinkling stars stamped onto winter night sky (visible outdoors AND through cabin/chapel windows!)
-        st = fb.get_stamper()
-        s_dirs, s_ph, s_br, s_ci = _SKY_STARS
-        sx, sy, sd, sok = cam.project(cam.pos[None, :] + s_dirs * F32(50.0))
-        if sok.any():
-            si = np.flatnonzero(sok)
-            tw = F32(0.55) + F32(0.45) * np.sin(F32(t * 2.3) + s_ph[si])
-            spal = np.array([[1.00, 0.98, 0.90], [0.76, 0.90, 1.00], [1.00, 0.88, 0.72]], F32)
-            st.soft_splat(
-                fb, sx[si], sy[si], np.full(len(si), F32(400.0), F32),
-                np.full(len(si), F32(0.78), F32),
-                spal[s_ci[si]] * (s_br[si] * tw * F32(0.90))[:, None],
-                additive=True, mat_id=MAT_STAR, depth_test=True,
-            )
-
-        # --- 2. Indoor Walls & Frosted Windows (cozy_lodge & starlight_chapel!) ---
-        if look["indoor"]:
-            fire_flk = F32(0.85 + 0.15 * math.sin(t * 7.8) + 0.14 * self._kick_s)
-            # Back wall (z = ROOM_BACK_Z) with carved frosty window cutouts!
-            hit_b = uz < F32(-1e-4)
-            if hit_b.any():
-                tb = np.where(hit_b, F32(ROOM_BACK_Z - cz) / np.minimum(uz, F32(-1e-4)), F32(1e9))
-                wx = F32(cx) + tb * ux
-                wy = F32(cy) + tb * uy
-                in_wall = (
-                    hit_b
-                    & (tb > F32(cam.near))
-                    & (tb < fb.zbuf)
-                    & (wy >= F32(-0.02))
-                    & (wy <= F32(ROOM_CEIL_Y + 0.05))
+        # --- 1. Indoor Ceiling, Side Walls & Back Wall FIRST (sliced to active rows/cols!) ---
+        if indoor:
+            # Ceiling (y = ROOM_CEIL_Y): ONLY rows where uy.max > 1e-4 (~top 25% of frame!)
+            c_rows = np.flatnonzero(uy.max(axis=1) > F32(1e-4))
+            if len(c_rows) > 0:
+                ry0, ry1 = int(c_rows[0]), int(c_rows[-1]) + 1
+                uy_c = uy[ry0:ry1]
+                hit_c = uy_c > F32(1e-4)
+                tc = np.where(hit_c, F32(ROOM_CEIL_Y - cy) / np.maximum(uy_c, F32(1e-4)), F32(1e9))
+                wx = F32(cx) + tc * ux[ry0:ry1]
+                wz = F32(cz) + tc * uz[ry0:ry1]
+                in_c = (
+                    hit_c
+                    & (tc > F32(cam.near))
                     & (np.abs(wx) <= F32(ROOM_SIDE_X + 0.05))
+                    & (wz >= F32(ROOM_BACK_Z - 0.05))
+                    & (wz <= F32(10.0))
                 )
-                if in_wall.any():
-                    iy, ix = np.nonzero(in_wall)
-                    px, py, zb = wx[iy, ix], wy[iy, ix], tb[iy, ix]
-
-                    # Determine window cutout mask (leaves sky + 3D outside snow visible through the panes!)
-                    if style == "lodge":
-                        in_win_l = (px > F32(-2.82)) & (px < F32(-1.28)) & (py > F32(1.72)) & (py < F32(4.32))
-                        in_win_r = (px > F32(1.28)) & (px < F32(2.82)) & (py > F32(1.72)) & (py < F32(4.32))
-                        in_win = in_win_l | in_win_r
-                    else:
-                        # Soaring Gothic pointed-arch lancet windows flanking the tree + upper clerestory arch!
-                        in_win = np.zeros(len(px), dtype=bool)
-                        for w_cx, w_hw, y_lo, y_spring, y_peak in (
-                            (-2.40, 0.86, 1.38, 3.85, 5.18),
-                            (2.40, 0.86, 1.38, 3.85, 5.18),
-                            (0.00, 0.96, 3.55, 4.65, 5.75),
-                        ):
-                            du = np.abs(px - F32(w_cx)) / F32(w_hw)
-                            arch_y = F32(y_spring) + F32(y_peak - y_spring) * np.sqrt(np.maximum(F32(0.0), F32(1.0) - du * du))
-                            in_win |= (du < F32(1.0)) & (py > F32(y_lo)) & (py < arch_y)
-
-                    # Soft icy frost corner glow inside window panes (subtle translucent frost rim, leaves zbuf open for 3D snow!)
-                    if in_win.any():
-                        wy_i, wx_i = iy[in_win], ix[in_win]
-                        wpx, wpy = px[in_win], py[in_win]
-                        if style == "lodge":
-                            cx_w = np.where(wpx < F32(0.0), F32(-2.05), F32(2.05))
-                            du = np.abs(wpx - cx_w) / F32(0.77)
-                            dv = np.abs(wpy - F32(3.02)) / F32(1.30)
-                        else:
-                            cx_w = np.where(wpx < F32(-1.1), F32(-2.40), np.where(wpx > F32(1.1), F32(2.40), F32(0.0)))
-                            du = np.abs(wpx - cx_w) / F32(0.90)
-                            dv = np.abs(wpy - F32(3.25)) / F32(1.85)
-                        frost = np.clip((np.maximum(du, dv) - F32(0.76)) * F32(3.2), F32(0.0), F32(0.55))
-                        fb.rgb[wy_i, wx_i] = fb.rgb[wy_i, wx_i] * (F32(1.0) - frost[:, None]) + hex_rgb("#c8e2ff") * (frost[:, None] * F32(0.72))
-
-                    # Solid back wall pixels (outside window openings!)
-                    solid = ~in_win
-                    if solid.any():
-                        sy_i, sx_i = iy[solid], ix[solid]
-                        spx, spy, szb = px[solid], py[solid], zb[solid]
-                        if style == "lodge":
-                            # Warm horizontal cedar cabin logs with rounded shading & cozy grooves
-                            lp = (spy * F32(2.35)) % F32(1.0)
-                            grv = (lp < F32(0.11)) | (lp > F32(0.92))
-                            rnd = np.sin(np.clip((lp - F32(0.11)) / F32(0.81), F32(0.0), F32(1.0)) * F32(math.pi))
-                            alb = np.where(
-                                grv[:, None],
-                                look["wall_groove"][None, :],
-                                look["wall_b"][None, :] * F32(0.75) + look["wall_a"][None, :] * (F32(0.82) * rnd[:, None]),
-                            )
-                            w_mat = U8(MAT_WOOD)
-                        else:
-                            # Warm Gothic sanctuary stone ashlar blocks
-                            row_i = np.floor(spy * F32(1.5)).astype(I32)
-                            stagger = (row_i & I32(1)).astype(F32) * F32(0.5)
-                            gu = ((spx * F32(0.95) + stagger) % F32(1.0))
-                            gv = ((spy * F32(1.5)) % F32(1.0))
-                            seam = (gu < F32(0.045)) | (gv < F32(0.055))
-                            tone = ((row_i + np.floor(spx * F32(0.95) + stagger).astype(I32)) & I32(1)) == 0
-                            alb = np.where(seam[:, None], look["wall_groove"][None, :], np.where(tone[:, None], look["wall_a"][None, :], look["wall_b"][None, :]))
-                            w_mat = U8(MAT_TERRAIN)
-
-                        # Warm hearth firelight wash (left) + golden tree/nativity glow (center & right)
-                        d_fire = np.hypot((spx + F32(4.2)) * F32(0.45), (spy - F32(1.35)) * F32(0.50))
-                        g_fire = np.exp(-d_fire * d_fire) * F32(0.88) * fire_flk
-                        d_tree = np.hypot(spx * F32(0.36), (spy - F32(2.55)) * F32(0.44))
-                        g_tree = np.exp(-d_tree * d_tree) * F32(0.56 + 0.14 * self._beat_pulse)
-                        d_nat = np.hypot((spx - F32(3.8)) * F32(0.48), (spy - F32(1.45)) * F32(0.55))
-                        g_nat = np.exp(-d_nat * d_nat) * F32(0.74)
-
-                        lit = alb * (
-                            look["amb_sky"] * F32(1.35)
-                            + look["fire_col"] * g_fire[:, None]
-                            + look["gold_col"] * (g_tree + g_nat)[:, None]
-                        )
-                        fb.rgb[sy_i, sx_i] = lit
-                        fb.zbuf[sy_i, sx_i] = szb
-                        fb.matbuf[sy_i, sx_i] = w_mat
-
-            # Side walls (x = ±ROOM_SIDE_X) & Ceiling (y = ROOM_CEIL_Y)
-            for sgn in (-1.0, 1.0):
-                plane_x = F32(sgn * ROOM_SIDE_X)
-                hit_s = (ux * F32(sgn)) > F32(1e-4)
-                if hit_s.any():
-                    ts = np.where(hit_s, (plane_x - F32(cx)) / np.where(np.abs(ux) > F32(1e-4), ux, F32(sgn * 1e-4)), F32(1e9))
-                    wy = F32(cy) + ts * uy
-                    wz = F32(cz) + ts * uz
-                    in_s = hit_s & (ts > F32(cam.near)) & (ts < fb.zbuf) & (wy >= F32(-0.02)) & (wy <= F32(ROOM_CEIL_Y + 0.05)) & (wz >= F32(ROOM_BACK_Z - 0.05)) & (wz <= F32(10.0))
-                    if in_s.any():
-                        iy, ix = np.nonzero(in_s)
-                        spy, spz, zs = wy[iy, ix], wz[iy, ix], ts[iy, ix]
-                        pl = ((spy * F32(2.2)) % F32(1.0)) < F32(0.10)
-                        alb = np.where(pl[:, None], look["wall_groove"][None, :], look["wall_b"][None, :])
-                        warm = np.exp(-np.square((spz + F32(2.2)) * F32(0.28))) * F32(0.55)
-                        fb.rgb[iy, ix] = alb * (look["amb_sky"] * F32(1.15) + look["gold_col"] * warm[:, None])
-                        fb.zbuf[iy, ix] = zs
-                        fb.matbuf[iy, ix] = U8(MAT_WOOD if style == "lodge" else MAT_TERRAIN)
-
-            hit_c = uy > F32(1e-4)
-            if hit_c.any():
-                tc = np.where(hit_c, F32(ROOM_CEIL_Y - cy) / np.maximum(uy, F32(1e-4)), F32(1e9))
-                wx = F32(cx) + tc * ux
-                wz = F32(cz) + tc * uz
-                in_c = hit_c & (tc > F32(cam.near)) & (tc < fb.zbuf) & (np.abs(wx) <= F32(ROOM_SIDE_X + 0.05)) & (wz >= F32(ROOM_BACK_Z - 0.05)) & (wz <= F32(10.0))
                 if in_c.any():
                     iy, ix = np.nonzero(in_c)
                     px, pz, zc = wx[iy, ix], wz[iy, ix], tc[iy, ix]
                     rib = (np.floor(px * F32(1.6)).astype(I32) & 1) == 0
                     ccol = np.where(rib[:, None], look["ceil_a"][None, :], look["ceil_b"][None, :])
-                    glow_c = np.exp(-(px * px * F32(0.08) + np.square(pz + F32(2.0)) * F32(0.10))) * F32(0.32)
-                    fb.rgb[iy, ix] = ccol * (F32(1.0) + look["gold_col"] * glow_c[:, None])
-                    fb.zbuf[iy, ix] = zc
-                    fb.matbuf[iy, ix] = U8(MAT_WOOD if style == "lodge" else MAT_TERRAIN)
+                    glow_c = F32(0.55) / (F32(1.0) + px * px * F32(0.08) + (pz + F32(2.0)) ** 2 * F32(0.12))
+                    gy = iy + ry0
+                    fb.rgb[gy, ix] = ccol * (F32(1.12) + look["gold_col"] * glow_c[:, None])
+                    fb.zbuf[gy, ix] = zc
+                    fb.matbuf[gy, ix] = U8(MAT_WOOD if style == "lodge" else MAT_TERRAIN)
 
-        # --- 3. Floor Plane (y = 0): Hardwood + Woven Rug / Candlelit Marble / Snowy Cobblestone Plaza ---
-        hit_f = uy < F32(-1e-4)
-        if hit_f.any():
-            tf = np.where(hit_f, F32(-cy) / np.minimum(uy, F32(-1e-4)), F32(1e9))
-            wx = F32(cx) + tf * ux
-            wz = F32(cz) + tf * uz
-            max_r = F32(22.0) if not look["indoor"] else F32(13.0)
-            min_z = F32(-22.0) if not look["indoor"] else F32(ROOM_BACK_Z - 0.1)
-            in_f = hit_f & (tf > F32(cam.near)) & (tf < fb.zbuf) & (np.abs(wx) <= max_r) & (wz >= min_z) & (wz <= F32(14.0))
+            # Side walls (x = ±ROOM_SIDE_X): ONLY columns where ray points toward each wall!
+            for sgn in (-1.0, 1.0):
+                plane_x = F32(sgn * ROOM_SIDE_X)
+                s_cols = np.flatnonzero((ux.min(axis=0) < F32(-1e-4)) if sgn < 0.0 else (ux.max(axis=0) > F32(1e-4)))
+                if len(s_cols) == 0:
+                    continue
+                x0, x1 = int(s_cols[0]), int(s_cols[-1]) + 1
+                ux_s = ux[:, x0:x1]
+                hit_s = (ux_s * F32(sgn)) > F32(1e-4)
+                if not hit_s.any():
+                    continue
+                ts = np.where(hit_s, (plane_x - F32(cx)) / np.where(np.abs(ux_s) > F32(1e-4), ux_s, F32(sgn * 1e-4)), F32(1e9))
+                wy = F32(cy) + ts * uy[:, x0:x1]
+                wz = F32(cz) + ts * uz[:, x0:x1]
+                in_s = (
+                    hit_s
+                    & (ts > F32(cam.near))
+                    & (ts < fb.zbuf[:, x0:x1])
+                    & (wy >= F32(-0.02))
+                    & (wy <= F32(ROOM_CEIL_Y + 0.05))
+                    & (wz >= F32(ROOM_BACK_Z - 0.05))
+                    & (wz <= F32(10.0))
+                )
+                if in_s.any():
+                    iy, ix = np.nonzero(in_s)
+                    spy, spz, zs = wy[iy, ix], wz[iy, ix], ts[iy, ix]
+                    if style == "lodge":
+                        lp = (spy * F32(2.2)) % F32(1.0)
+                        pl = lp < F32(0.11)
+                        rnd = np.sin(np.clip((lp - F32(0.11)) * F32(1.0 / 0.89), F32(0.0), F32(1.0)) * F32(math.pi))
+                        alb = np.where(
+                            pl[:, None],
+                            look["wall_groove"][None, :],
+                            look["wall_b"][None, :] * F32(0.75) + look["wall_a"][None, :] * (F32(0.68) * rnd[:, None]),
+                        )
+                    else:
+                        pl = ((spy * F32(1.6)) % F32(1.0)) < F32(0.08)
+                        alb = np.where(pl[:, None], look["wall_groove"][None, :], look["wall_b"][None, :])
+                    d2_sw = (spz + F32(1.45)) ** 2 * F32(0.26) + (spy - F32(3.25)) ** 2 * F32(0.32)
+                    g_sw = F32(0.95 if style == "lodge" else 0.72) / (F32(1.0) + d2_sw)
+                    if sgn < 0.0:
+                        d2_hf = (spz + F32(3.2)) ** 2 * F32(0.16) + (spy - F32(1.4)) ** 2 * F32(0.22)
+                        bounce = look["fire_col"] * ((F32(0.92) * fire_flk) / (F32(1.0) + d2_hf))[:, None]
+                    else:
+                        d2_nf = (spz + F32(2.3)) ** 2 * F32(0.18) + (spy - F32(1.7)) ** 2 * F32(0.24)
+                        bounce = look["gold_col"] * (F32(0.76) / (F32(1.0) + d2_nf))[:, None]
+                    gx = ix + x0
+                    fb.rgb[iy, gx] = alb * (look["amb_sky"] * F32(1.30) + look["gold_col"] * g_sw[:, None] + bounce)
+                    fb.zbuf[iy, gx] = zs
+                    fb.matbuf[iy, gx] = U8(MAT_WOOD if style == "lodge" else MAT_TERRAIN)
+
+            # Back wall (z = ROOM_BACK_Z): ONLY pixels not already filled by ceiling/side walls!
+            hit_b = (uz < F32(-1e-4)) & (fb.zbuf > F32(1e5))
+            if hit_b.any():
+                iy_b, ix_b = np.nonzero(hit_b)
+                tb = F32(ROOM_BACK_Z - cz) / uz[iy_b, ix_b]
+                px_b = F32(cx) + tb * ux[iy_b, ix_b]
+                py_b = F32(cy) + tb * uy[iy_b, ix_b]
+                ok_b = (tb > F32(cam.near)) & (py_b >= F32(-0.02)) & (py_b <= F32(ROOM_CEIL_Y + 0.05)) & (np.abs(px_b) <= F32(ROOM_SIDE_X + 0.05))
+                if ok_b.any():
+                    iy, ix = iy_b[ok_b], ix_b[ok_b]
+                    px, py, zb = px_b[ok_b], py_b[ok_b], tb[ok_b]
+
+                    if style == "lodge":
+                        in_win = (
+                            (py > F32(1.72))
+                            & (py < F32(4.32))
+                            & (((px > F32(-2.82)) & (px < F32(-1.28))) | ((px > F32(1.28)) & (px < F32(2.82))))
+                        )
+                    else:
+                        in_win = np.zeros(len(px), dtype=bool)
+                        for w_cx, w_hw, y_lo, y_spring, y_peak in (
+                            (-2.40, 0.86, 1.38, 3.85, 5.18),
+                            (2.40, 0.86, 1.38, 3.85, 5.18),
+                            (0.00, 0.94, 3.65, 4.72, 5.76),
+                        ):
+                            du = np.abs(px - F32(w_cx)) / F32(w_hw)
+                            arch_y = F32(y_spring) + F32(y_peak - y_spring) * np.sqrt(np.maximum(F32(0.0), F32(1.0) - du * du))
+                            in_win |= (du < F32(1.0)) & (py > F32(y_lo)) & (py < arch_y)
+
+                    if in_win.any():
+                        win_frost_data = (iy[in_win], ix[in_win], px[in_win], py[in_win])
+
+                    solid = ~in_win
+                    if solid.any():
+                        sy_i, sx_i = iy[solid], ix[solid]
+                        spx, spy, szb = px[solid], py[solid], zb[solid]
+                        if style == "lodge":
+                            lp = (spy * F32(2.35)) % F32(1.0)
+                            grv = (lp < F32(0.11)) | (lp > F32(0.92))
+                            rnd = np.sin(np.clip((lp - F32(0.11)) * F32(1.0 / 0.81), F32(0.0), F32(1.0)) * F32(math.pi))
+                            alb = np.where(
+                                grv[:, None],
+                                look["wall_groove"][None, :],
+                                look["wall_b"][None, :] * F32(0.76) + look["wall_a"][None, :] * (F32(0.86) * rnd[:, None]),
+                            )
+                            w_mat = U8(MAT_WOOD)
+                        else:
+                            row_i = np.floor(spy * F32(1.5)).astype(I32)
+                            stagger = (row_i & I32(1)).astype(F32) * F32(0.5)
+                            gu = (spx * F32(0.95) + stagger) % F32(1.0)
+                            gv = (spy * F32(1.5)) % F32(1.0)
+                            seam = (gu < F32(0.045)) | (gv < F32(0.055))
+                            tone = ((row_i + np.floor(spx * F32(0.95) + stagger).astype(I32)) & I32(1)) == 0
+                            alb = np.where(
+                                seam[:, None],
+                                look["wall_groove"][None, :],
+                                np.where(tone[:, None], look["wall_a"][None, :], look["wall_b"][None, :]),
+                            )
+                            w_mat = U8(MAT_TERRAIN)
+
+                        d2_fire = (spx + F32(4.5)) ** 2 * F32(0.24) + (spy - F32(1.40)) ** 2 * F32(0.28)
+                        g_fire = (F32(1.12) * fire_flk) / (F32(1.0) + d2_fire)
+                        d2_tree = spx * spx * F32(0.16) + (spy - F32(2.60)) ** 2 * F32(0.22)
+                        g_tree = F32(0.68 + 0.16 * self._beat_pulse) / (F32(1.0) + d2_tree)
+                        d2_nat = (spx - F32(4.0)) ** 2 * F32(0.25) + (spy - F32(1.45)) ** 2 * F32(0.32)
+                        g_nat = F32(0.86) / (F32(1.0) + d2_nat)
+                        d2_sc = (np.abs(spx) - F32(3.15)) ** 2 * F32(0.95) + (spy - F32(3.45)) ** 2 * F32(0.85)
+                        g_sc = F32(0.55) / (F32(1.0) + d2_sc)
+
+                        lit = alb * (
+                            look["amb_sky"] * F32(1.42)
+                            + look["fire_col"] * g_fire[:, None]
+                            + look["gold_col"] * (g_tree + g_nat + g_sc)[:, None]
+                        )
+                        fb.rgb[sy_i, sx_i] = lit
+                        fb.zbuf[sy_i, sx_i] = szb
+                        fb.matbuf[sy_i, sx_i] = w_mat
+
+        # --- 2. Floor Plane (y = 0): Sliced strictly to rows with uy < -1e-4 (~bottom 50% of screen!) ---
+        f_rows = np.flatnonzero(uy.min(axis=1) < F32(-1e-4))
+        if len(f_rows) > 0:
+            fy0, fy1 = int(f_rows[0]), int(f_rows[-1]) + 1
+            uy_f = uy[fy0:fy1]
+            hit_f = uy_f < F32(-1e-4)
+            tf = np.where(hit_f, F32(-cy) / np.minimum(uy_f, F32(-1e-4)), F32(1e9))
+            wx = F32(cx) + tf * ux[fy0:fy1]
+            wz = F32(cz) + tf * uz[fy0:fy1]
+            max_r = F32(22.0) if not indoor else F32(13.0)
+            min_z = F32(-22.0) if not indoor else F32(ROOM_BACK_Z - 0.1)
+            in_f = hit_f & (tf > F32(cam.near)) & (tf < fb.zbuf[fy0:fy1]) & (np.abs(wx) <= max_r) & (wz >= min_z) & (wz <= F32(14.0))
             if in_f.any():
-                fy, fx = np.nonzero(in_f)
-                px, pz, zt = wx[fy, fx], wz[fy, fx], tf[fy, fx]
-                fire_flk = F32(0.86 + 0.14 * math.sin(t * 7.8) + 0.14 * self._kick_s)
+                fy_l, fx = np.nonzero(in_f)
+                fy = fy_l + fy0
+                px, pz, zt = wx[fy_l, fx], wz[fy_l, fx], tf[fy_l, fx]
 
                 if style == "lodge":
-                    # Warm oak hardwood planks + crimson/cream/gold woven festive hearth rug!
                     plank_i = np.floor(px * F32(2.2)).astype(I32)
                     seam_x = np.abs(((px * F32(2.2)) % F32(1.0)) - F32(0.5)) > F32(0.475)
                     fcol = np.where(((plank_i & 1) == 0)[:, None], look["floor_a"][None, :], look["floor_b"][None, :]).astype(F32)
                     fcol = np.where(seam_x[:, None], fcol * F32(0.62), fcol)
 
-                    # Elliptical woven holiday rug centered under the friends!
-                    ru = px / F32(3.75)
-                    rv = (pz - F32(0.45)) / F32(2.25)
-                    rd = np.hypot(ru, rv)
-                    in_rug = rd < F32(1.0)
+                    ru = px * F32(1.0 / 3.95)
+                    rv = (pz - F32(0.55)) * F32(1.0 / 2.35)
+                    rd2 = ru * ru + rv * rv
+                    in_rug = rd2 < F32(1.0)
                     if in_rug.any():
-                        rr = rd[in_rug]
-                        pat = ((np.floor((px[in_rug] + pz[in_rug]) * F32(2.8)).astype(I32) ^ np.floor((px[in_rug] - pz[in_rug]) * F32(2.8)).astype(I32)) & 1) == 0
+                        rr = np.sqrt(rd2[in_rug])
+                        rpx, rpz = px[in_rug], pz[in_rug]
+                        pat = ((np.floor((rpx + rpz) * F32(2.8)).astype(I32) ^ np.floor((rpx - rpz) * F32(2.8)).astype(I32)) & 1) == 0
                         rcol = np.where(pat[:, None], look["rug_main"][None, :], look["rug_main"][None, :] * F32(0.82))
-                        border = (rr > F32(0.82)) & (rr < F32(0.94))
-                        gold_ring = (rr >= F32(0.77)) & (rr <= F32(0.82))
-                        rcol = np.where(border[:, None], look["rug_trim"][None, :], rcol)
-                        rcol = np.where(gold_ring[:, None], look["rug_gold"][None, :], rcol)
+                        holly_ring = (rr > F32(0.86)) & (rr < F32(0.95))
+                        cream_ring = (rr > F32(0.80)) & (rr <= F32(0.86))
+                        gold_ring = ((rr >= F32(0.75)) & (rr <= F32(0.80))) | ((rr >= F32(0.95)) & (rr < F32(0.99)))
+                        med_d = np.abs(ru[in_rug]) + np.abs(rv[in_rug])
+                        medallion = (med_d > F32(0.24)) & (med_d < F32(0.31))
+                        rcol = np.where(holly_ring[:, None], _C_RUG_HOLLY[None, :], rcol)
+                        rcol = np.where(cream_ring[:, None], look["rug_trim"][None, :], rcol)
+                        rcol = np.where((gold_ring | medallion)[:, None], look["rug_gold"][None, :], rcol)
                         fcol[in_rug] = rcol
                     f_mat = U8(MAT_WOOD)
 
                 elif style == "chapel":
-                    # Polished marble & walnut diamond parquet with luminous candlelight reflection!
                     du = np.floor((px + pz) * F32(0.85)).astype(I32)
                     dv = np.floor((px - pz) * F32(0.85)).astype(I32)
                     chk = ((du + dv) & 1) == 0
                     fcol = np.where(chk[:, None], look["floor_a"][None, :], look["floor_b"][None, :]).astype(F32)
-                    # Royal sapphire & gold center sanctuary runner rug
-                    in_run = (np.abs(px) < F32(3.15)) & (pz > F32(-1.65)) & (pz < F32(2.35))
+                    in_run = (np.abs(px) < F32(3.35)) & (pz > F32(-1.65)) & (pz < F32(2.45))
                     if in_run.any():
-                        edge = (np.abs(px[in_run]) > F32(2.82)) | (pz[in_run] < F32(-1.38)) | (pz[in_run] > F32(2.08))
-                        fcol[in_run] = np.where(edge[:, None], look["rug_gold"][None, :] * F32(0.75), look["rug_main"][None, :])
-                    fres = np.power(np.clip(F32(1.0) + ry[fy, fx], F32(0.0), F32(1.0)), F32(2.8))[:, None]
-                    fcol = fcol + hex_rgb("#ffde9c") * (fres * F32(0.16))
+                        rpx, rpz = px[in_run], pz[in_run]
+                        apx = np.abs(rpx)
+                        edge = (apx > F32(3.04)) | (rpz < F32(-1.42)) | (rpz > F32(2.20))
+                        inner_trim = ((apx > F32(2.74)) & (apx < F32(2.86))) | ((rpz > F32(-1.20)) & (rpz < F32(-1.10))) | ((rpz > F32(1.88)) & (rpz < F32(1.98)))
+                        lat_u = np.abs(((rpx + rpz) * F32(0.75)) % F32(1.0) - F32(0.5))
+                        lat_v = np.abs(((rpx - rpz) * F32(0.75)) % F32(1.0) - F32(0.5))
+                        lattice = (lat_u < F32(0.055)) | (lat_v < F32(0.055))
+                        star_d = np.abs(rpx * F32(0.55)) + np.abs((rpz - F32(0.45)) * F32(0.75))
+                        c_star = (star_d > F32(0.32)) & (star_d < F32(0.42))
+                        rcol = np.broadcast_to(look["rug_main"].reshape(1, 3), (len(rpx), 3)).copy()
+                        rcol = np.where(lattice[:, None], look["rug_main"][None, :] * F32(1.32) + look["rug_gold"][None, :] * F32(0.14), rcol)
+                        rcol = np.where((edge | inner_trim | c_star)[:, None], look["rug_gold"][None, :] * F32(0.78), rcol)
+                        fcol[in_run] = rcol
+                    f_ux, f_uy, f_uz = ux[fy, fx], uy[fy, fx], uz[fy, fx]
+                    f_ry = f_uy / np.sqrt(f_ux * f_ux + f_uy * f_uy + f_uz * f_uz)
+                    fres = np.power(np.clip(F32(1.0) + f_ry, F32(0.0), F32(1.0)), F32(2.6))[:, None]
+                    aur_sh = F32(0.06) * (F32(0.5) + F32(0.5) * np.sin(px * F32(0.8) + F32(t * 0.55)))[:, None]
+                    fcol = fcol + _C_MARBLE_SPEC * (fres * F32(0.18)) + _C_AURORA_A * (fres * aur_sh)
                     f_mat = U8(MAT_ROAD)
 
                 else:
-                    # Snowy Courtyard: cobblestone winter square dusted with sparkling drifts of pure snow!
                     rz_i = np.floor(pz * F32(1.9)).astype(I32)
                     stg = (rz_i & 1).astype(F32) * F32(0.5)
                     cx_f = (px * F32(1.9) + stg) % F32(1.0)
@@ -1684,40 +1839,49 @@ class ChristmasScene(Scene):
                     cob = ((rz_i + np.floor(px * F32(1.9) + stg).astype(I32)) & 1) == 0
                     fcol = np.where(cob[:, None], look["floor_a"][None, :], look["floor_b"][None, :]).astype(F32)
                     fcol = np.where(grout[:, None], fcol * F32(0.68), fcol)
-                    # Organic snow drifts blanketing outer plaza & dusting cobblestones!
                     snow_w = (
                         F32(0.32)
                         + F32(0.28) * np.sin(px * F32(0.65) + F32(0.4)) * np.cos(pz * F32(0.55) - F32(0.3))
                         + F32(0.14) * np.sin(px * F32(1.7) - pz * F32(1.4))
                         + np.clip((np.hypot(px, pz) - F32(3.6)) * F32(0.14), F32(0.0), F32(0.55))
                     )
-                    snow_m = np.clip((snow_w - F32(0.28)) * F32(2.6), F32(0.0), F32(0.92))
-                    # Subtle sparkling frost glints in the snow!
-                    spark = np.power(np.maximum(F32(0.0), np.sin(px * F32(19.0) + pz * F32(13.0)) * np.cos(px * F32(11.0) - pz * F32(17.0) + F32(t * 1.4))), F32(12.0))
-                    fcol = fcol * (F32(1.0) - snow_m[:, None]) + look["rug_trim"][None, :] * (snow_m[:, None] * F32(0.76)) + hex_rgb("#ffffff") * ((spark * snow_m * F32(0.42))[:, None])
+                    snow_m = np.clip((snow_w - F32(0.28)) * F32(2.6), F32(0.0), F32(0.90))
+                    sp_raw = np.maximum(F32(0.0), np.sin(px * F32(19.0) + pz * F32(13.0)) * np.cos(px * F32(11.0) - pz * F32(17.0) + F32(t * 1.4)))
+                    sp2 = sp_raw * sp_raw
+                    sp4 = sp2 * sp2
+                    spark = sp4 * sp4 * sp2
+                    fcol = (
+                        fcol * (F32(1.0) - snow_m[:, None])
+                        + look["rug_trim"][None, :] * (snow_m[:, None] * F32(0.76))
+                        + _C_SNOW_SPARK[None, :] * ((spark * snow_m * F32(0.48))[:, None])
+                    )
                     f_mat = U8(MAT_SNOW)
 
-                # Dynamic warm light pools on the floor: Hearth firelight + Tree gold + Nativity + Streetlamps!
-                d2_fire = (px - F32(HEARTH_POS[0] + 0.5)) ** 2 + (pz - F32(HEARTH_POS[2] + 0.7)) ** 2
-                d2_tree = (px - F32(TREE_POS[0])) ** 2 + (pz - F32(TREE_POS[2] + 0.4)) ** 2
-                d2_nat = (px - F32(NATIVITY_POS[0])) ** 2 + (pz - F32(NATIVITY_POS[2] + 0.3)) ** 2
+                d2_fire = (px - F32(HEARTH_POS[0] + 0.65)) ** 2 + (pz - F32(HEARTH_POS[2] + 0.85)) ** 2
+                d2_tree = (px - F32(TREE_POS[0])) ** 2 + (pz - F32(TREE_POS[2] + 0.45)) ** 2
+                d2_nat = (px - F32(NATIVITY_POS[0])) ** 2 + (pz - F32(NATIVITY_POS[2] + 0.45)) ** 2
                 light_sum = (
                     look["amb_gnd"] * F32(2.45)
-                    + look["fire_col"] * (np.exp(-d2_fire * F32(0.14)) * F32(0.95) * fire_flk)[:, None]
-                    + look["gold_col"] * (np.exp(-d2_tree * F32(0.13)) * F32(0.62 + 0.14 * self._beat_pulse))[:, None]
-                    + look["gold_col"] * (np.exp(-d2_nat * F32(0.22)) * F32(0.88))[:, None]
+                    + look["fire_col"] * ((F32(1.18) * fire_flk) / (F32(1.0) + d2_fire * F32(0.16)))[:, None]
+                    + look["gold_col"] * (F32(0.74 + 0.16 * self._beat_pulse) / (F32(1.0) + d2_tree * F32(0.15)))[:, None]
+                    + look["gold_col"] * (F32(0.96) / (F32(1.0) + d2_nat * F32(0.24)))[:, None]
                 )
                 if look["has_streetlamps"]:
                     for lx, lz in _LAMP_POSITIONS:
                         d2_l = (px - F32(lx)) ** 2 + (pz - F32(lz)) ** 2
-                        light_sum = light_sum + look["gold_col"] * (np.exp(-d2_l * F32(0.18)) * F32(0.68))[:, None]
+                        light_sum += look["gold_col"] * (F32(0.58) / (F32(1.0) + d2_l * F32(0.22)))[:, None]
+                elif style == "chapel":
+                    for cx_c, cz_c in _CANDLE_POSITIONS:
+                        d2_cd = (px - F32(cx_c)) ** 2 + (pz - F32(cz_c)) ** 2
+                        light_sum += look["gold_col"] * (F32(0.54) / (F32(1.0) + d2_cd * F32(0.32)))[:, None]
 
-                fcol = fcol * light_sum
+                fcol *= light_sum
 
-                # Soft elliptical contact shadows under Tree, Nativity, and all 8 Friends (bbox-masked fast pass!)
-                fcol *= (F32(1.0) - np.exp(-((px - F32(TREE_POS[0])) ** 2 + (pz - F32(TREE_POS[2])) ** 2) * F32(0.42)) * F32(0.48))[:, None]
-                fcol *= (F32(1.0) - np.exp(-((px - F32(NATIVITY_POS[0])) ** 2 + (pz - F32(NATIVITY_POS[2])) ** 2) * F32(0.65)) * F32(0.36))[:, None]
-                sh_m = (px > F32(-4.4)) & (px < F32(6.0)) & (pz > F32(-3.6)) & (pz < F32(2.2))
+                d2_tsh = (px - F32(TREE_POS[0])) ** 2 + (pz - F32(TREE_POS[2])) ** 2
+                fcol *= (F32(1.0) - F32(0.46) / (F32(1.0) + d2_tsh * F32(0.55)))[:, None]
+                d2_nsh = (px - F32(NATIVITY_POS[0])) ** 2 + (pz - F32(NATIVITY_POS[2])) ** 2
+                fcol *= (F32(1.0) - F32(0.36) / (F32(1.0) + d2_nsh * F32(0.85)))[:, None]
+                sh_m = (px > F32(-4.5)) & (px < F32(6.4)) & (pz > F32(-3.6)) & (pz < F32(2.4))
                 if sh_m.any():
                     si = np.flatnonzero(sh_m)
                     spx, spz = px[si], pz[si]
@@ -1726,50 +1890,440 @@ class ChristmasScene(Scene):
                         cp = self._char_pos[name]
                         if float(cp[1]) < 0.35:
                             d2_c = (spx - cp[0]) ** 2 + (spz - cp[2]) ** 2
-                            sh_acc *= F32(1.0) - np.exp(-d2_c * F32(4.2)) * F32(0.42)
+                            s_w = np.maximum(F32(0.0), F32(1.0) - d2_c * F32(1.85))
+                            sh_acc *= F32(1.0) - F32(0.42) * (s_w * s_w)
                     fcol[si] *= sh_acc[:, None]
 
-                if not look["indoor"]:
-                    fog_t = F32(1.0) - np.exp(-np.maximum(zt - F32(8.5), F32(0.0)) * F32(0.085))
+                if not indoor:
+                    fog_d = np.maximum(zt - F32(9.0), F32(0.0))
+                    fog_t = fog_d / (fog_d + F32(12.5))
                     fcol = fcol * (F32(1.0) - fog_t[:, None]) + look["sky_hor"] * fog_t[:, None]
 
                 fb.rgb[fy, fx] = fcol
                 fb.zbuf[fy, fx] = zt
                 fb.matbuf[fy, fx] = f_mat
 
-    # ------------------------------------------------------------------ 8-character cast & props
-    def _compute_vis_and_lods(self, cam: Camera3D, fb_w: int) -> dict[str, tuple[bool, int]]:
-        """Frustum-cull off-screen friends and grant full `lod=1` ONLY to the closest 2 hero characters!
+        # --- 3. Deep Winter Night Sky, Aurora & Grounded Village ONLY on Uncovered Sky/Window Pixels! ---
+        sky_mask = fb.zbuf > F32(1e5)
+        if sky_mask.any():
+            sy_i, sx_i = np.nonzero(sky_mask)
+            sux, suy, suz = ux[sy_i, sx_i], uy[sy_i, sx_i], uz[sy_i, sx_i]
+            inv_l = F32(1.0) / np.sqrt(sux * sux + suy * suy + suz * suz)
+            srx, sry, srz = sux * inv_l, suy * inv_l, suz * inv_l
 
-        Keeping mid/background/wide characters at fast crisp `lod=0` (just like `BandScene`) preserves
-        all iconic details up close while keeping all 8 friends + Dove tree + Nativity at 28-38+ FPS!
-        """
+            up_t = np.clip((sry + F32(0.06)) * F32(1.0 / 0.72), F32(0.0), F32(1.0))
+            lo_m = np.clip(up_t * F32(2.2), F32(0.0), F32(1.0))[:, None]
+            hi_m = np.clip((up_t - F32(0.32)) * F32(1.0 / 0.68), F32(0.0), F32(1.0))[:, None]
+            sky = look["sky_hor"][None, :] * (F32(1.0) - lo_m) + look["sky_mid"][None, :] * lo_m
+            sky = sky * (F32(1.0) - hi_m) + look["sky_top"][None, :] * hi_m
+
+            s_az = np.arctan2(srx, -srz)
+
+            if look["has_aurora"]:
+                wave = (
+                    F32(0.18 if style == "chapel" else 0.25)
+                    + F32(0.065) * np.sin(s_az * F32(3.2) + F32(t * 0.45))
+                    + F32(0.035) * np.cos(s_az * F32(5.4) - F32(t * 0.30))
+                )
+                dy_a = (sry - wave) * F32(7.6)
+                band = np.exp(-(dy_a * dy_a)) * np.clip((sry + F32(0.02)) * F32(5.0), F32(0.0), F32(1.0))
+                curt = F32(0.56) + F32(0.44) * np.sin(s_az * F32(14.0) + F32(t * 0.90))
+                mix_a = F32(0.50) + F32(0.50) * np.sin(s_az * F32(2.4) + F32(t * 0.35))
+                a_col = _C_AURORA_A[None, :] * mix_a[:, None] + _C_AURORA_B[None, :] * (F32(1.0) - mix_a[:, None])
+                if style == "chapel":
+                    # Calm deep twilight behind center clerestory Dove so alabaster wings & gold sunburst pop sharply!
+                    center_damp = F32(0.08) + F32(0.92) * np.clip((np.abs(s_az) - F32(0.11)) * F32(5.5), F32(0.0), F32(1.0))
+                    a_gain = band * curt * center_damp * F32(0.76)
+                else:
+                    a_gain = band * curt * F32(0.48)
+                sky = sky + a_col * a_gain[:, None]
+
+            sdir = normalize3(v3(0.21 if style == "chapel" else 0.24, 0.21 if style == "chapel" else 0.30, -0.94))
+            sdot = srx * sdir[0] + sry * sdir[1] + srz * sdir[2]
+            omd = np.maximum(F32(1.0) - sdot, F32(0.0))
+            star_halo = np.exp(-omd * F32(75.0))
+            star_core = np.exp(-omd * F32(1400.0))
+            sky = sky + _C_STAR_BETH[None, :] * (star_halo * F32(0.58) + star_core * F32(1.35))[:, None]
+
+            fb.rgb[sy_i, sx_i] = sky
+
+            hor_m = (srz < F32(-0.10)) & (sry < F32(0.24)) & (sry > F32(-0.16))
+            if hor_m.any():
+                hi = np.flatnonzero(hor_m)
+                h_az = s_az[hi]
+                h_ry = sry[hi]
+                hy_i, hx_i = sy_i[hi], sx_i[hi]
+
+                pine_h = (
+                    F32(0.078)
+                    + F32(0.050) * np.abs(np.sin(h_az * F32(19.0) + F32(0.6)))
+                    + F32(0.030) * np.abs(np.cos(h_az * F32(37.0)))
+                )
+                hit_pine = h_ry < pine_h
+                if hit_pine.any():
+                    pi = np.flatnonzero(hit_pine)
+                    tip = np.exp(-np.maximum(pine_h[pi] - h_ry[pi], F32(0.0)) * F32(55.0))
+                    pcol = _C_PINE_DK[None, :] * (F32(1.0) - tip[:, None] * F32(0.45)) + _C_PINE_SN[None, :] * (tip[:, None] * F32(0.55))
+                    fb.rgb[hy_i[pi], hx_i[pi]] = pcol
+                    fb.zbuf[hy_i[pi], hx_i[pi]] = F32(28.0)
+                    fb.matbuf[hy_i[pi], hx_i[pi]] = U8(MAT_FOLIAGE)
+
+                if style == "courtyard":
+                    # Draw cozy gabled winter village cottages FIRST, then overlap rolling snow hills on top so ZERO bottom notches!
+                    c_u, c_w, c_h = _VILLAGE_COTTAGES
+                    in_c = (h_az[:, None] >= (c_u - c_w * F32(0.5))[None, :]) & (h_az[:, None] <= (c_u + c_w * F32(0.5))[None, :])
+                    rel_u = np.abs(h_az[:, None] - c_u[None, :]) / np.maximum(c_w[None, :] * F32(0.5), F32(1e-3))
+                    roof_h = c_h[None, :] * (F32(1.0) - F32(0.32) * np.clip(rel_u, F32(0.0), F32(1.0)))
+                    cot_h = np.max(np.where(in_c, roof_h, F32(-1.0)), axis=-1)
+                    hit_c = h_ry < cot_h
+                    if hit_c.any():
+                        ci = np.flatnonzero(hit_c)
+                        au_c, el_c, ch_c = h_az[ci], h_ry[ci], cot_h[ci]
+                        is_roof = (ch_c - el_c) < F32(0.022)
+                        ccol = np.where(is_roof[:, None], _C_COT_ROOF[None, :], _C_COT_WALL[None, :])
+                        wx_f = (au_c * F32(72.0)) % F32(1.0)
+                        wy_f = (el_c * F32(72.0)) % F32(1.0)
+                        lit_w = (~is_roof) & (el_c > F32(0.012)) & (wx_f > F32(0.28)) & (wx_f < F32(0.72)) & (wy_f > F32(0.24)) & (wy_f < F32(0.74))
+                        if lit_w.any():
+                            ccol[lit_w] = _C_COT_WIN * F32(0.92 + 0.10 * math.sin(t * 2.1))
+                        fb.rgb[hy_i[ci], hx_i[ci]] = ccol
+                        fb.zbuf[hy_i[ci], hx_i[ci]] = F32(26.5)
+                        fb.matbuf[hy_i[ci], hx_i[ci]] = np.where(lit_w, U8(MAT_GLOW), np.where(is_roof, U8(MAT_SNOW), U8(MAT_WOOD)))
+
+                    # Rolling moonlit snowdrift hills seamlessly tucking in the cottage bases!
+                    hill_h = F32(0.016) + F32(0.020) * np.sin(h_az * F32(3.6) + F32(0.5)) + F32(0.008) * np.cos(h_az * F32(7.5))
+                    hit_hill = h_ry < hill_h
+                    if hit_hill.any():
+                        li = np.flatnonzero(hit_hill)
+                        rim = np.exp(-np.maximum(hill_h[li] - h_ry[li], F32(0.0)) * F32(45.0))
+                        hcol = _C_HILL_SN[None, :] * (F32(1.0) - rim[:, None] * F32(0.55)) + _C_HILL_RIM[None, :] * (rim[:, None] * F32(0.65))
+                        fb.rgb[hy_i[li], hx_i[li]] = hcol
+                        fb.zbuf[hy_i[li], hx_i[li]] = F32(26.0)
+                        fb.matbuf[hy_i[li], hx_i[li]] = U8(MAT_SNOW)
+
+        if win_frost_data is not None:
+            wy_i, wx_i, wpx, wpy = win_frost_data
+            if style == "lodge":
+                cx_w = np.where(wpx < F32(0.0), F32(-2.05), F32(2.05))
+                du = np.abs(wpx - cx_w) * F32(1.0 / 0.77)
+                dv = np.abs(wpy - F32(3.02)) * F32(1.0 / 1.30)
+                frost = np.clip((np.maximum(du, dv) - F32(0.76)) * F32(3.2), F32(0.0), F32(0.52))
+            else:
+                # Keep frost subtle & deepen twilight indigo behind center clerestory arch for crisp Dove silhouette!
+                is_mid = np.abs(wpx) < F32(1.1)
+                cx_w = np.where(wpx < F32(-1.1), F32(-2.40), np.where(wpx > F32(1.1), F32(2.40), F32(0.0)))
+                du = np.abs(wpx - cx_w) * F32(1.0 / 0.90)
+                dv = np.abs(wpy - F32(3.25)) * F32(1.0 / 1.85)
+                frost = np.clip((np.maximum(du, dv) - F32(0.78)) * F32(3.0), F32(0.0), F32(0.46))
+                frost = np.where(is_mid, frost * F32(0.16), frost)
+                mid_hi = is_mid & (wpy > F32(4.15))
+                if mid_hi.any():
+                    fb.rgb[wy_i[mid_hi], wx_i[mid_hi]] *= F32(0.54)
+            fb.rgb[wy_i, wx_i] = fb.rgb[wy_i, wx_i] * (F32(1.0) - frost[:, None]) + _C_FROST[None, :] * (frost[:, None] * F32(0.70))
+
+        st = fb.get_stamper()
+        s_dirs, s_ph, s_br, s_ci = _SKY_STARS
+        sx, sy, sd, sok = cam.project(cam.pos[None, :] + s_dirs * F32(50.0))
+        if sok.any():
+            si = np.flatnonzero(sok)
+            tw = F32(0.55) + F32(0.45) * np.sin(F32(t * 2.3) + s_ph[si])
+            st.soft_splat(
+                fb, sx[si], sy[si], np.full(len(si), F32(400.0), F32),
+                np.full(len(si), F32(0.78), F32),
+                _C_STAR_PAL[s_ci[si]] * (s_br[si] * tw * F32(0.92))[:, None],
+                additive=True, mat_id=MAT_STAR, depth_test=True,
+            )
+
+    # ------------------------------------------------------------------ 8-character cast & exact 3D depth-sprite cache
+    def _compute_vis_and_lods(self, cam: Camera3D, fb_w: int) -> dict[str, tuple[bool, int, float]]:
+        """Frustum-cull off-screen friends and award full `lod=1` to close-up hero characters (`zf < 4.6`)!"""
         vis_depths: list[tuple[float, str]] = []
-        result: dict[str, tuple[bool, int]] = {}
+        result: dict[str, tuple[bool, int, float]] = {}
         for name in ALL_FRIENDS:
             pos = self._ladder_top if (self._vig == "decorate" and name == "claude") else self._char_pos[name]
             sx, _, zc, ok = cam.project(pos + v3(0.0, 1.02, 0.0))
             if not bool(ok):
-                result[name] = (False, 0)
+                result[name] = (False, 0, 99.0)
                 continue
             sxf, zf = float(sx), float(zc)
             if sxf < -fb_w * 0.22 or sxf > fb_w * 1.22 or zf > 28.0:
-                result[name] = (False, 0)
+                result[name] = (False, 0, zf)
                 continue
-            result[name] = (True, 0)
+            result[name] = (True, 0, zf)
             vis_depths.append((zf, name))
 
-        # Award full `lod=1` to closest close-up hero(es) (`zf < 4.15`) so close-ups shine while wide 8-friend shots fly at 26-32+ FPS!
-        max_hero = 0 if self._vig in ("celebration", "toast") else (2 if self._vig == "nativity" else 1)
+        max_hero = 0 if self._vig in ("celebration", "toast") else 2
         if max_hero > 0 and vis_depths:
             vis_depths.sort(key=lambda item: item[0])
             for zf, name in vis_depths[:max_hero]:
-                if zf < 4.15:
-                    result[name] = (True, 1)
+                if zf < 4.65:
+                    result[name] = (True, 1, zf)
         return result
 
-    def _expr_for(self, idx: int, base: str) -> str:
-        return "blink" if float(self._blink_t[idx]) < 0.0 else base
+    def _expr_for(self, idx: int, base: str, zf: float = 0.0) -> str:
+        # Only render blinks on close/mid characters where eyes span >1px (saves invisible distant redraws!)
+        return "blink" if (zf < 5.0 and float(self._blink_t[idx]) < 0.0) else base
+
+    def _draw_single_friend_raw(
+        self,
+        target_fb: FrameBuffer3D,
+        target_cam: Camera3D,
+        name: str,
+        pos: np.ndarray,
+        yaw: float,
+        pitch: float,
+        roll: float,
+        scale: float,
+        ex: str,
+        arm_l: str,
+        arm_r: str,
+        head_bob: float,
+        hair_sway: float,
+        sweat: float,
+        outdoor: bool,
+        lod: int,
+        light_dir: np.ndarray,
+        pls,
+    ) -> None:
+        t = self.t
+        vig = self._vig
+        if name == "gemma":
+            draw_gemma_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                outfit="winter" if outdoor else "sailor",
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "neon":
+            draw_neon_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                outfit="winter" if outdoor else "street",
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "claude":
+            draw_claude_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                pulse=self._kick_s * 0.55 + (0.25 if vig == "toast" else 0.0),
+                energy=self._energy_s,
+                light_dir=light_dir, t=t, expr=ex,
+                stick_body=True, seated=False,
+                arm_l=arm_l, arm_r=arm_r,
+                sweat=sweat, point_lights=pls, lod=lod,
+            )
+            sc_a, sc_b = _FRIEND_SCARF_COL["claude"]
+            _draw_mini_scarf_3d(target_fb, target_cam, pos, yaw, scale, 1.12, sc_a, sc_b, t, light_dir, pls)
+        elif name == "mini":
+            draw_mini_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "inky":
+            draw_inky_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "chonk":
+            draw_chonk_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "kimi":
+            draw_kimi_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        elif name == "dipsy":
+            draw_dipsy_3d(
+                target_fb, target_cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
+                expr=ex, arm_l=arm_l, arm_r=arm_r,
+                head_bob=head_bob, hair_sway=hair_sway,
+                light_dir=light_dir, point_lights=pls, t=t, lod=lod,
+            )
+        if outdoor and name in _FRIEND_SCARF_COL and name != "claude":
+            sc_a, sc_b = _FRIEND_SCARF_COL[name]
+            _draw_mini_scarf_3d(target_fb, target_cam, pos, yaw, scale, 1.23, sc_a, sc_b, t, light_dir, pls)
+
+    def _draw_friend_cached(
+        self,
+        fb: FrameBuffer3D,
+        cam: Camera3D,
+        idx: int,
+        name: str,
+        pos: np.ndarray,
+        yaw: float,
+        pitch: float,
+        roll: float,
+        scale: float,
+        ex: str,
+        arm_l: str,
+        arm_r: str,
+        head_bob: float,
+        hair_sway: float,
+        sweat: float,
+        outdoor: bool,
+        lod: int,
+        light_dir: np.ndarray,
+        live_bounce: float,
+        fire_flk: float,
+        allow_soft_refresh: bool,
+    ) -> None:
+        """Render friend via exact 3D depth-sprite cache (100% public Camera3D API, live 30fps pos/bounce/firelight!)."""
+        center = pos + v3(0.0, 0.96 * scale, 0.0)
+        sx_c, sy_c, z_cam, ok = cam.project(center)
+        if not bool(ok):
+            return
+        sx_f, sy_f, z_f = float(sx_c), float(sy_c), float(z_cam)
+
+        if fb.W < 28 or fb.H < 28 or z_f < 1.35:
+            self._draw_single_friend_raw(
+                fb, cam, name, pos, yaw, pitch, roll, scale, ex, arm_l, arm_r,
+                head_bob, hair_sway, sweat, outdoor, lod, light_dir, (),
+            )
+            return
+
+        sc_px = scale * float(cam.f) / max(z_f, 0.5)
+        wide_arms = arm_l in ("point", "wave", "cheer", "dance", "balance", "tangled", "bat_paw") or arm_r in (
+            "point", "wave", "cheer", "dance", "balance", "tangled", "bat_paw"
+        )
+        w_mult = 0.96 if name == "claude" else (0.94 if wide_arms else 0.78)
+        half_w = max(8, int(math.ceil(w_mult * sc_px)) + 4)
+        half_h = max(12, int(math.ceil(1.24 * sc_px)) + 4)
+        # Tight screen-box frustum cull before cache lookup or redraw!
+        if sx_f + half_w < 0.0 or sx_f - half_w >= fb.W or sy_f + half_h < 0.0 or sy_f - half_h >= fb.H:
+            return
+        sw = 2 * half_w + 1
+        sh = 2 * half_h + 1
+        if sw > int(fb.W * 1.45) or sh > int(fb.H * 1.90):
+            self._draw_single_friend_raw(
+                fb, cam, name, pos, yaw, pitch, roll, scale, ex, arm_l, arm_r,
+                head_bob, hair_sway, sweat, outdoor, lod, light_dir, (),
+            )
+            return
+
+        dv = center - cam.pos
+        d_lcam = max(float(np.linalg.norm(dv)), 1e-4)
+        cos_th = clamp(z_f / d_lcam, 0.25, 1.0)
+        view_az = math.atan2(float(cam.pos[0] - center[0]), float(cam.pos[2] - center[2]))
+        rel_yaw = _wrap_ang(yaw - view_az)
+        cam_elev = math.asin(clamp(float(cam.pos[1] - center[1]) / d_lcam, -0.98, 0.98))
+        state_key = (fb.W, fb.H, outdoor, ex, arm_l, arm_r, lod, sweat > 0.35)
+
+        entry = self._char_sprites.get(name)
+        need_refresh = entry is None
+        if not need_refresh:
+            assert entry is not None
+            if (
+                entry.state_key[:3] != state_key[:3]
+                or entry.state_key[6] != state_key[6]
+                or abs(_wrap_ang(rel_yaw - entry.rel_yaw)) > 0.18
+                or abs(cam_elev - entry.cam_elev) > 0.12
+                or abs(sc_px - entry.sc_px) > max(1.6, entry.sc_px * 0.085)
+                or self.t < entry.render_t
+                or (self.t - entry.render_t) > 1.05
+            ):
+                need_refresh = True
+            elif allow_soft_refresh:
+                need_refresh = True
+
+        if need_refresh:
+            f_match = float(cam.f) / cos_th
+            l_fov = math.degrees(2.0 * math.atan((0.5 * sh) / max(f_match, 1.0)))
+            if not (8.0 <= l_fov <= 148.0):
+                self._draw_single_friend_raw(
+                    fb, cam, name, pos, yaw, pitch, roll, scale, ex, arm_l, arm_r,
+                    head_bob, hair_sway, sweat, outdoor, lod, light_dir, (),
+                )
+                return
+            if self._sprite_fb is None:
+                self._sprite_fb = FrameBuffer3D(sh, sw)
+            else:
+                self._sprite_fb.resize(sh, sw)
+            lfb = self._sprite_fb
+            lfb.clear()
+            lcam = self._sprite_cam.update(
+                pos=cam.pos, target=center, up=cam.up, fov_deg=l_fov, roll=0.0, W=sw, H=sh,
+            )
+            self._draw_single_friend_raw(
+                lfb, lcam, name, pos, yaw, pitch, roll, scale, ex, arm_l, arm_r,
+                head_bob, hair_sway, sweat, outdoor, lod, light_dir, (),
+            )
+            solid = lfb.zbuf < F32(1e5)
+            dz = np.where(solid, (lfb.zbuf - F32(d_lcam)) * F32(cos_th), F32(1e6)).astype(F32)
+            aura_mask = None
+            aura_rgb = None
+            if name == "claude":
+                am = (~solid) & (lfb.rgb.max(axis=-1) > F32(0.015))
+                if am.any():
+                    aura_mask = am.copy()
+                    aura_rgb = lfb.rgb.copy()
+            entry = _CharSpriteEntry(
+                rgb=lfb.rgb.copy(),
+                dz=dz,
+                mat=lfb.matbuf.copy(),
+                solid=solid.copy(),
+                aura_mask=aura_mask,
+                aura_rgb=aura_rgb,
+                ax=0.5 * sw,
+                ay=0.5 * sh,
+                rel_yaw=rel_yaw,
+                cam_elev=cam_elev,
+                sc_px=sc_px,
+                z_scale=cos_th,
+                state_key=state_key,
+                render_frame=self._frame_seq,
+                render_t=self.t,
+            )
+            self._char_sprites[name] = entry
+
+        sh_e, sw_e = entry.solid.shape
+        bounce_px = live_bounce * sc_px
+        dx0 = int(round(sx_f - entry.ax))
+        dy0 = int(round(sy_f - entry.ay - bounce_px))
+        sx0 = max(0, -dx0)
+        sy0 = max(0, -dy0)
+        tx0 = max(0, dx0)
+        ty0 = max(0, dy0)
+        cw = min(sw_e - sx0, fb.W - tx0)
+        ch = min(sh_e - sy0, fb.H - ty0)
+        if cw <= 0 or ch <= 0:
+            return
+
+        d2_f = (float(pos[0]) - float(HEARTH_POS[0])) ** 2 + (float(pos[2]) - float(HEARTH_POS[2])) ** 2
+        d2_n = (float(pos[0]) - float(NATIVITY_POS[0])) ** 2 + (float(pos[2]) - float(NATIVITY_POS[2])) ** 2
+        w_f = float(fire_flk) / (1.0 + 0.14 * d2_f)
+        w_n = 1.0 / (1.0 + 0.16 * d2_n)
+        w_t = 0.05 * self._beat_pulse
+        tint = self._tint_buf
+        tint[0] = F32(1.0 + 0.22 * w_f + 0.10 * w_n + w_t)
+        tint[1] = F32(1.0 + 0.09 * w_f + 0.07 * w_n + w_t * 0.8)
+        tint[2] = F32(1.0 - 0.04 * w_f + 0.01 * w_n + w_t * 0.4)
+
+        sl_d = (slice(ty0, ty0 + ch), slice(tx0, tx0 + cw))
+        sl_s = (slice(sy0, sy0 + ch), slice(sx0, sx0 + cw))
+        z_sub = fb.zbuf[sl_d]
+
+        if entry.aura_mask is not None and entry.aura_rgb is not None:
+            am_s = entry.aura_mask[sl_s] & (F32(z_f + 0.18 * scale) < z_sub)
+            if am_s.any():
+                fb.rgb[sl_d][am_s] += entry.aura_rgb[sl_s][am_s]
+
+        z_dst = entry.dz[sl_s] + F32(z_f)
+        vis = entry.solid[sl_s] & (z_dst < z_sub)
+        if vis.any():
+            fb.rgb[sl_d][vis] = entry.rgb[sl_s][vis] * tint
+            fb.zbuf[sl_d][vis] = z_dst[vis]
+            fb.matbuf[sl_d][vis] = entry.mat[sl_s][vis]
 
     def _draw_all_friends_and_handhelds(
         self,
@@ -1778,16 +2332,15 @@ class ChristmasScene(Scene):
         look_key: str,
         look: dict,
         light_dir: np.ndarray,
-        char_point_lights: list,
+        fire_flk: float,
     ) -> None:
-        """Render ALL 7 LLM-tans + stick-body Claude with vignette choreography, mugs, gifts & tangled lights!"""
+        """Render ALL 7 LLM-tans + stick-body Claude with budgeted 1-char/frame sprite refresh & handhelds!"""
         t = self.t
         vig = self._vig
         bop = math.sin(self._beat_pulse * math.pi)
         sway = math.sin(t * 2.0)
         outdoor = bool(look["outdoor_snow"])
 
-        # Gift-exchange state lookup for `gifts` vignette
         u_g = self._vig_t / max(self._vig_dur, 1.0)
         gift_role: dict[str, tuple[int, str, str, int, str]] = {}
         if vig == "gifts":
@@ -1795,7 +2348,6 @@ class ChristmasScene(Scene):
                 gift_role[giver] = (idx, "giver", recv, style_i, surp_kind)
                 gift_role[recv] = (idx, "recv", giver, style_i, surp_kind)
 
-        # Compute ladder wobble for `decorate`
         ladder_wobble = 0.0
         if vig == "decorate":
             ladder_wobble = 0.11 * math.sin(t * 2.8) + 0.045 * math.sin(t * 6.2)
@@ -1805,146 +2357,82 @@ class ChristmasScene(Scene):
             )
 
         vis_map = self._compute_vis_and_lods(cam, fb.W)
+        steam_batch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        mug_batch: list[tuple[np.ndarray, float, np.ndarray, float, bool]] = []
+        phrase_step = int(t * 0.28)
 
-        # Per-character helper to draw the exact cast member
-        def _render_friend(
-            idx: int,
-            name: str,
-            pos: np.ndarray,
-            yaw: float,
-            pitch: float,
-            roll: float,
-            scale: float,
-            expr: str,
-            arm_l: str,
-            arm_r: str,
-            head_bob: float,
-            hair_sway: float,
-            sweat: float = 0.0,
-        ) -> tuple[bool, int]:
-            vis, lod = vis_map[name]
-            if not vis:
-                return False, 0
-            ex = self._expr_for(idx, expr)
-            # Only close-up hero `lod=1` characters pay per-pixel point_lights (saves ~12ms/frame!)
-            pls = char_point_lights[:1] if lod == 1 else ()
-            if name == "gemma":
-                draw_gemma_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    outfit="winter" if outdoor else "sailor",
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "neon":
-                draw_neon_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    outfit="winter" if outdoor else "street",
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "claude":
-                draw_claude_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    pulse=self._kick_s * 0.55 + (0.25 if vig == "toast" else 0.0),
-                    energy=self._energy_s,
-                    light_dir=light_dir, t=t, expr=ex,
-                    stick_body=True, seated=False,
-                    arm_l=arm_l, arm_r=arm_r,
-                    sweat=sweat, point_lights=pls, lod=lod,
-                )
-                # Adorable festive red-and-gold knit scarf wrapped around Claude's stick neck!
-                sc_a, sc_b = _FRIEND_SCARF_COL["claude"]
-                _draw_mini_scarf_3d(fb, cam, pos, yaw, scale, 1.12, sc_a, sc_b, t, light_dir, pls)
-            elif name == "mini":
-                draw_mini_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "inky":
-                draw_inky_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "chonk":
-                draw_chonk_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "kimi":
-                draw_kimi_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            elif name == "dipsy":
-                draw_dipsy_3d(
-                    fb, cam, pos, yaw=yaw, pitch=pitch, roll=roll, scale=scale,
-                    expr=ex, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=head_bob, hair_sway=hair_sway,
-                    light_dir=light_dir, point_lights=pls, t=t, lod=lod,
-                )
-            # Subtle cozy winter scarves for Mini/Inky/Chonk/Kimi/Dipsy in snowy_courtyard!
-            if outdoor and name in _FRIEND_SCARF_COL and name != "claude":
-                sc_a, sc_b = _FRIEND_SCARF_COL[name]
-                _draw_mini_scarf_3d(fb, cam, pos, yaw, scale, 1.23, sc_a, sc_b, t, light_dir, pls)
-            return True, lod
-
-        # --- Draw every friend with bespoke vignette choreography + handheld props! ---
+        # Pass 1: Compute poses for visible friends & pick AT MOST 1 friend for periodic animation refresh!
+        friend_specs = []
+        best_refresh_name = None
+        best_refresh_score = 0.99
         for idx, name in enumerate(ALL_FRIENDS):
+            vis, lod, zf = vis_map[name]
+            if not vis:
+                continue
             pos = self._char_pos[name].copy()
             yaw = float(self._char_yaw[name])
             sc = 1.04 if name in ("gemma", "neon") else (0.98 if name == "claude" else 1.01)
             pitch = 0.0
-            roll = 0.028 * math.sin(t * 2.1 + idx * 0.9)
-            hb = 0.022 * bop + 0.015 * math.sin(t * 2.5 + idx)
-            hs = 0.08 * math.sin(t * 2.7 + idx * 0.7)
+            roll = 0.032 * math.sin(t * 2.2 + idx * 0.9)
+            hb = 0.025 * bop + 0.015 * math.sin(t * 2.5 + idx)
+            hs = 0.09 * math.sin(t * 2.7 + idx * 0.7)
             expr = "happy"
             arm_l = "rest"
             arm_r = "wave"
             sweat = 0.0
             hold_mug = False
             goblet = False
+            live_bounce = 0.018 * bop + 0.025 * self._kick_s * (0.6 + 0.4 * ((idx + 1) % 2))
+            prio_div = 11.0  # calm idle friend cadence (live beat-bounce & firelight run at 100% 30-60fps!)
 
             if vig == "celebration":
-                yaw += 0.06 * math.sin(t * 1.4 + idx)
+                yaw += 0.07 * math.sin(t * 1.4 + idx)
+                ph_i = (phrase_step + idx) % 3
                 if name == "gemma":
-                    expr = "smug" if math.sin(t * 0.7) > 0.1 else "happy"
-                    arm_l, arm_r = "fist", "point" if self._energy_s > 0.56 else "wave"
+                    expr = "smug" if math.sin(t * 0.7) > 0.0 else "happy"
+                    if ph_i == 0:
+                        arm_l, arm_r = "fist", "point"
+                    elif ph_i == 1:
+                        arm_l, arm_r = "clap", "clap"
+                    else:
+                        arm_l, arm_r = "fist", "wave"
+                    prio_div = 9.0
                 elif name == "neon":
-                    expr = "wink" if math.sin(t * 0.9 + 1.0) > 0.3 else "happy"
-                    arm_l, arm_r = "hip", "toast"
-                    hold_mug = True
+                    expr = "wink" if math.sin(t * 0.9 + 1.0) > 0.25 else "happy"
+                    if ph_i == 1:
+                        arm_l, arm_r = "dance", "dance"
+                    else:
+                        arm_l, arm_r = "hip", "toast"
+                        hold_mug = True
+                    prio_div = 9.0
                 elif name == "claude":
                     expr = "happy"
-                    arm_l, arm_r = "reach_up", "wave"
+                    arm_l, arm_r = ("reach_up", "wave") if ph_i != 2 else ("wave", "wave")
                 elif name == "chonk":
                     expr = "hype"
                     arm_l, arm_r = "bat_paw", "bat_paw"
+                    prio_div = 8.0
                 elif name in ("mini", "kimi"):
                     expr = "happy"
                     arm_l, arm_r = "hold_gift", "hold_gift"
                 elif name == "dipsy":
                     expr = "happy"
-                    arm_l, arm_r = "rest", "toast"
-                    hold_mug = True
+                    if ph_i == 0:
+                        arm_l, arm_r = "warm", "warm"
+                        yaw -= 0.28
+                    else:
+                        arm_l, arm_r = "rest", "toast"
+                        hold_mug = True
                 else:  # inky
-                    expr = "happy" if self._pad_s > 0.4 else "idle"
-                    arm_l, arm_r = "clasp", "clasp"
+                    expr = "happy" if self._pad_s > 0.38 else "awe"
+                    arm_l, arm_r = ("clasp", "clasp") if ph_i != 2 else ("clasp", "wave")
 
             elif vig == "decorate":
                 if name == "claude":
-                    # Claude stands directly atop the wobbling step-ladder!
                     pos = self._ladder_top.copy()
                     roll = ladder_wobble * 0.95
+                    live_bounce = 0.0
+                    prio_div = 2.5
                     tangled_now = math.sin(t * 1.05) > -0.15
                     if tangled_now:
                         expr = "sweat"
@@ -1958,11 +2446,14 @@ class ChristmasScene(Scene):
                     expr = "smug"
                     arm_l, arm_r = "fist", "point"
                     pitch = -0.06
+                    prio_div = 5.0
                 elif name == "chonk":
                     expr = "hype"
                     arm_l, arm_r = "bat_paw", "bat_paw"
                     pitch = 0.08
                     hb = 0.04 * abs(math.sin(t * 5.8))
+                    live_bounce = 0.032 * abs(math.sin(t * 5.8))
+                    prio_div = 3.0
                 elif name in ("dipsy", "mini"):
                     expr = "happy"
                     arm_l, arm_r = "hold_gift", "reach_up"
@@ -1978,65 +2469,79 @@ class ChristmasScene(Scene):
                 p_idx, role, _, _, _ = gift_role.get(name, (0, "recv", "gemma", 0, "star_plush"))
                 pop_t = thresholds[p_idx]
                 opened = u_g >= pop_t
+                prio_div = 3.0 if p_idx == 0 else 6.0
                 if not opened:
-                    # Excited shaking & presenting!
                     shake = 0.032 * math.sin(t * 11.0 + idx)
                     hb = abs(shake)
                     roll = 0.05 * math.sin(t * 7.5 + idx)
+                    live_bounce = 0.028 * abs(math.sin(t * 8.5 + idx))
                     expr = "awe" if role == "recv" else "happy"
                     arm_l, arm_r = "hold_gift", "hold_gift"
                 else:
-                    # Joyful surprise reaction!
                     expr = "hype" if (role == "recv" and u_g < pop_t + 0.22) else ("wink" if name == "neon" else "happy")
                     arm_l = "cheer" if role == "recv" else "clasp"
                     arm_r = "cheer" if role == "recv" else "wave"
                     hb = 0.045 * abs(math.sin(t * 6.0 + idx))
+                    live_bounce = 0.045 * abs(math.sin(t * 6.2 + idx))
 
             elif vig == "toast":
-                # Everyone raises steaming cocoa mugs / golden goblets in joyous fellowship!
-                clink_lean = 0.06 * self._clink_flash * (1.0 if idx % 2 == 0 else -1.0)
+                clink_lean = 0.065 * self._clink_flash * (1.0 if idx % 2 == 0 else -1.0)
                 roll = clink_lean + 0.025 * sway
-                expr = "wink" if (name == "neon" and math.sin(t * 1.1) > 0.2) else ("hype" if self._clink_flash > 0.55 and name in ("chonk", "gemma") else "happy")
+                live_bounce = 0.028 * self._clink_flash + 0.018 * bop
+                expr = "wink" if (name == "neon" and math.sin(t * 1.1) > 0.2) else (
+                    "hype" if self._clink_flash > 0.55 and name in ("chonk", "gemma") else "happy"
+                )
                 arm_l = "wave" if name in ("gemma", "kimi", "claude") else ("clasp" if name in ("dipsy", "inky") else "hip")
                 arm_r = "toast"
                 hold_mug = True
                 goblet = (look_key == "starlight_chapel") or (name in ("dipsy", "kimi"))
 
             else:  # "nativity"
-                # Reverent, peaceful, loving stillness gazing toward Baby Jesus in the glowing manger!
                 roll = 0.012 * math.sin(t * 1.1 + idx)
                 hb = 0.010 * math.sin(t * 1.5 + idx)
                 hs = 0.035 * math.sin(t * 1.3 + idx)
-                pitch = 0.06  # gentle tender downward gaze toward the manger
+                pitch = 0.06
+                live_bounce = 0.004 * math.sin(t * 1.4 + idx)
                 expr = "awe" if name in ("gemma", "mini", "chonk", "claude") else "happy"
                 arm_l, arm_r = "clasp", "clasp"
+                prio_div = 14.0
 
-            vis, _ = _render_friend(
-                idx, name, pos, yaw, pitch, roll, sc, expr, arm_l, arm_r, hb, hs, sweat=sweat,
+            ex = self._expr_for(idx, expr, zf)
+            entry = self._char_sprites.get(name)
+            if entry is not None:
+                age = self._frame_seq - entry.render_frame
+                pose_chg = (entry.state_key[3:6] != (ex, arm_l, arm_r)) or (entry.state_key[7] != (sweat > 0.35))
+                score = (age + (12.0 if pose_chg else 0.0)) / prio_div
+                if score > best_refresh_score:
+                    best_refresh_score = score
+                    best_refresh_name = name
+
+            friend_specs.append((idx, name, pos, yaw, pitch, roll, sc, ex, arm_l, arm_r, hb, hs, sweat, lod, live_bounce, hold_mug, goblet))
+
+        # Pass 2: Draw friends (at most 1 periodic pose refresh per frame -> ultra-low steady CPU & zero jitter!)
+        for idx, name, pos, yaw, pitch, roll, sc, ex, arm_l, arm_r, hb, hs, sweat, lod, live_bounce, hold_mug, goblet in friend_specs:
+            self._draw_friend_cached(
+                fb, cam, idx, name, pos, yaw, pitch, roll, sc, ex, arm_l, arm_r,
+                hb, hs, sweat, outdoor, lod, light_dir, live_bounce, fire_flk,
+                allow_soft_refresh=(name == best_refresh_name),
             )
-            if not vis:
-                continue
 
             # --- Handheld Props synced right into each friend's world-space hands! ---
             R_c = _rot_y(yaw)
 
-            # 1) Steaming Cocoa Mug / Golden Holiday Goblet locked precisely into raised `"toast"` hand!
+            # 1) Steaming Cocoa Mug / Golden Holiday Goblet locked precisely into raised `"toast"` hand (batched!)
             if hold_mug:
                 toast_bob = 0.045 * math.sin(t * 5.6 + 0.6)
                 sh_y_char = 1.10 if name == "claude" else (1.16 if name == "gemma" else (1.20 if name == "neon" else 1.18))
                 hx = 0.19 if name == "claude" else 0.205
-                hy = sh_y_char + (0.14 if name == "claude" else 0.12) + 1.4 * toast_bob + 0.06
+                hy = sh_y_char + (0.14 if name == "claude" else 0.12) + 1.4 * toast_bob + 0.06 + live_bounce
                 hand_loc = np.array([hx, hy, 0.39], F32)
                 mug_w = pos + F32(sc) * (R_c @ hand_loc)
-                draw_cocoa_mug_3d(
-                    fb, cam, mug_w, yaw=yaw, mug_col=_FRIEND_MUG_COL[name],
-                    t=t + idx * 0.4, steam=True, goblet=goblet,
-                    light_dir=light_dir, point_lights=(),
-                )
+                mug_batch.append((mug_w, yaw, _FRIEND_MUG_COL[name], t + idx * 0.4, goblet))
 
             # 2) Held wrapped presents during `celebration` (Mini & Kimi) locked to `"hold_gift"` hands!
             if vig == "celebration" and name in ("mini", "kimi"):
-                gbob = 0.028 * math.sin(t * 6.2)
+                gbob = 0.028 * math.sin(t * 6.2) + live_bounce
                 g_pos = pos + F32(sc) * (R_c @ np.array([0.0, 0.87 + gbob, 0.34], F32))
                 b_col, r_col = _GIFT_BOX_STYLES[0 if name == "kimi" else 2]
                 draw_gift_box_3d(
@@ -2045,57 +2550,71 @@ class ChristmasScene(Scene):
                     t=t, light_dir=light_dir, point_lights=(),
                 )
 
-            # 3) Claude hilariously tangled in a glowing 3D spiral of Christmas fairy lights on the ladder!
+            # 3) Claude hilariously tangled in a bright glowing 3D spiral of Christmas fairy lights on the ladder!
             if vig == "decorate" and name == "claude":
-                t_pts = []
-                # Spiral glowing strand around Claude's stick body & flailing arms, then drape onto the tree!
+                t_pts = np.empty((14, 3), F32)
+                p_start = pos + F32(sc) * (R_c @ np.array([0.22, 1.34, 0.18], F32))
                 for k in range(14):
                     frac = k / 13.0
                     if k < 10:
                         ang = frac * math.tau * 2.1 + t * 0.35
-                        rad = 0.24 + 0.10 * math.sin(frac * math.pi)
+                        rad = 0.25 + 0.10 * math.sin(frac * math.pi)
                         ly = 0.62 + frac * 0.92
                         lx = math.cos(ang) * rad
-                        lz = math.sin(ang) * rad + 0.08
-                        wp = pos + F32(sc) * (R_c @ np.array([lx, ly, lz], F32))
+                        lz = math.sin(ang) * rad + 0.10
+                        t_pts[k] = pos + F32(sc) * (R_c @ np.array([lx, ly, lz], F32))
                     else:
-                        # Trailing light strand stretching onto the Christmas tree branches!
                         uf = (k - 9) / 4.0
                         p_end = TREE_POS + np.array([-0.55, 2.35 - 0.15 * uf, 0.85], F32)
-                        p_start = pos + F32(sc) * (R_c @ np.array([0.22, 1.34, 0.18], F32))
                         wp = p_start * F32(1.0 - uf) + p_end * F32(uf)
                         wp[1] -= F32(0.28 * uf * (1.0 - uf))
-                    t_pts.append(wp)
+                        t_pts[k] = wp
                 draw_tangled_lights_3d(
-                    fb, cam, np.asarray(t_pts, F32), t=t, beat=self._beat_pulse, bulb_scale=0.95, active=1.0,
+                    fb, cam, t_pts, t=t, beat=self._beat_pulse, bulb_scale=1.18, active=1.22,
                 )
-                # Shiny golden ornament dangling right from Claude's outstretched right hand!
                 sw_cl = 0.04 * math.sin(t * 3.8 + 1.0)
                 orn_w = pos + F32(sc) * (R_c @ np.array([0.25 + sw_cl, 1.50, 0.30], F32))
                 draw_ellipsoid_3d(
-                    fb, cam, orn_w, 0.095, hex_rgb("#ffd644"),
-                    mat_id=MAT_GLOW, light_dir=light_dir, emissive=0.45, spec=0.85,
+                    fb, cam, orn_w, 0.100, _C_CLAUDE_ORN,
+                    mat_id=MAT_GLOW, light_dir=light_dir, emissive=0.52, spec=0.88,
+                )
+
+        # Flush ALL held cocoa mugs & golden goblets in ONE single batched rasterize_triangles call!
+        if mug_batch:
+            draw_cocoa_mugs_batch_3d(
+                fb, cam, mug_batch, light_dir=light_dir, point_lights=(), steam_collector=steam_batch,
+            )
+
+        # Flush ALL steaming cocoa mug wisps in ONE single batched soft_splat call!
+        if steam_batch:
+            s_pts = np.concatenate([x[0] for x in steam_batch], axis=0)
+            s_rad = np.concatenate([x[1] for x in steam_batch], axis=0)
+            s_col = np.concatenate([x[2] for x in steam_batch], axis=0)
+            sx, sy, sd, ok = cam.project(s_pts)
+            if ok.any():
+                vi = np.flatnonzero(ok)
+                fb.get_stamper().soft_splat(
+                    fb, sx[vi], sy[vi], sd[vi] - F32(0.05),
+                    np.clip(cam.pixel_radius(s_rad[vi], sd[vi]), F32(0.75), F32(2.4)),
+                    s_col[vi], additive=True, mat_id=None, depth_test=True,
                 )
 
         # --- 4) Gift Boxes & Animated Opening Surprises for visible Cloud <-> Local pairs in `gifts`! ---
         if vig == "gifts":
             thresholds = (0.30, 0.42, 0.48, 0.54)
-            # Front 3 pairs (center hero, left, right) have full unobstructed gift boxes; back pair shares cheers!
             for idx, (giver, recv, style_i, surp_kind) in enumerate(self._gift_pairs[:3]):
                 pg = self._char_pos[giver]
                 pr = self._char_pos[recv]
                 mid = 0.5 * (pg + pr)
                 pop_t = thresholds[idx]
                 if u_g < pop_t:
-                    # Shaking excitedly right between the pair's hands!
                     sh = 0.045 * math.sin(t * 14.0 + idx * 1.3)
-                    box_pos = np.array([float(mid[0]), 0.72 + abs(sh), float(mid[2]) + 0.16], F32)
+                    box_pos = np.array([float(mid[0]), 0.72 + abs(sh), float(mid[2]) + 0.18], F32)
                     lid = 0.0
                 else:
-                    # Box settles cleanly on the rug / held low while lid POPS open 0 -> 1 revealing surprise!
                     open_u = clamp((u_g - pop_t) / 0.16, 0.0, 1.0)
                     lid = _smoothstep(open_u)
-                    box_pos = np.array([float(mid[0]), 0.40 * (1.0 - lid * 0.75), float(mid[2]) + 0.18], F32)
+                    box_pos = np.array([float(mid[0]), 0.40 * (1.0 - lid * 0.75), float(mid[2]) + 0.20], F32)
                 b_col, r_col = _GIFT_BOX_STYLES[style_i % len(_GIFT_BOX_STYLES)]
                 bsz = (0.58, 0.46, 0.58) if idx == 0 else (0.48, 0.38, 0.48)
                 draw_gift_box_3d(
@@ -2108,44 +2627,34 @@ class ChristmasScene(Scene):
     # ------------------------------------------------------------------ atmospheric snow, lights & VFX
     def _draw_atmosphere_and_vfx(self, fb: FrameBuffer3D, cam: Camera3D, look: dict) -> None:
         t = self.t
+        style = look["style"]
         st = fb.get_stamper()
 
-        # 1) Ambient indoor draped ceiling fairy-light garland (subtle warm glow when /lmg/ is OFF!)
+        # 1) Twinkling Scalloped Garland Fairy Lights (static pine/bows cached in static layer!) + Courtyard Lamp Cones!
         if look["indoor"]:
-            strand_pts = []
-            for k in range(13):
-                u = k / 12.0
-                x = -6.2 + 12.4 * u
-                y = 5.45 - 0.62 * 4.0 * u * (1.0 - u)
-                strand_pts.append([x, y, -3.95])
-            draw_tangled_lights_3d(
-                fb, cam, np.asarray(strand_pts, F32), t=t, beat=self._beat_pulse, bulb_scale=0.82, active=0.72,
+            draw_festive_garland_3d(
+                fb, cam, -6.35, 6.35, 5.52, -4.15,
+                sag=0.52, n_swags=3, with_pine=True,
+                t=t, beat=self._beat_pulse, active=0.95, light_dir=_PROP_LIGHT_DIR,
+                include_static=False, include_dynamic=True,
             )
         else:
-            # Courtyard overhead golden lantern halos + festive streetlamp festoon wires!
-            for lx, lz in _LAMP_POSITIONS:
-                lp = v3(lx, 3.88, lz)
-                sx, sy, sd, ok = cam.project(lp)
-                if bool(ok):
-                    st.soft_splat(
-                        fb, sx, sy, sd - F32(0.08), cam.pixel_radius(0.92, sd),
-                        hex_rgb("#ffc85c") * F32(0.55 + 0.08 * math.sin(t * 3.0 + lx)),
-                        additive=True, mat_id=MAT_GLOW,
-                    )
-            f_pts = []
-            for k in range(13):
-                u = k / 12.0
-                x = -5.45 + 11.0 * u
-                y = 4.02 - 0.58 * 4.0 * u * (1.0 - u)
-                f_pts.append([x, y, -1.70])
-            draw_tangled_lights_3d(
-                fb, cam, np.asarray(f_pts, F32), t=t, beat=self._beat_pulse, bulb_scale=0.85, active=0.82,
+            for lx, lz in _LAMP_POSITIONS[:2]:
+                draw_volumetric_beam_3d(
+                    fb, cam, v3(lx, 3.72, lz), v3(lx * 0.92, 0.05, lz + 0.35),
+                    r_start=0.22, r_end=1.45, color=_C_LAMP_GLOW, intensity=0.16,
+                    mat_id=MAT_GLOW, depth_fade=True,
+                )
+            draw_festive_garland_3d(
+                fb, cam, -5.45, 5.55, 4.02, -1.70,
+                sag=0.56, n_swags=3, with_pine=False,
+                t=t, beat=self._beat_pulse, active=1.05, light_dir=_PROP_LIGHT_DIR,
+                include_static=False, include_dynamic=True,
             )
 
         # 2) Occasional "Merry Christmas /lmg/!" 3D Festive Lights Catenary (ONLY when active!)
         if self._lmg_alpha > 0.02:
-            # Hang high cleanly ABOVE the Dove tree topper's halo & right along the banner rows 4..6!
-            lmg_anchor = v3(float(cam.target[0]) * 0.25, 5.78, -2.05)
+            lmg_anchor = v3(float(cam.target[0]) * 0.25, 5.95, -1.95)
             right_dir = normalize3(v3(float(cam.right[0]), 0.0, float(cam.right[2])))
             draw_lmg_lights_3d(
                 fb, cam, lmg_anchor, right_dir, width=9.6,
@@ -2153,8 +2662,6 @@ class ChristmasScene(Scene):
             )
 
         # 3) Real 3D Drifting Snowflakes!
-        # In indoor variants, position snowflakes right outside the back frosted windows (z in [-8.6, -5.5])
-        # so Z-buffering clips them PERFECTLY inside the window panes! Outdoors, snow fills the entire courtyard!
         spos = self._snow_pos.copy()
         if look["indoor"]:
             spos[:, 2] = F32(-5.65) - (np.abs(spos[:, 2]) % F32(3.2))
@@ -2162,49 +2669,104 @@ class ChristmasScene(Scene):
         sx, sy, sd, sok = cam.project(spos)
         if sok.any():
             si = np.flatnonzero(sok)
-            rpx = np.clip(cam.pixel_radius(self._snow_rad[si], sd[si]), F32(0.65), F32(1.85))
-            scol = np.broadcast_to(look["snow_tint"].reshape(1, 3), (len(si), 3))
+            rpx = np.clip(cam.pixel_radius(self._snow_rad[si], sd[si]), F32(0.58), F32(1.75))
+            if look["indoor"]:
+                scol = np.broadcast_to(look["snow_tint"].reshape(1, 3), (len(si), 3))
+            else:
+                sp_v = spos[si]
+                warm_g = np.zeros(len(si), F32)
+                for lx, lz in _LAMP_POSITIONS[:2]:
+                    d2 = (sp_v[:, 0] - F32(lx)) ** 2 + (sp_v[:, 2] - F32(lz)) ** 2
+                    warm_g = np.maximum(warm_g, F32(0.65) / (F32(1.0) + d2 * F32(0.55)))
+                scol = look["snow_tint"][None, :] * (F32(1.0) - warm_g[:, None] * F32(0.45)) + _C_LAMP_GLOW[None, :] * (warm_g[:, None] * F32(0.55))
             st.stamp_discs(fb, sx[si], sy[si], sd[si], rpx, scol, mat_id=MAT_SNOW, alpha=0.88, dome=0.25)
 
-        # 4) Warm Cozy Floating Golden Motes (tree sparkle / sanctuary candlelight dust!)
+        # 4) ONE Single Batched soft_splat for ALL Glows: Sconces/Candles/Lamps + Golden Motes + Dynamic Sparkles!
+        g_pts: list[np.ndarray] = []
+        g_col: list[np.ndarray] = []
+        g_rad: list[np.ndarray] = []
+        g_rlo: list[np.ndarray] = []
+        g_rhi: list[np.ndarray] = []
+        g_dz: list[np.ndarray] = []
+        g_fixed: list[bool] = []
+
+        if look["indoor"]:
+            if style == "lodge":
+                fl = F32(0.86) + F32(0.14) * np.sin(F32(t * 8.4) + np.arange(4, dtype=F32) * F32(1.7))
+                g_pts.append(_LODGE_SCONCE_POS)
+                g_col.append(_C_SCONCE_FLAME[None, :] * (fl * F32(0.48))[:, None])
+                g_rad.append(np.full(4, F32(0.54), F32))
+                g_rlo.append(np.full(4, F32(1.6), F32))
+                g_rhi.append(np.full(4, F32(5.4), F32))
+                g_dz.append(np.full(4, F32(-0.08), F32))
+                g_fixed.append(False)
+            else:
+                fl = F32(0.86) + F32(0.14) * np.sin(F32(t * 9.6) + np.arange(12, dtype=F32) * F32(1.3))
+                g_pts.append(_CHAPEL_CANDLE_FLAMES)
+                g_col.append(_C_CANDLE_HALO[None, :] * (fl * F32(0.60))[:, None])
+                g_rad.append(np.full(12, F32(0.34), F32))
+                g_rlo.append(np.full(12, F32(1.2), F32))
+                g_rhi.append(np.full(12, F32(3.8), F32))
+                g_dz.append(np.full(12, F32(-0.06), F32))
+                g_fixed.append(False)
+        else:
+            fl = F32(0.58) + F32(0.08) * np.sin(F32(t * 3.0) + _COURTYARD_LAMP_CENTERS[:, 0])
+            g_pts.append(_COURTYARD_LAMP_CENTERS)
+            g_col.append(_C_LAMP_GLOW[None, :] * fl[:, None])
+            g_rad.append(np.full(4, F32(1.05), F32))
+            g_rlo.append(np.full(4, F32(2.0), F32))
+            g_rhi.append(np.full(4, F32(7.5), F32))
+            g_dz.append(np.full(4, F32(-0.08), F32))
+            g_fixed.append(False)
+
+        # Ambient floating cozy golden motes
         mpos = self._mote_base.copy()
         mpos[:, 0] += F32(0.22) * np.sin(F32(t * 0.55) + self._mote_ph)
         mpos[:, 1] += F32(0.18) * np.cos(F32(t * 0.48) + self._mote_ph * F32(1.2))
-        mx, my, md, mok = cam.project(mpos)
-        if mok.any():
-            mi = np.flatnonzero(mok)
-            tw = F32(0.16) + F32(0.24) * np.maximum(F32(0.0), np.sin(F32(t * 2.1) + self._mote_ph[mi]))
-            st.soft_splat(
-                fb, mx[mi], my[mi], md[mi], np.full(len(mi), F32(0.95), F32),
-                look["gold_col"][None, :] * tw[:, None], additive=True, mat_id=MAT_GLOW,
-            )
+        nm = len(mpos)
+        tw_m = F32(0.18) + F32(0.28) * np.maximum(F32(0.0), np.sin(F32(t * 2.1) + self._mote_ph))
+        g_pts.append(mpos)
+        g_col.append(look["gold_col"][None, :] * tw_m[:, None])
+        g_rad.append(np.full(nm, F32(0.075), F32))
+        g_rlo.append(np.full(nm, F32(0.95), F32))
+        g_rhi.append(np.full(nm, F32(0.95), F32))
+        g_dz.append(np.zeros(nm, F32))
+        g_fixed.append(True)
 
-        # 5) Dynamic Sparkles (gift openings, bauble bats, toast clinks, hearth embers, nativity stardust!)
+        # Dynamic sparkles (gift bursts, bauble bats, toast clinks, hearth embers, nativity stardust)
         alive_s = self._sp_life > F32(0.0)
         if alive_s.any():
             si = np.flatnonzero(alive_s)
-            px, py, pd, pok = cam.project(self._sp_pos[si])
-            if pok.any():
-                vi = si[pok]
-                fade = np.clip(self._sp_life[vi] / self._sp_max[vi], F32(0.0), F32(1.0))
-                rpx = np.clip(cam.pixel_radius(self._sp_size[vi], pd[pok]), F32(0.85), F32(2.4))
-                st.soft_splat(
-                    fb, px[pok], py[pok], pd[pok], rpx,
-                    self._sp_col[vi] * (fade * F32(1.15))[:, None],
-                    additive=True, mat_id=MAT_GLOW,
-                )
+            ns = len(si)
+            fade = np.clip(self._sp_life[si] / self._sp_max[si], F32(0.0), F32(1.0))
+            g_pts.append(self._sp_pos[si])
+            g_col.append(self._sp_col[si] * (fade * F32(1.18))[:, None])
+            g_rad.append(self._sp_size[si])
+            g_rlo.append(np.full(ns, F32(0.85), F32))
+            g_rhi.append(np.full(ns, F32(2.40), F32))
+            g_dz.append(np.zeros(ns, F32))
+            g_fixed.append(False)
 
-        # 6) True 3D Glowing Floating Pink & Gold Hearts (during gift pops & heartfelt toasts!)
+        all_g_pts = np.concatenate(g_pts, axis=0)
+        gx, gy, gd, gok = cam.project(all_g_pts)
+        if gok.any():
+            vi = np.flatnonzero(gok)
+            all_col = np.concatenate(g_col, axis=0)[vi]
+            all_rad = np.concatenate(g_rad, axis=0)[vi]
+            all_rlo = np.concatenate(g_rlo, axis=0)[vi]
+            all_rhi = np.concatenate(g_rhi, axis=0)[vi]
+            all_dz = np.concatenate(g_dz, axis=0)[vi]
+            rpx = np.clip(cam.pixel_radius(all_rad, gd[vi]), all_rlo, all_rhi)
+            st.soft_splat(fb, gx[vi], gy[vi], gd[vi] + all_dz, rpx, all_col, additive=True, mat_id=MAT_GLOW, depth_test=True)
+
+        # 5) True 3D Glowing Floating Pink & Gold Hearts (ONE single batched mesh call — 13x faster!)
         if self._hearts:
-            ld = normalize3((0.25, 0.72, 0.65))
+            h_specs = []
             for h in self._hearts:
                 fade = min(1.0, (1.0 - h.age / h.life) * 2.2)
                 pop_in = min(1.0, h.age * 4.5)
-                _draw_heart_3d(
-                    fb, cam, v3(h.x, h.y, h.z),
-                    scale=h.scale * pop_in * (0.75 + 0.25 * fade),
-                    yaw=h.yaw, col=h.col, emissive=0.80 * fade, light_dir=ld,
-                )
+                h_specs.append((v3(h.x, h.y, h.z), h.scale * pop_in * (0.75 + 0.25 * fade), h.yaw, h.col, 0.85 * fade))
+            draw_hearts_batch_3d(fb, cam, h_specs, light_dir=_HEART_LIGHT_DIR)
 
     # ------------------------------------------------------------------ 3D render pipeline
     def _render_frame_3d(self, W: int, H: int, telem: Telemetry) -> FrameBuffer3D:
@@ -2225,83 +2787,143 @@ class ChristmasScene(Scene):
             H=H,
         )
 
-        # Warm flattering front-3/4 holiday key light + live firelight & Nativity candlelight bounce!
-        char_light_dir = normalize3((0.18, 0.46, 0.87))
-        prop_light_dir = normalize3((0.22, 0.78, 0.58))
-        fire_flk = 0.86 + 0.14 * math.sin(self.t * 7.8) + 0.16 * self._kick_s
+        fire_flk = 0.88 + 0.14 * math.sin(self.t * 7.8) + 0.18 * self._kick_s
+        snow_dusted = bool(look["outdoor_snow"])
 
-        if self._vig == "nativity":
-            char_point_lights = [
-                (self._manger_world + v3(0.0, 0.35, 0.28), hex_rgb("#ffd678") * F32(1.05), 7.5),
-                (self._fire_world + v3(0.3, 0.4, 0.5), look["fire_col"] * F32(0.55 * fire_flk), 9.0),
-            ]
-        else:
-            char_point_lights = [
-                (self._fire_world + v3(0.4, 0.5, 0.6), look["fire_col"] * F32(0.72 * fire_flk), 9.5),
-                (self._manger_world + v3(0.0, 0.4, 0.3), look["gold_col"] * F32(0.62), 7.8),
-            ]
-
-        # 1) Analytic Winter Sky + Aurora + Star of Bethlehem + Cabin/Chapel Walls & Windows + Floor
-        self._render_world_backdrop(fb, cam, look)
-
-        # 2) Single-Batch Static Architectural Trim (Cedar Beams / Gothic Pilasters & Candelabras / Courtyard Lamps)
-        av, at, ac, am, ae = _VARIANT_ARCH[look_key]
-        rasterize_triangles(
-            fb, cam, av, at, ac, mat_ids=am, emissive=ae,
-            light_dir=prop_light_dir, light_col=look["key_col"],
-            amb_sky=look["amb_sky"], amb_gnd=look["amb_gnd"],
-            point_lights=(), spec_strength=0.25,
-        )
-
-        # Frustum-cull off-screen setpieces cleanly (e.g., hearth/tree during intimate Nativity close-up!)
+        # Tight frustum-culling for off-screen setpieces (e.g., hearth completely culled during Nativity close-up!)
         def _setpiece_vis(origin: np.ndarray, half_rad: float) -> bool:
-            sx, _, zc, ok = cam.project(origin + v3(0.0, 1.6, 0.0))
+            sx, _, zc, ok = cam.project(origin + v3(0.0, 1.5, 0.0))
             if not bool(ok):
                 return False
-            margin = float(cam.pixel_radius(half_rad, zc)) + 16.0
+            margin = float(cam.pixel_radius(half_rad, zc)) + 6.0
             return (-margin <= float(sx) <= W + margin) and (float(zc) < 35.0)
 
-        # 3) Iconic Setpiece #1: Crackling Stone Fireplace Hearth & 8 Color-Coded Stockings (Left-Back)
-        if _setpiece_vis(HEARTH_POS, 2.2):
+        hearth_vis = _setpiece_vis(HEARTH_POS, 1.85)
+        tree_vis = _setpiece_vis(TREE_POS, 2.05)
+        nat_vis = _setpiece_vis(NATIVITY_POS, 1.80)
+
+        # 1-5a) Smart Static World Layer Cache (backdrop + arch + static hearth/tree/nativity/garland!)
+        # Refreshes EVERY frame during camera pans (shift > 0.42 px) and every ~4 frames (~7.5 Hz) when steady!
+        need_static = (
+            self._static_rgb is None
+            or self._static_rgb.shape != (H, W, 3)
+            or self._static_look != look_key
+            or self.t < self._static_t
+            or (self.t - self._static_t) >= (0.065 if self._vig_t < 1.8 else 0.135)
+            or abs(self._lmg_alpha - self._static_lmg_a) > 0.12
+        )
+        if not need_static:
+            d_pos = float(np.linalg.norm(self._cam_pos - self._static_cam_pos))
+            d_tgt = float(np.linalg.norm(self._cam_tgt - self._static_cam_tgt))
+            cam_shift_px = (
+                float(cam.f) * ((d_pos + d_tgt) * (1.0 / 6.0))
+                + abs(self._cam_fov - self._static_cam_fov) * 1.4
+                + abs(self._cam_roll - self._static_cam_roll) * 80.0
+            )
+            if cam_shift_px > 0.42:
+                need_static = True
+
+        if need_static:
+            self._render_world_backdrop(fb, cam, look)
+            av, at, ac, am, ae, an = _VARIANT_ARCH[look_key]
+            rasterize_triangles(
+                fb, cam, av, at, ac, normals=an, mat_ids=am, emissive=ae,
+                light_dir=_PROP_LIGHT_DIR, light_col=look["key_col"],
+                amb_sky=look["amb_sky"], amb_gnd=look["amb_gnd"],
+                point_lights=(), spec_strength=0.25,
+            )
+            if hearth_vis:
+                self._fire_world = draw_hearth_and_stockings_3d(
+                    fb, cam, HEARTH_POS, yaw=HEARTH_YAW, scale=HEARTH_SCALE,
+                    t=self.t, kick=self._kick_s, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                    snow_dusted=snow_dusted, include_static=True, include_dynamic=False, front_cull=True,
+                )
+            if tree_vis:
+                self._dove_world, self._bauble_world = draw_christmas_tree_3d(
+                    fb, cam, TREE_POS, scale=TREE_SCALE,
+                    t=self.t, beat=self._beat_pulse, energy=self._energy_s,
+                    variant=look_key, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                    sway_bauble=self._bauble_sway, include_static=True, include_dynamic=False, front_cull=True,
+                )
+            if nat_vis:
+                self._manger_world = draw_nativity_set_3d(
+                    fb, cam, NATIVITY_POS, yaw=NATIVITY_YAW, scale=NATIVITY_SCALE,
+                    t=self.t, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                    snow_dusted=snow_dusted, include_static=True, include_dynamic=False, front_cull=True,
+                )
+            if look["indoor"]:
+                draw_festive_garland_3d(
+                    fb, cam, -6.35, 6.35, 5.52, -4.15,
+                    sag=0.52, n_swags=3, with_pine=True,
+                    t=self.t, beat=self._beat_pulse, active=0.95, light_dir=_PROP_LIGHT_DIR,
+                    include_static=True, include_dynamic=False,
+                )
+            else:
+                draw_festive_garland_3d(
+                    fb, cam, -5.45, 5.55, 4.02, -1.70,
+                    sag=0.56, n_swags=3, with_pine=False,
+                    t=self.t, beat=self._beat_pulse, active=1.05, light_dir=_PROP_LIGHT_DIR,
+                    include_static=True, include_dynamic=False,
+                )
+
+            if self._static_rgb is None or self._static_rgb.shape != (H, W, 3):
+                self._static_rgb = fb.rgb.copy()
+                self._static_zbuf = fb.zbuf.copy()
+                self._static_matbuf = fb.matbuf.copy()
+            else:
+                np.copyto(self._static_rgb, fb.rgb)
+                np.copyto(self._static_zbuf, fb.zbuf)
+                np.copyto(self._static_matbuf, fb.matbuf)
+            self._static_look = look_key
+            self._static_t = self.t
+            self._static_cam_pos[:] = self._cam_pos
+            self._static_cam_tgt[:] = self._cam_tgt
+            self._static_cam_fov = self._cam_fov
+            self._static_cam_roll = self._cam_roll
+            self._static_lmg_a = self._lmg_alpha
+        else:
+            assert self._static_rgb is not None and self._static_zbuf is not None and self._static_matbuf is not None
+            np.copyto(fb.rgb, self._static_rgb)
+            np.copyto(fb.zbuf, self._static_zbuf)
+            np.copyto(fb.matbuf, self._static_matbuf)
+
+        # 5b) LIVE Dynamic Setpiece Animation EVERY Frame (flames, embers, Dove wings, 64 bulbs, Starlight Beam!)
+        if hearth_vis:
             self._fire_world = draw_hearth_and_stockings_3d(
                 fb, cam, HEARTH_POS, yaw=HEARTH_YAW, scale=HEARTH_SCALE,
-                t=self.t, kick=self._kick_s, light_dir=prop_light_dir, point_lights=(),
+                t=self.t, kick=self._kick_s, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                snow_dusted=snow_dusted, include_static=False, include_dynamic=True, front_cull=True,
             )
-
-        # 4) Iconic Setpiece #2: Towering Holy-Spirit-Dove-Topped Christmas Tree (Center-Back)
-        if _setpiece_vis(TREE_POS, 2.4):
+        if tree_vis:
             self._dove_world, self._bauble_world = draw_christmas_tree_3d(
                 fb, cam, TREE_POS, scale=TREE_SCALE,
                 t=self.t, beat=self._beat_pulse, energy=self._energy_s,
-                variant=look_key, light_dir=prop_light_dir, point_lights=(),
-                sway_bauble=self._bauble_sway,
+                variant=look_key, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                sway_bauble=self._bauble_sway, include_static=False, include_dynamic=True, front_cull=True,
             )
-
-        # 5) Iconic Setpiece #3: Illuminated Wooden Nativity Set / Crèche (Right-Back)
-        if _setpiece_vis(NATIVITY_POS, 2.0):
+        if nat_vis:
             self._manger_world = draw_nativity_set_3d(
                 fb, cam, NATIVITY_POS, yaw=NATIVITY_YAW, scale=NATIVITY_SCALE,
-                t=self.t, light_dir=prop_light_dir, point_lights=(),
+                t=self.t, light_dir=_PROP_LIGHT_DIR, point_lights=(),
+                snow_dusted=snow_dusted, include_static=False, include_dynamic=True, front_cull=True,
             )
 
         # 6) ALL 8 Friends (7 LLM-tans + Stick-Body Claude) + Ladder, Tangled Lights, Gifts & Cocoa Mugs!
         self._draw_all_friends_and_handhelds(
-            fb, cam, look_key, look, char_light_dir, char_point_lights,
+            fb, cam, look_key, look, _CHAR_LIGHT_DIR, fire_flk,
         )
 
-        # 7) Overhead Fairy Lights, Occasional /lmg/ 3D Lights, 3D Falling Snow, Sparkles & 3D Hearts!
+        # 7) Lush Draped Swag Garlands, Sconce/Candle Halos, /lmg/ 3D Lights, Snow, Sparkles & 3D Hearts!
         self._draw_atmosphere_and_vfx(fb, cam, look)
 
-        # 8) StasisKit Post-Processing: Warm Silky Holiday Bloom + Filmic Tonemap + Gentle Vignette!
-        rgb = add_bloom(
+        # 8) Fast Fused In-Place Holiday Post-Processing: Warm Silky Bloom + Filmic Tonemap + Vignette!
+        _postprocess_holiday_inplace(
             fb.rgb,
-            threshold=look["bloom_th"],
-            strength=look["bloom_str"] + 0.06 * self._energy_s,
-            radius=2,
+            bloom_th=look["bloom_th"],
+            bloom_str=look["bloom_str"] + 0.06 * self._energy_s,
+            exposure=look["exposure"],
+            vig_str=look["vignette"],
         )
-        rgb = tonemap_soft(rgb, exposure=look["exposure"])
-        rgb = apply_vignette(rgb, strength=look["vignette"])
-        fb.rgb[:] = np.clip(np.nan_to_num(rgb, nan=0.0, posinf=1.0, neginf=0.0), F32(0.0), F32(1.0))
         return fb
 
     # ------------------------------------------------------------------ Scene entrypoints
