@@ -23,27 +23,17 @@ import numpy as np
 
 from ..telemetry import Telemetry
 from ..util import Drift, clamp
-from ._characters import (
-    draw_chonk_3d,
-    draw_dipsy_3d,
-    draw_gemma_3d,
-    draw_inky_3d,
-    draw_kimi_3d,
-    draw_mini_3d,
-    draw_neon_3d,
-)
 from ._gfx3d import (
     F32,
     MAT_GLOW,
-    MAT_WOOD,
     Camera3D,
     FrameBuffer3D,
     add_bloom,
     apply_vignette,
     blit_semantic,
-    draw_line_3d,
     hex_rgb,
     normalize3,
+    rasterize_triangles,
     tonemap_soft,
 )
 from .band_props import (
@@ -52,10 +42,14 @@ from .band_props import (
     STAGE_SLOTS,
     SYNTH_ORIGIN,
     BandDrumKit3D,
+    BandMusicians3D,
     HandheldInstruments3D,
+    MeshPack,
     PianoAndSynthFX3D,
+    apply_concert_char_lighting,
     draw_concert_stage,
     draw_floating_music_notes,
+    draw_foreground_concert_pit,
     draw_stage_spotlights,
     render_venue_backdrop,
     rot_y,
@@ -71,6 +65,27 @@ def _safe_f(val, default: float = 0.0, lo: float = -1e6, hi: float = 1e6) -> flo
     if not math.isfinite(x):
         return default
     return lo if x < lo else (hi if x > hi else x)
+
+
+_CHAR_LIGHT_DIR = normalize3((0.16, 0.42, 0.89))
+_STAGE_LIGHT_DIR = normalize3((0.16, 0.82, 0.55))
+_NOTE_COLS = {
+    "inky": (hex_rgb("#b870ff"),),
+    "dipsy": (hex_rgb("#ffd85c"), hex_rgb("#4892ff")),
+    "neon": (hex_rgb("#28ecff"), hex_rgb("#ff4ed0")),
+    "mini": (hex_rgb("#24ebe0"),),
+    "kimi": (hex_rgb("#dce8ff"),),
+    "chonk": (hex_rgb("#ff8c2c"),),
+    "gemma": (hex_rgb("#48ceff"), hex_rgb("#ff76c8")),
+}
+_CONF_PAL = (
+    hex_rgb("#34ecff"),
+    hex_rgb("#ff4cc4"),
+    hex_rgb("#ffcf44"),
+    hex_rgb("#9e64ff"),
+    hex_rgb("#3cf2a6"),
+    hex_rgb("#ffffff"),
+)
 
 
 class BandScene(Scene):
@@ -103,7 +118,8 @@ class BandScene(Scene):
         self._held = None
         self._cam = Camera3D(pos=(0.0, 2.52, 6.95), target=(0.0, 1.38, -0.35), fov_deg=50.5, W=140, H=88)
 
-        # Precomputed fast batched 3D instrument rigs
+        # Precomputed fast batched 3D musician & instrument rigs
+        self._musicians = BandMusicians3D()
         self._kit = BandDrumKit3D()
         self._keys_fx = PianoAndSynthFX3D()
         self._handheld = HandheldInstruments3D()
@@ -134,7 +150,6 @@ class BandScene(Scene):
         self._drum_alt = 0
 
         # Procedural Multi-Camera Live Concert Director State
-        # Opens on Wide Full-Band Hero (0), then glides organically across all 5 camera families!
         self._shot_idx = 0
         self._shot_t = 0.0
         self._shot_dur = 9.5
@@ -153,6 +168,7 @@ class BandScene(Scene):
 
         # Floating glowing 3D musical notes pool (20 notes max)
         self._n_notes = 20
+        self._note_idx = np.arange(self._n_notes, dtype=F32)
         self._note_pos = np.zeros((self._n_notes, 3), F32)
         self._note_vel = np.zeros((self._n_notes, 3), F32)
         self._note_life = np.zeros(self._n_notes, F32)
@@ -220,26 +236,22 @@ class BandScene(Scene):
         self._note_cursor += 1
 
         if who == "inky":
-            origin = STAGE_SLOTS["inky"][0] + np.array([rng.uniform(-0.25, 0.25), rng.uniform(0.50, 1.35), rng.uniform(-0.18, 0.18)], F32)
-            col = hex_rgb("#b870ff")
+            origin = STAGE_SLOTS["inky"][0] + np.array([rng.uniform(-0.25, 0.25), rng.uniform(0.65, 1.40), rng.uniform(-0.18, 0.18)], F32)
         elif who == "dipsy":
             origin = PIANO_ORIGIN + np.array([rng.uniform(-0.35, 0.45), rng.uniform(1.05, 1.45), rng.uniform(-0.25, 0.25)], F32)
-            col = hex_rgb("#ffd85c") if rng.random() < 0.55 else hex_rgb("#4892ff")
         elif who == "neon":
             origin = SYNTH_ORIGIN + np.array([rng.uniform(-0.35, 0.45), rng.uniform(1.10, 1.55), rng.uniform(-0.18, 0.18)], F32)
-            col = hex_rgb("#28ecff") if rng.random() < 0.5 else hex_rgb("#ff4ed0")
         elif who == "mini":
             origin = STAGE_SLOTS["mini"][0] + np.array([rng.uniform(-0.25, 0.25), rng.uniform(1.15, 1.52), 0.15], F32)
-            col = hex_rgb("#24ebe0")
         elif who == "kimi":
             origin = STAGE_SLOTS["kimi"][0] + np.array([rng.uniform(-0.25, 0.25), rng.uniform(1.08, 1.45), 0.15], F32)
-            col = hex_rgb("#dce8ff")
         elif who == "chonk":
             origin = STAGE_SLOTS["chonk"][0] + np.array([rng.uniform(-0.40, 0.40), rng.uniform(1.25, 1.62), 0.32], F32)
-            col = hex_rgb("#ff8c2c")
         else:
             origin = STAGE_SLOTS["gemma"][0] + np.array([rng.uniform(-0.28, 0.28), rng.uniform(1.25, 1.65), 0.18], F32)
-            col = hex_rgb("#48ceff") if rng.random() < 0.55 else hex_rgb("#ff76c8")
+
+        cols = _NOTE_COLS.get(who, _NOTE_COLS["gemma"])
+        col = cols[0] if len(cols) == 1 else cols[int(rng.integers(0, len(cols)))]
 
         self._note_pos[idx] = origin
         self._note_vel[idx] = np.array(
@@ -249,18 +261,10 @@ class BandScene(Scene):
         life = float(rng.uniform(1.5, 2.6))
         self._note_life[idx] = life
         self._note_max[idx] = life
-        self._note_col[idx] = col * F32(0.80 + 0.24 * strength)
+        self._note_col[idx] = col * F32(0.76 + 0.22 * strength)
 
     def _burst_confetti(self) -> None:
         rng = self.rng
-        pal = (
-            hex_rgb("#34ecff"),
-            hex_rgb("#ff4cc4"),
-            hex_rgb("#ffcf44"),
-            hex_rgb("#9e64ff"),
-            hex_rgb("#3cf2a6"),
-            hex_rgb("#ffffff"),
-        )
         for i in range(self._n_conf):
             self._conf_pos[i] = np.array(
                 [rng.uniform(-4.4, 4.4), rng.uniform(3.4, 4.8), rng.uniform(-2.0, 2.2)],
@@ -273,7 +277,7 @@ class BandScene(Scene):
             life = float(rng.uniform(2.8, 5.2))
             self._conf_life[i] = life
             self._conf_max[i] = life
-            self._conf_col[i] = pal[int(rng.integers(0, len(pal)))]
+            self._conf_col[i] = _CONF_PAL[int(rng.integers(0, len(_CONF_PAL)))]
 
     # ------------------------------------------------------------------ director
     def _pick_next_shot(
@@ -292,20 +296,16 @@ class BandScene(Scene):
         prev = self._shot_idx
         sec_l = section.lower()
 
-        # Weights for [wide_hero, rhythm_power, melodic_keys, frontline_trio, balcony_crane]
         w = np.array([1.05, 1.25, 1.30, 1.30, 1.05], dtype=np.float64)
         if is_breakdown or "breakdown" in sec_l or "outro" in sec_l or "groove" in sec_l or pad_env > 0.52:
-            # Melodic liquid groove/breakdown -> Dipsy's open-lid Grand Piano + Neon's synths!
             w = np.array([0.70, 0.65, 2.65, 0.85, 1.65], dtype=np.float64)
         elif is_drop and (bass_env > 0.45 or break_env > 0.48):
-            # Heavy break/bass drop -> Rhythm Powerhouse (Chonk+Kimi+Inky) & Frontline Star Trio!
             w = np.array([0.85, 2.35, 0.75, 2.20, 1.00], dtype=np.float64)
         elif lead_env > 0.44:
-            # Melodic solo -> Frontline Star Trio & Melodic Keys Showcase!
             w = np.array([0.80, 0.95, 2.10, 2.25, 0.85], dtype=np.float64)
 
         if 0 <= prev < 5:
-            w[prev] *= 0.02  # never cut to the identical angle back-to-back
+            w[prev] *= 0.02
         if len(self._shot_history) >= 2:
             w[self._shot_history[-2]] *= 0.35
 
@@ -359,24 +359,24 @@ class BandScene(Scene):
             roll = 0.006 * math.sin(t * 0.45)
 
         elif shot == 1:
-            # Rhythm Powerhouse: Stage-right elevated sweep framing Chonk (drums) + Neon + Kimi (bass) + Inky (violin)
-            # Sightline from x=+2.22 passes completely clear to the right of Gemma!
-            pan = (su - 0.5) * 0.72 * d + dx * 0.16
-            pos = (2.22 + pan + shake_x, 2.40 + dy * 0.12 + shake_y, 3.88 - su * 0.28)
-            tgt = (1.16 + pan * 0.18, 1.44, -0.82)
-            fov = 51.0 + self._shot_fov_off
+            # Rhythm Powerhouse: Elevated stage-right sweep framing Chonk (drums) + Neon + Kimi (bass) + Inky (violin)
+            # Raised & shifted right so Gemma NEVER blocks Chonk's face or drum kit!
+            pan = (su - 0.5) * 0.62 * d + dx * 0.14
+            pos = (2.85 + pan + shake_x, 2.68 + dy * 0.12 + shake_y, 3.62 - su * 0.24)
+            tgt = (0.72 + pan * 0.16, 1.44, -0.96)
+            fov = 51.5 + self._shot_fov_off
             roll = self._shot_roll
 
         elif shot == 2:
             # Melodic Keys Showcase:
             if side >= 0.0:
-                # Unobstructed Stage-Left Carnegie Hero of Dipsy & open-lid golden-harp Grand Piano (+ Chonk behind!)
-                pan = (su - 0.5) * 0.62 * d
-                pos = (-3.72 + pan + shake_x, 2.02 + dy * 0.12 + shake_y, 2.52 - su * 0.24)
-                tgt = (-2.96, 1.36, -0.78)
-                fov = 47.5 + self._shot_fov_off * 0.6
+                # Unobstructed Stage-Left Hero of Dipsy & open-lid golden-harp Grand Piano (+ Chonk behind!)
+                pan = (su - 0.5) * 0.55 * d
+                pos = (-3.85 + pan + shake_x, 2.08 + dy * 0.12 + shake_y, 2.48 - su * 0.22)
+                tgt = (-2.94, 1.38, -0.78)
+                fov = 47.0 + self._shot_fov_off * 0.6
             else:
-                # Elevated Melodic Tier wide showcase: Dipsy (Grand Piano) + Chonk (Drums) + Neon (Dual Synths)!
+                # Elevated Melodic Tier wide showcase: Dipsy + Chonk + Neon!
                 pan = (su - 0.5) * 0.92 * d + dx * 0.16
                 pos = (-1.12 + pan + shake_x, 2.74 + dy * 0.12 + shake_y, 4.78 - su * 0.28)
                 tgt = (-0.88 + pan * 0.20, 1.48, -1.04)
@@ -484,7 +484,6 @@ class BandScene(Scene):
         self._gemma_hype_t = max(0.0, self._gemma_hype_t - dt_c)
         self._cam_shake *= math.exp(-dt_c * 9.5)
 
-        # Camera director timing (bar-aware + duration-bounded, non-looping!)
         self._shot_t += dt_c
         bar_adv = (self._last_bar >= 0) and (bar_idx > self._last_bar)
         self._last_bar = bar_idx
@@ -532,7 +531,7 @@ class BandScene(Scene):
         if alive.any():
             self._note_life[alive] -= F32(dt_c)
             self._note_pos[alive] += self._note_vel[alive] * F32(dt_c)
-            self._note_pos[alive, 0] += F32(0.16 * dt_c) * np.sin(F32(self.t * 3.4) + np.arange(self._n_notes, dtype=F32)[alive])
+            self._note_pos[alive, 0] += F32(0.16 * dt_c) * np.sin(F32(self.t * 3.4) + self._note_idx[alive])
 
         c_alive = self._conf_life > F32(0.0)
         if c_alive.any():
@@ -541,15 +540,13 @@ class BandScene(Scene):
             self._conf_pos[c_alive, 0] += F32(0.32 * dt_c) * np.sin(F32(self.t * 3.8) + self._conf_ph[c_alive])
 
     # ------------------------------------------------------------------ musicians
-    def _musician_vis_and_lod(self, cam: Camera3D, pos: np.ndarray, fb_w: int) -> tuple[bool, int]:
-        """Frustum-cull off-screen musicians and pick crisp LOD (1 close-up, 0 wide 7-girl shot)."""
+    def _musician_vis(self, cam: Camera3D, pos: np.ndarray, fb_w: int) -> bool:
+        """Fast frustum-culling for off-screen musicians."""
         sx, _, zc, ok = cam.project(pos + np.array([0.0, 1.05, 0.0], F32))
         if not bool(ok):
-            return False, 0
+            return False
         sxf, zf = float(sx), float(zc)
-        if sxf < -fb_w * 0.24 or sxf > fb_w * 1.24 or zf > 28.0:
-            return False, 0
-        return True, (1 if zf < 4.95 else 0)
+        return (-fb_w * 0.24 <= sxf <= fb_w * 1.24) and (zf <= 28.0)
 
     def _expr_for(self, idx: int, base: str) -> str:
         return "blink" if float(self._blink_t[idx]) < 0.0 else base
@@ -563,7 +560,6 @@ class BandScene(Scene):
         telem: Telemetry,
         light_dir: np.ndarray,
         light_col: np.ndarray,
-        cu_lights: list,
     ) -> None:
         t = self.t
         beat_ph = _safe_f(getattr(telem, "beat_phase", 0.0), 0.0, 0.0, 1.0)
@@ -575,160 +571,190 @@ class BandScene(Scene):
         kick_bop = self._kick_s * 0.055
         sway_slow = math.sin(t * 2.1)
 
+        mus = self._musicians
+        mus.begin()
         handheld_items: list[tuple] = []
         inky_info: tuple | None = None
 
         # --- 1. CHONK (Center-Back Drum Riser) + Batched 3D Drum Kit + Drumsticks! ---
         p_chonk, y_chonk, sc_chonk, _ = STAGE_SLOTS["chonk"]
-        vis_ch, lod_ch = self._musician_vis_and_lod(cam, p_chonk, fb.W)
-        if vis_ch:
+        if self._musician_vis(cam, p_chonk, fb.W):
             hit_l = (self._snare_s > 0.34) or (self._drum_alt == 0 and self._break_s > 0.42)
             hit_r = (self._hat_s > 0.34) or (self._drum_alt == 1 and self._break_s > 0.42)
-            draw_chonk_3d(
-                fb, cam, p_chonk, yaw=y_chonk + 0.08 * math.sin(t * 3.8),
-                pitch=0.06 + 0.08 * self._kick_s, roll=0.05 * bop,
-                scale=sc_chonk,
-                expr=self._expr_for(0, "hype" if (is_drop or self._snare_s > 0.55) else "happy"),
-                arm_l="drum_hit" if hit_l else "drum_up",
-                arm_r="drum_hit" if hit_r else "drum_up",
-                head_bob=0.035 * bop + 0.045 * self._kick_s,
-                hair_sway=0.14 * math.sin(t * 6.5) + 0.12 * self._snare_s,
-                light_dir=light_dir, point_lights=cu_lights if lod_ch else (),
-                t=t, seated=True, lod=lod_ch,
-            )
-            Rc = rot_y(y_chonk)
-            lh_w = p_chonk + F32(sc_chonk) * (Rc @ np.array([-0.24, 0.68 if hit_l else 1.00, 0.34], F32))
-            rh_w = p_chonk + F32(sc_chonk) * (Rc @ np.array([0.24, 0.68 if hit_r else 1.00, 0.34], F32))
             lt_w = self._kit.to_world(self._kit.loc["snare"] + np.array([0.0, 0.09 if hit_l else 0.30, 0.0], F32))
             rt_w = self._kit.to_world(self._kit.loc["tom_mid" if is_drop else "hihat"] + np.array([0.0, 0.10 if hit_r else 0.28, 0.0], F32))
-            draw_line_3d(fb, cam, np.stack((lh_w, rh_w)), np.stack((lt_w, rt_w)), hex_rgb("#fff0c8"), width_px=1.25, mat_id=MAT_WOOD)
-        self._kit.draw(
-            fb, cam, look_key, look, light_dir, light_col,
+            mus.add_musician(
+                "chonk", p_chonk,
+                yaw=y_chonk + 0.08 * math.sin(t * 3.8),
+                pitch=0.06 + 0.08 * self._kick_s,
+                roll=0.05 * bop,
+                scale=sc_chonk,
+                expr=self._expr_for(0, "hype" if (is_drop or self._snare_s > 0.52) else "happy"),
+                bop=bop,
+                head_bob=0.035 * bop + 0.045 * self._kick_s,
+                hair_sway=0.14 * math.sin(t * 6.5) + 0.12 * self._snare_s,
+                t=t, seated=True, hit_l=hit_l, hit_r=hit_r, stick_tips=(lt_w, rt_w),
+            )
+        # Pack Drum Kit + Handheld Instruments + Ink Ripples into 2 merged calls (saves 1 full rasterize dispatch/frame!)
+        inst_opaque = MeshPack()
+        inst_dbl = MeshPack()
+        self._kit.pack_into(
+            inst_opaque, inst_dbl, fb, cam, look_key, look,
             kick_env=self._kick_s, snare_env=self._snare_s, hat_env=self._hat_s, break_env=self._break_s, t=t,
         )
 
         # --- 2. DIPSY (Mid-Left Wing) at Open-Lid 3D Concert Grand Piano! ---
         p_dipsy, y_dipsy, sc_dipsy, _ = STAGE_SLOTS["dipsy"]
-        vis_dp, lod_dp = self._musician_vis_and_lod(cam, p_dipsy, fb.W)
-        if vis_dp:
-            draw_dipsy_3d(
-                fb, cam, p_dipsy, yaw=y_dipsy + 0.05 * math.sin(t * 1.9),
-                pitch=0.05 + 0.05 * self._pad_s, roll=0.04 * math.sin(t * 2.2),
-                scale=sc_dipsy, expr=self._expr_for(1, "happy" if self._lead_s > 0.42 else "idle"),
-                arm_l="piano", arm_r="piano",
+        if self._musician_vis(cam, p_dipsy, fb.W):
+            mus.add_musician(
+                "dipsy", p_dipsy,
+                yaw=y_dipsy + 0.05 * math.sin(t * 1.9),
+                pitch=0.05 + 0.05 * self._pad_s,
+                roll=0.045 * math.sin(t * 2.2),
+                scale=sc_dipsy,
+                expr=self._expr_for(1, "happy" if self._lead_s > 0.42 else "idle"),
+                bop=bop,
                 head_bob=0.025 * math.sin(t * 3.4) + 0.02 * self._lead_s,
                 hair_sway=0.08 * sway_slow,
-                light_dir=light_dir, point_lights=cu_lights if lod_dp else (),
-                t=t, seated=True, lod=lod_dp,
+                t=t, seated=True, pad_env=self._pad_s,
             )
 
         # --- 3. NEON-CHAN (Mid-Right Synth Riser) on Glowing Dual-Tier Synth Station! ---
         p_neon, y_neon, sc_neon, _ = STAGE_SLOTS["neon"]
-        vis_ne, lod_ne = self._musician_vis_and_lod(cam, p_neon, fb.W)
-        if vis_ne:
-            draw_neon_3d(
-                fb, cam, p_neon, yaw=y_neon + 0.06 * math.sin(t * 2.4),
-                pitch=0.03 + 0.04 * self._pad_s, roll=0.03 * bop,
-                scale=sc_neon, outfit="street",
+        if self._musician_vis(cam, p_neon, fb.W):
+            mus.add_musician(
+                "neon", p_neon,
+                yaw=y_neon + 0.06 * math.sin(t * 2.4),
+                pitch=0.03 + 0.04 * self._pad_s,
+                roll=0.035 * bop,
+                scale=sc_neon,
                 expr=self._expr_for(2, "wink" if self._fx_s > 0.55 else ("happy" if is_drop else "smug")),
-                arm_l="piano",
-                arm_r="wave" if (is_drop and math.sin(t * 1.1) > 0.60) else "piano",
+                bop=bop,
                 head_bob=0.028 * bop + kick_bop * 0.6,
                 hair_sway=0.10 * math.sin(t * 3.2),
-                light_dir=light_dir, point_lights=cu_lights if lod_ne else (),
-                t=t, lod=lod_ne,
+                t=t, seated=False,
+                wave_r=(is_drop and math.sin(t * 1.1) > 0.55),
+                pad_env=self._pad_s,
             )
 
-        # Piano golden harp strings + rippling keys & Neon's live holographic synth waveform + pads
         self._keys_fx.draw(fb, cam, chord_midi, waveform, self._lead_s, self._pad_s, self._fx_s, t)
 
         # --- 4. INKY (Stage-Right Wing Riser) + Electric Violin & Rippling Ink Pool! ---
         p_inky, y_inky, sc_inky, _ = STAGE_SLOTS["inky"]
-        vis_in, lod_in = self._musician_vis_and_lod(cam, p_inky, fb.W)
-        if vis_in:
+        if self._musician_vis(cam, p_inky, fb.W):
             in_yaw = y_inky + 0.07 * math.sin(t * 1.7)
-            draw_inky_3d(
-                fb, cam, p_inky, yaw=in_yaw,
-                pitch=0.02, roll=0.05 * math.sin(t * 2.5),
-                scale=sc_inky, expr=self._expr_for(3, "happy" if self._pad_s > 0.50 else "idle"),
-                arm_l="violin_l", arm_r="violin_r",
+            mus.add_musician(
+                "inky", p_inky,
+                yaw=in_yaw,
+                pitch=0.02,
+                roll=0.055 * math.sin(t * 2.5),
+                scale=sc_inky,
+                expr=self._expr_for(3, "happy" if self._pad_s > 0.50 else "idle"),
+                bop=bop,
                 head_bob=0.022 * math.sin(t * 2.8),
                 hair_sway=0.10 * math.sin(t * 2.6 + 0.7),
-                light_dir=light_dir, point_lights=cu_lights if lod_in else (),
-                t=t, seated=False, lod=lod_in,
+                t=t, seated=False, lead_env=self._lead_s, pad_env=self._pad_s,
             )
             inky_info = (p_inky, in_yaw, sc_inky)
 
         # --- 5. MINI-CHAN (Front-Left) + Sleek Black/White/Teal Electric Lead Guitar! ---
         p_mini, y_mini, sc_mini, _ = STAGE_SLOTS["mini"]
-        vis_mi, lod_mi = self._musician_vis_and_lod(cam, p_mini, fb.W)
-        if vis_mi:
+        if self._musician_vis(cam, p_mini, fb.W):
             mi_yaw = y_mini + 0.09 * math.sin(t * 2.6)
-            draw_mini_3d(
-                fb, cam, p_mini, yaw=mi_yaw,
-                pitch=-0.03 - self._lead_s * 0.08, roll=0.045 * bop,
+            mus.add_musician(
+                "mini", p_mini,
+                yaw=mi_yaw,
+                pitch=-0.03 - self._lead_s * 0.09,
+                roll=0.05 * bop,
                 scale=sc_mini,
                 expr=self._expr_for(4, "hype" if (is_drop and self._lead_s > 0.45) else ("smug" if self._energy_s > 0.5 else "idle")),
-                arm_l="guitar_l", arm_r="guitar_r",
-                head_bob=0.030 * bop + kick_bop,
+                bop=bop,
+                head_bob=0.032 * bop + kick_bop,
                 hair_sway=0.12 * math.sin(t * 4.2 + 0.4),
-                light_dir=light_dir, point_lights=cu_lights if lod_mi else (),
-                t=t, seated=False, lod=lod_mi,
+                t=t, seated=False, lead_env=self._lead_s,
             )
             Rm = rot_y(mi_yaw)
-            g_anchor = p_mini + F32(sc_mini) * (Rm @ np.array([0.02, 0.93 + 0.02 * bop, 0.22], F32))
-            handheld_items.append(("guitar", g_anchor, mi_yaw, -0.24 - 0.12 * self._lead_s, 0.05, sc_mini * 0.84, self._lead_s + 0.35 * self._energy_s))
+            dip = max(0.0, -bop) * 0.042
+            g_anchor = p_mini + F32(sc_mini) * (Rm @ np.array([0.02, 0.93 - dip + 0.02 * bop, 0.23], F32))
+            handheld_items.append(("guitar", g_anchor, mi_yaw, -0.24 - 0.12 * self._lead_s, 0.05, sc_mini * 0.85, self._lead_s + 0.35 * self._energy_s))
 
         # --- 6. KIMI-CHAN (Front-Right) + Monochrome White-Piped Electric Bass Guitar! ---
         p_kimi, y_kimi, sc_kimi, _ = STAGE_SLOTS["kimi"]
-        vis_ki, lod_ki = self._musician_vis_and_lod(cam, p_kimi, fb.W)
-        if vis_ki:
+        if self._musician_vis(cam, p_kimi, fb.W):
             ki_yaw = y_kimi + 0.08 * math.sin(t * 2.2 + 1.2)
-            draw_kimi_3d(
-                fb, cam, p_kimi, yaw=ki_yaw,
-                pitch=0.02 + 0.04 * self._sub_s, roll=-0.045 * bop,
-                scale=sc_kimi, expr=self._expr_for(5, "happy" if (self._bass_s > 0.48 or is_drop) else "idle"),
-                arm_l="guitar_l", arm_r="guitar_r",
+            mus.add_musician(
+                "kimi", p_kimi,
+                yaw=ki_yaw,
+                pitch=0.02 + 0.045 * self._sub_s,
+                roll=-0.05 * bop,
+                scale=sc_kimi,
+                expr=self._expr_for(5, "happy" if (self._bass_s > 0.48 or is_drop) else "idle"),
+                bop=bop,
                 head_bob=0.034 * bop + 0.04 * self._bass_s,
                 hair_sway=0.18 * math.sin(t * 3.4) + 0.18 * self._sub_s,
-                light_dir=light_dir, point_lights=cu_lights if lod_ki else (),
-                t=t, seated=False, lod=lod_ki,
+                t=t, seated=False,
             )
             Rk = rot_y(ki_yaw)
-            b_anchor = p_kimi + F32(sc_kimi) * (Rk @ np.array([0.02, 0.92 + 0.02 * bop, 0.22], F32))
-            handheld_items.append(("bass", b_anchor, ki_yaw, -0.22 - 0.10 * self._bass_s, 0.05, sc_kimi * 0.84, self._bass_s + 0.45 * self._sub_s))
+            dip = max(0.0, -bop) * 0.042
+            b_anchor = p_kimi + F32(sc_kimi) * (Rk @ np.array([0.02, 0.92 - dip + 0.02 * bop, 0.23], F32))
+            handheld_items.append(("bass", b_anchor, ki_yaw, -0.22 - 0.10 * self._bass_s, 0.05, sc_kimi * 0.85, self._bass_s + 0.45 * self._sub_s))
 
         # --- 7. GEMMA-CHAN (Front-Center Star!) + Luminous Cyan/Pink Keytar (+ Drop Point Hype!) ---
         p_gemma, y_gemma, sc_gemma, _ = STAGE_SLOTS["gemma"]
-        vis_gm, lod_gm = self._musician_vis_and_lod(cam, p_gemma, fb.W)
-        if vis_gm:
+        if self._musician_vis(cam, p_gemma, fb.W):
             hype_now = (self._gemma_hype_t > 0.0) or (is_drop and self._lead_s > 0.56)
             gm_yaw = y_gemma + 0.08 * math.sin(t * 2.3)
-            draw_gemma_3d(
-                fb, cam, p_gemma, yaw=gm_yaw,
-                pitch=-0.08 if hype_now else (-0.035 * self._lead_s), roll=0.042 * bop,
-                scale=sc_gemma, outfit="sailor",
-                expr=self._expr_for(6, "hype" if hype_now else ("smug" if self._energy_s > 0.42 else "happy")),
-                arm_l="guitar_l", arm_r="point" if hype_now else "guitar_r",
+            mus.add_musician(
+                "gemma", p_gemma,
+                yaw=gm_yaw,
+                pitch=-0.08 if hype_now else (-0.035 * self._lead_s),
+                roll=0.045 * bop,
+                scale=sc_gemma,
+                expr=self._expr_for(6, "hype" if hype_now else ("sing" if self._lead_s > 0.46 else ("smug" if self._energy_s > 0.42 else "happy"))),
+                bop=bop,
                 head_bob=0.034 * bop + kick_bop,
                 hair_sway=0.14 * math.sin(t * 3.8 + 0.5),
-                light_dir=light_dir, point_lights=cu_lights if lod_gm else (),
-                t=t, seated=False, lod=lod_gm,
+                t=t, seated=False, hype_now=hype_now, lead_env=self._lead_s,
             )
             Rg = rot_y(gm_yaw)
-            kt_anchor = p_gemma + F32(sc_gemma) * (Rg @ np.array([0.00, 0.94 + 0.02 * bop, 0.23], F32))
-            handheld_items.append(("keytar", kt_anchor, gm_yaw, -0.20 - 0.10 * self._lead_s, 0.10, sc_gemma * 0.84, self._lead_s + (0.45 if hype_now else 0.15)))
+            dip = max(0.0, -bop) * 0.042
+            kt_anchor = p_gemma + F32(sc_gemma) * (Rg @ np.array([0.00, 0.94 - dip + 0.02 * bop, 0.24], F32))
+            handheld_items.append(("keytar", kt_anchor, gm_yaw, -0.20 - 0.10 * self._lead_s, 0.10, sc_gemma * 0.85, self._lead_s + (0.45 if hype_now else 0.15)))
 
-        # Single batched draw call for Guitar + Bass + Keytar + Electric Violin + Bow + Ink Ripples!
-        self._handheld.draw_batch(
-            fb, cam, look, light_dir, light_col, handheld_items, inky_info, self._pad_s, self._lead_s, t,
+        # Flush ALL 7 musicians in ONE batched triangle draw + 7 crisp head ellipsoids!
+        mus.flush(fb, cam, look, light_dir)
+
+        # Pack Guitar + Bass + Keytar + Electric Violin + Bow + Ink Ripples with Drum Kit -> 2 total instrument calls!
+        self._handheld.pack_into(
+            inst_opaque, inst_dbl, fb, cam, handheld_items, inky_info, self._pad_s, self._lead_s, t,
         )
+        if inst_opaque._v:
+            bv, bt, bc, bm, be = inst_opaque.build()
+            rasterize_triangles(
+                fb, cam, bv, bt, bc, mat_ids=bm,
+                light_dir=_STAGE_LIGHT_DIR, light_col=light_col,
+                amb_sky=look["amb_sky"], amb_gnd=look["amb_gnd"],
+                spec_strength=0.52, emissive=be,
+            )
+        if inst_dbl._v:
+            cv_m, ct_m, cc_m, cm_m, ce_m = inst_dbl.build()
+            rasterize_triangles(
+                fb, cam, cv_m, ct_m, cc_m, mat_ids=cm_m, cull_back=False,
+                light_dir=_STAGE_LIGHT_DIR, light_col=light_col,
+                amb_sky=look["amb_sky"], amb_gnd=look["amb_gnd"],
+                spec_strength=0.84, spec_power=12.0, emissive=ce_m,
+            )
+
+        # Single <0.15ms deferred venue stage-color wash on all character pixels!
+        apply_concert_char_lighting(fb, look, self._kick_s, self._energy_s, is_drop)
 
     def _draw_atmosphere_and_vfx(self, fb: FrameBuffer3D, cam: Camera3D, look: dict, telem: Telemetry, mode: str) -> None:
         t = self.t
         is_drop = bool(getattr(telem, "is_drop", False))
+        beat_ph = _safe_f(getattr(telem, "beat_phase", 0.0), 0.0, 0.0, 1.0)
         st = fb.get_stamper()
 
+        draw_foreground_concert_pit(fb, cam, look, t, beat_ph, self._energy_s, is_drop)
         draw_stage_spotlights(fb, cam, look, t, self._energy_s, self._kick_s, is_drop, mode=mode)
 
         n_alpha = np.clip(self._note_life / np.maximum(self._note_max, F32(0.1)), F32(0.0), F32(1.0))
@@ -777,44 +803,34 @@ class BandScene(Scene):
         look = LOOKS[look_key]
         cam = self._update_camera(W, H)
 
-        # Flattering front-of-house concert key light for characters -> bright luminous anime faces at 0 extra cost!
-        char_light_dir = normalize3((0.16, 0.42, 0.89))
-        light_dir = normalize3((0.16, 0.82, 0.55))
         light_col = look["spot_d"] * F32(0.92 + 0.14 * self._energy_s)
 
-        cu_lights = [
-            (np.array([0.0, 2.8, 3.6], F32), look["spot_d"] * F32(0.45 + 0.10 * self._kick_s), 9.5),
-        ]
-        stage_lights = [
-            (np.array([0.0, 3.6, 2.2], F32), look["spot_d"] * F32(0.95), 9.0),
-        ]
-
-        # 1. Venue World Backdrop (Jazz Club / Starlight Rooftop Skyline / Prism Arena) + Glossy Floor
+        # 1. Venue World Backdrop (Jazz Club / Starlight Rooftop Skyline + Moon / Prism Arena) + Glossy Floor
         render_venue_backdrop(
             fb, cam, look, self.t,
             kick_env=self._kick_s, pad_env=self._pad_s, energy=self._energy_s, mode=mode,
         )
 
-        # 2. Single-Batch Tiered Stage + Piano Body + Synth Rig + Drum Stands + Mic + EQ + Fairy Lights
+        # 2. Single-Batch Tiered Stage + Piano + Synth + Drum Stands + Mic + 3D Truss + 2-Tri Peak-Hold EQ
         fft_b = getattr(telem, "fft_bands", np.zeros(16, F32))
         draw_concert_stage(
-            fb, cam, look_key, look, light_dir, light_col, stage_lights,
+            fb, cam, look_key, look, _STAGE_LIGHT_DIR, light_col,
             fft_bands=fft_b, energy=self._energy_s, kick_env=self._kick_s, t=self.t, mode=mode,
         )
 
-        # 3. All 7 LLM-tans + Batched Dynamic Drums, Piano/Synth FX, Guitar, Keytar, Bass & Electric Violin!
+        # 3. All 7 LLM-tans (1 Batched Body Call + 7 Crisp Heads!) + Batched Dynamic Instruments!
         self._draw_all_musicians_and_instruments(
-            fb, cam, look_key, look, telem, char_light_dir, light_col, cu_lights,
+            fb, cam, look_key, look, telem, _CHAR_LIGHT_DIR, light_col,
         )
 
-        # 4. Volumetric Overhead Multi-Color Spotlights + Floating Music Notes + Motes + Confetti
+        # 4. Foreground Pit (Glowsticks / Candles / Lanterns) + Volumetric Spotlights + Vectorized Notes + Confetti
         self._draw_atmosphere_and_vfx(fb, cam, look, telem, mode)
 
-        # 5. Fast StasisKit-grade Post-Processing: Silky Bloom, Filmic Tonemap, Vignette
+        # 5. Fast StasisKit-grade Post-Processing: Controlled Silky Bloom, Filmic Tonemap, Vignette
         rgb = add_bloom(
             fb.rgb,
-            threshold=0.72,
-            strength=0.32 if mode == "blocks" else 0.18,
+            threshold=0.78,
+            strength=0.28 if mode == "blocks" else 0.16,
             radius=2,
         )
         rgb = tonemap_soft(rgb, exposure=look["exposure"])
