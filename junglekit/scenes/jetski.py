@@ -827,7 +827,8 @@ class JetskiScene(Scene):
         rz = -(rival.s - self._s_anchor)
         mid_x = 0.55 * hx + 0.45 * rx
         mid_z = 0.55 * hz + 0.45 * rz
-        # Keep trailing racers comfortably ahead of camera so nobody gets cropped at bottom edge!
+        # Track BOTH frontmost (`head_z`) and backmost (`tail_z`) racers so camera never clips the pack!
+        head_z = min(-(r.s - self._s_anchor) for r in self._racers)
         tail_z = max(-(r.s - self._s_anchor) for r in self._racers)
 
         energy = float(getattr(telem, "energy", 0.50)) if telem else 0.50
@@ -835,15 +836,28 @@ class JetskiScene(Scene):
         air_r = hero if hero.air_h >= rival.air_h else rival
         air_h = air_r.air_h
         shake = self._cam_shake * 0.09 * math.sin(self.t * 46.0)
+        visit_side = 1.0 if ((int(self.t / _CAM_DURATION) % 2) == 0) else -1.0
 
         # Automatic dynamic big-air framing if a lead girl launches high off a ramp!
-        # Keep generous pullback so BOTH the chevron ramp AND the soaring jetski stay cleanly framed!
+        # Stays on the same Z-side as the active camera mode so we never whip through the pack!
         if air_h > 0.45 and mode != "harbor_sweep":
             ax = air_r.x - self._x_anchor
             az = -(air_r.s - self._s_anchor)
-            side = 1.0 if ax <= 0.0 else -1.0
-            cpos = v3(ax + side * 7.8, max(2.55, wf.max_h + 1.35) + shake, max(az + 9.4, tail_z + 5.4))
-            ctgt = v3(ax, max(1.15, air_r.y * 0.72 + 0.55), az - 2.0)
+            if mode == "skim_carve":
+                cpos = v3(
+                    ax + visit_side * 7.8,
+                    max(2.60, wf.max_h + 1.38) + shake,
+                    min(az - 8.6, head_z - 5.6),
+                )
+                ctgt = v3(ax, max(1.15, air_r.y * 0.72 + 0.55), az + 1.6)
+            else:
+                side = visit_side if self._cam_pos_sm is None else (1.0 if float(self._cam_pos_sm[0]) >= ax else -1.0)
+                cpos = v3(
+                    ax + side * 7.8,
+                    max(2.60, wf.max_h + 1.38) + shake,
+                    max(az + 9.6, tail_z + 5.8),
+                )
+                ctgt = v3(ax, max(1.15, air_r.y * 0.72 + 0.55), az - 2.0)
             fov = 58.0 + 4.5 * self._cam_air_lift
         elif mode == "chase":
             # Classic Wave Race 64 close action chase framing ALL 4 girls + full Kelvin V-wakes!
@@ -852,36 +866,73 @@ class JetskiScene(Scene):
             fov = 60.0 + 5.0 * energy + (3.5 if (hero.turbo_t > 0.0 or is_drop) else 0.0)
         elif mode == "skim_carve":
             # Diagonal 3/4 FRONT-SIDE water-skim shot (fans all 4 girls out cleanly with faces & bows visible!)
-            side = 1.0 if ((int(self.t / _CAM_DURATION) % 2) == 0) else -1.0
-            cpos = v3(mid_x + side * 7.4, 2.38 + shake, mid_z - 7.8)
-            ctgt = v3(mid_x - side * 0.4, 0.85 + 0.45 * air_h, mid_z + 1.8)
+            cpos = v3(mid_x + visit_side * 7.6, 2.42 + shake, min(mid_z - 8.4, head_z - 5.6))
+            ctgt = v3(mid_x - visit_side * 0.4, 0.88 + 0.45 * air_h, mid_z + 1.8)
             fov = 55.0 + 3.0 * energy
         elif mode == "ramp_hero":
             # Dynamic low quarter-angle framing the whole pack slicing swells & hitting ramps!
-            sway = math.sin(self.t * 0.38)
-            cpos = v3(mid_x + 6.4 * (1.0 if sway >= 0 else -1.0), 2.75 + shake, mid_z + 9.2)
+            cpos = v3(mid_x + visit_side * (6.6 + 1.2 * math.sin(self.t * 0.55)), 2.80 + shake, max(mid_z + 9.4, tail_z + 5.8))
             ctgt = v3(mid_x * 0.35, 0.98 + 0.70 * air_h, mid_z - 11.5)
             fov = 58.0 + 4.0 * energy
         else:
             # Scenic marine harbor sweep gliding around the 4-racer pack & V-wakes!
             ang = -0.82 + 1.64 * (0.5 + 0.5 * math.sin(self.t * 0.32))
-            rad = 12.8
+            rad = 13.2
             cpos = v3(mid_x + math.sin(ang) * rad, 5.15 + 0.70 * math.cos(self.t * 0.45), mid_z + math.cos(ang) * rad)
             ctgt = v3(mid_x * 0.4, 0.82 + 0.40 * air_h, mid_z - 4.5)
             fov = 56.0
 
-        # Ensure camera never dips below conservative wave crest height + 0.65m!
-        cpos[1] = F32(max(float(cpos[1]), wf.max_h + 0.68))
+        # Ensure camera never dips below conservative wave crest height + 0.68m!
+        min_cam_y = float(wf.max_h + 0.68)
+        cpos[1] = F32(max(float(cpos[1]), min_cam_y))
 
-        if self._cam_pos_sm is None:
+        # Clean cinematic hard-cut whenever camera jumps across the pack or >9.5m (never flies through racers!)
+        need_cut = self._cam_pos_sm is None
+        if not need_cut:
+            dx_j = float(cpos[0] - self._cam_pos_sm[0])
+            dy_j = float(cpos[1] - self._cam_pos_sm[1])
+            dz_j = float(cpos[2] - self._cam_pos_sm[2])
+            if abs(dz_j) > 7.5 or (dx_j * dx_j + dy_j * dy_j + dz_j * dz_j) > (9.5 * 9.5):
+                need_cut = True
+
+        if need_cut:
             self._cam_pos_sm = cpos.copy()
             self._cam_tgt_sm = ctgt.copy()
+            self._held = None
         else:
             # Smooth critically-damped tracking (instant enough for action, zero jitter!)
             a_cam = F32(0.28)
             self._cam_pos_sm = self._cam_pos_sm + (cpos - self._cam_pos_sm) * a_cam
             self._cam_tgt_sm = self._cam_tgt_sm + (ctgt - self._cam_tgt_sm) * F32(0.32)
-            self._cam_pos_sm[1] = F32(max(float(self._cam_pos_sm[1]), wf.max_h + 0.68))
+
+        # Active per-frame clearance guard: keep camera >= 4.6m from EVERY racer hull & head!
+        min_clr = 4.65
+        min_clr2 = min_clr * min_clr
+        cx_s, cy_s, cz_s = float(self._cam_pos_sm[0]), float(self._cam_pos_sm[1]), float(self._cam_pos_sm[2])
+        for _ in range(2):
+            pushed = False
+            for r in self._racers:
+                rx_i = r.x - self._x_anchor
+                ry_i = r.y + 0.90
+                rz_i = -(r.s - self._s_anchor)
+                dx_c = cx_s - rx_i
+                dy_c = cy_s - ry_i
+                dz_c = cz_s - rz_i
+                d2 = dx_c * dx_c + dy_c * dy_c + dz_c * dz_c
+                if d2 < min_clr2:
+                    d = math.sqrt(max(d2, 1e-4))
+                    if d < 0.05:
+                        dx_c, dy_c, dz_c, d = visit_side, 0.4, (1.0 if mode != "skim_carve" else -1.0), 1.45
+                    sc_p = (min_clr + 0.10) / d
+                    cx_s = rx_i + dx_c * sc_p
+                    cy_s = max(min_cam_y, ry_i + dy_c * sc_p)
+                    cz_s = rz_i + dz_c * sc_p
+                    pushed = True
+            if not pushed:
+                break
+        self._cam_pos_sm[0] = F32(cx_s)
+        self._cam_pos_sm[1] = F32(max(cy_s, min_cam_y))
+        self._cam_pos_sm[2] = F32(cz_s)
 
         if self._cam is None:
             self._cam = Camera3D(
@@ -1590,6 +1641,14 @@ class JetskiScene(Scene):
         proxy_pts, proxy_r, proxy_cols = [], [], []
         splat_pts, splat_r, splat_cols = [], [], []
         pump = -0.04 * (0.5 + 0.5 * math.cos(beat_ph * math.tau))
+        # Zero-cost camera-biased portrait key light so faces, goggles & expressions pop cleanly in front-3/4 views!
+        char_ld = normalize3(
+            v3(
+                float(ld[0]) * 0.42 - float(cam.fwd[0]) * 0.72,
+                max(0.38, float(ld[1]) * 0.46 - float(cam.fwd[1]) * 0.35 + 0.34),
+                float(ld[2]) * 0.42 - float(cam.fwd[2]) * 0.72,
+            )
+        )
 
         for zc, r, pos, R_h in vis_racers:
             # Subtle under-hull neon glow in Twilight City
@@ -1657,28 +1716,28 @@ class JetskiScene(Scene):
                 draw_gemma_3d(
                     fb, cam, rider_pos, yaw=r.yaw, pitch=body_pitch, roll=body_roll,
                     scale=sc_r, outfit="racer", expr=expr, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=pump, hair_sway=r.hair_sway, light_dir=ld,
+                    head_bob=pump, hair_sway=r.hair_sway, light_dir=char_ld,
                     point_lights=r_lights, goggles=True, t=self.t, seated=(not is_standing), lod=char_lod,
                 )
             elif r.key == "neon":
                 draw_neon_3d(
                     fb, cam, rider_pos, yaw=r.yaw, pitch=body_pitch, roll=body_roll,
                     scale=sc_r, outfit="racer", expr=expr, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=pump, hair_sway=r.hair_sway, light_dir=ld,
+                    head_bob=pump, hair_sway=r.hair_sway, light_dir=char_ld,
                     point_lights=r_lights, goggles=True, t=self.t, seated=(not is_standing), lod=char_lod,
                 )
             elif r.key == "kimi":
                 draw_kimi_3d(
                     fb, cam, rider_pos, yaw=r.yaw, pitch=body_pitch, roll=body_roll,
                     scale=sc_r, outfit="racer", expr=expr, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=pump, hair_sway=r.hair_sway, light_dir=ld,
+                    head_bob=pump, hair_sway=r.hair_sway, light_dir=char_ld,
                     point_lights=r_lights, t=self.t, seated=(not is_standing), lod=char_lod,
                 )
             else:
                 draw_dipsy_3d(
                     fb, cam, rider_pos, yaw=r.yaw, pitch=body_pitch, roll=body_roll,
                     scale=sc_r, outfit="racer", expr=expr, arm_l=arm_l, arm_r=arm_r,
-                    head_bob=pump, hair_sway=r.hair_sway, light_dir=ld,
+                    head_bob=pump, hair_sway=r.hair_sway, light_dir=char_ld,
                     point_lights=r_lights, t=self.t, seated=(not is_standing), lod=char_lod,
                 )
 
