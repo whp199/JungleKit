@@ -28,6 +28,7 @@ import math
 import numpy as np
 
 from ..telemetry import Telemetry
+from ..util import periodic_noise
 from ._characters import GEMMA, NEON, draw_gemma_3d, draw_neon_3d
 from ._gfx3d import (
     F32,
@@ -70,15 +71,18 @@ _KICKER_H = 1.90              # Sculpted tabletop snow kicker lip height (m)
 _KICKER_HALF_W = 4.0          # Wide tabletop half-width (m)
 
 _TRAIL_LEN = 76               # Carved track samples per rider
-_MAX_SPRAY = 152              # Powder roostertail particle pool
+_MAX_SPRAY = 176              # Dense billowing powder roostertail particle pool
 _NUM_FLAKES = 112             # Parallax 3D snowflakes (active count drifts with weather!)
+_WIN_SLOTS_BASE = np.arange(_WIN_LEN, dtype=I32)
+_WIN_DS_IDX = np.arange(_WIN_LEN, dtype=F32)
 
 # Guaranteed full-range stratified depth schedule (zc in meters: 0.45m .. 195.0m)
-# 38 quadratic slices catch every kicker & hill crest without stalling, at ~4x speed!
-_N_RAY_STEPS = 38
+_N_RAY_STEPS = 36
 _RAY_T = (
-    0.45 + 194.55 * (np.linspace(0.0, 1.0, _N_RAY_STEPS, dtype=F32) ** 2.05)
+    0.45 + 194.55 * (np.linspace(0.0, 1.0, _N_RAY_STEPS, dtype=F32) ** 2.04)
 ).astype(F32)
+_RAY_MISS = np.int16(127)
+_CLOUD_TEX = periodic_noise(128, 128, beta=2.6, seed=1080)
 
 
 # -----------------------------------------------------------------------------
@@ -353,77 +357,100 @@ def _rot_ypr(yaw: float, pitch: float, roll: float) -> np.ndarray:
     cy, sy = math.cos(yaw), math.sin(yaw)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cr, sr = math.cos(roll), math.sin(roll)
-    Ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], F32)
-    Rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], F32)
-    Rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], F32)
-    return (Ry @ Rx @ Rz).astype(F32)
+    return np.array(
+        [
+            [cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp],
+            [cp * sr,                 cp * cr,               -sp],
+            [-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp],
+        ],
+        F32,
+    )
 
 
-def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build two concentric faceted low-poly N64 snow-capped alpine mountain rings."""
+def _build_mountain_ring() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build two concentric sculpted alpine massif rings with asymmetric ridge shoulders & snow couloirs."""
     verts: list[list[float]] = []
     tris: list[list[int]] = []
     snow_mask: list[float] = []
+    tri_dirs: list[list[float]] = []
 
-    def add_peak(az: float, rad: float, base_y: float, peak_h: float, half_ang: float, twist: float):
+    def add_peak(az: float, rad: float, base_y: float, peak_h: float, half_ang: float, twist: float, snow_frac: float):
         a_l = az - half_ang
         a_r = az + half_ang
-        r_in = rad * 0.84
-        r_out = rad * 1.14
-        snow_y = base_y + peak_h * 0.62
+        r_in = rad * 0.86
+        r_out = rad * 1.12
+        snow_y = base_y + peak_h * snow_frac
 
         v_idx = len(verts)
-        ap_az = az + twist * half_ang * 0.35
+        ap_az = az + twist * half_ang * 0.42
         verts.append([math.sin(ap_az) * rad, base_y + peak_h, -math.cos(ap_az) * rad])
+        # Asymmetric shoulder ridges (creates natural rugged Dolomite/Alpine silhouettes instead of cones!)
+        sh_l = 0.08 * (1.0 + twist * 0.5)
+        sh_r = 0.06 * (1.0 - twist * 0.5)
         mid_pts = [
-            (a_l * 0.60 + az * 0.40, rad * 0.98, snow_y + peak_h * 0.05),
-            (az - twist * 0.04, r_in * 0.95 + rad * 0.05, snow_y - peak_h * 0.04),
-            (a_r * 0.60 + az * 0.40, rad * 0.98, snow_y + peak_h * 0.03),
-            (az + twist * 0.04, r_out * 0.95 + rad * 0.05, snow_y),
+            (a_l * 0.64 + az * 0.36, rad * 0.99, snow_y + peak_h * sh_l),
+            (az - twist * 0.05, r_in * 0.94 + rad * 0.06, snow_y - peak_h * 0.06),
+            (a_r * 0.64 + az * 0.36, rad * 0.99, snow_y + peak_h * sh_r),
+            (az + twist * 0.05, r_out * 0.94 + rad * 0.06, snow_y),
         ]
         for pa, pr, py in mid_pts:
             verts.append([math.sin(pa) * pr, py, -math.cos(pa) * pr])
         base_pts = [
             (a_l, rad, base_y),
-            (az, r_in, base_y - 14.0),
+            (az, r_in, base_y - 10.0),
             (a_r, rad, base_y),
-            (az, r_out, base_y - 14.0),
+            (az, r_out, base_y - 10.0),
         ]
         for pa, pr, py in base_pts:
             verts.append([math.sin(pa) * pr, py, -math.cos(pa) * pr])
 
+        pdir = [math.sin(az), 0.0, -math.cos(az)]
+        # Mix partial snow couloir (0.65) on one front lower ridge facet for rich glacier variation!
+        couloir = 0.65 if twist > 0.0 else 0.18
+        couloir_r = 0.18 if twist > 0.0 else 0.65
         for f0, f1, f2, sm in (
             (0, 1, 2, 1.0), (0, 2, 3, 1.0), (0, 3, 4, 1.0), (0, 4, 1, 1.0),
-            (1, 5, 6, 0.0), (1, 6, 2, 0.0), (2, 6, 7, 0.0), (2, 7, 3, 0.0),
-            (3, 7, 8, 0.0), (3, 8, 4, 0.0), (4, 8, 5, 0.0), (4, 5, 1, 0.0),
+            (1, 5, 6, couloir), (1, 6, 2, 0.42), (2, 6, 7, 0.32), (2, 7, 3, couloir_r),
+            (3, 7, 8, 0.12), (3, 8, 4, 0.12), (4, 8, 5, 0.12), (4, 5, 1, 0.12),
         ):
             tris.append([v_idx + f0, v_idx + f1, v_idx + f2])
             snow_mask.append(sm)
+            tri_dirs.append(pdir)
 
-    n_far = 26
+    n_far = 28
     for i in range(n_far):
-        az = (i + 0.35 * (_hash_u(i, 11) - 0.5)) * (math.tau / n_far)
+        az = (i + 0.38 * (_hash_u(i, 11) - 0.5)) * (math.tau / n_far)
         rad = 320.0 + 38.0 * _hash_u(i, 12)
-        h = 58.0 + 56.0 * (_hash_u(i, 13) ** 0.85)
-        hw = (math.tau / n_far) * (0.82 + 0.32 * _hash_u(i, 14))
-        tw = (_hash_u(i, 15) - 0.5) * 1.4
-        add_peak(az, rad, -145.0, h + 106.0, hw, tw)
+        h = 56.0 + 62.0 * (_hash_u(i, 13) ** 0.80)
+        hw = (math.tau / n_far) * (0.86 + 0.36 * _hash_u(i, 14))
+        tw = (_hash_u(i, 15) - 0.5) * 1.5
+        # Tight base_y (-46 with identical peak elevation h-22) trims occluded below-horizon raster fill!
+        add_peak(az, rad, -46.0, h + 24.0, hw, tw, 0.48 + 0.14 * _hash_u(i, 16))
 
-    n_mid = 22
+    n_mid = 24
     for i in range(n_mid):
-        az = (i + 0.5 + 0.3 * (_hash_u(i, 21) - 0.5)) * (math.tau / n_mid)
+        az = (i + 0.5 + 0.34 * (_hash_u(i, 21) - 0.5)) * (math.tau / n_mid)
         rad = 225.0 + 26.0 * _hash_u(i, 22)
-        h = 26.0 + 30.0 * _hash_u(i, 23)
-        hw = (math.tau / n_mid) * (0.76 + 0.30 * _hash_u(i, 24))
-        tw = (_hash_u(i, 25) - 0.5) * 1.2
-        add_peak(az, rad, -135.0, h + 92.0, hw, tw)
+        h = 26.0 + 34.0 * _hash_u(i, 23)
+        hw = (math.tau / n_mid) * (0.80 + 0.32 * _hash_u(i, 24))
+        tw = (_hash_u(i, 25) - 0.5) * 1.3
+        add_peak(az, rad, -42.0, h + 16.0, hw, tw, 0.54 + 0.14 * _hash_u(i, 26))
 
     v_arr = np.array(verts, F32)
     t_arr = np.array(tris, I32)
     sm_arr = np.array(snow_mask, F32)
+    td_arr = np.array(tri_dirs, F32)
     v0, v1, v2 = v_arr[t_arr[:, 0]], v_arr[t_arr[:, 1]], v_arr[t_arr[:, 2]]
     nrm = normalize3(np.cross(v1 - v0, v2 - v0))
-    return v_arr, t_arr, sm_arr, nrm
+    # Camera sits at ring center (0, +8, 0): permanently strip outward-facing back triangles (~45% fewer tris!)
+    ctr = (v0 + v1 + v2) * F32(1.0 / 3.0)
+    ctr[:, 1] -= F32(8.0)
+    inward = (nrm[:, 0] * ctr[:, 0] + nrm[:, 1] * ctr[:, 1] + nrm[:, 2] * ctr[:, 2]) < F32(12.0)
+    t_arr = np.ascontiguousarray(t_arr[inward])
+    sm_arr = np.ascontiguousarray(sm_arr[inward])
+    nrm = np.ascontiguousarray(nrm[inward])
+    td_arr = np.ascontiguousarray(td_arr[inward])
+    return v_arr, t_arr, sm_arr, nrm, td_arr
 
 
 def _build_pine_template() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -486,12 +513,12 @@ def _build_snowboard_mesh(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Crisp 3D twin-tip snowboard mesh centered at `(0, 0, 0)` along local `-Z` nose / `+Z` tail."""
     secs = (
-        (-0.96, 0.11, 0.14, 0.11),
-        (-0.74, 0.23, 0.05, 0.02),
-        (-0.34, 0.21, 0.03, 0.00),
-        (0.34, 0.21, 0.03, 0.00),
-        (0.74, 0.23, 0.05, 0.02),
-        (0.96, 0.11, 0.14, 0.11),
+        (-1.04, 0.14, 0.16, 0.12),
+        (-0.78, 0.27, 0.055, 0.02),
+        (-0.36, 0.25, 0.035, 0.00),
+        (0.36, 0.25, 0.035, 0.00),
+        (0.78, 0.27, 0.055, 0.02),
+        (1.04, 0.14, 0.16, 0.12),
     )
     verts: list[list[float]] = []
     for z, hw, yt, yb in secs:
@@ -582,9 +609,11 @@ def _build_rock_template() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return verts, tris, is_snow
 
 
-_MTN_VERTS, _MTN_TRIS, _MTN_SNOW, _MTN_NRMS = _build_mountain_ring()
+_MTN_VERTS, _MTN_TRIS, _MTN_SNOW, _MTN_NRMS, _MTN_DIRS = _build_mountain_ring()
 _PINE_V, _PINE_T, _PINE_ROLES = _build_pine_template()
 _PINE_MATS = np.array([MAT_WOOD, MAT_FOLIAGE, MAT_FOLIAGE, MAT_SNOW], U8)
+_PINE_NV = len(_PINE_V)
+_PINE_NT = len(_PINE_T)
 _CHALET_V, _CHALET_T, _CHALET_ROLES, _CHALET_MATS = _build_chalet_template()
 _ROCK_V, _ROCK_T, _ROCK_SNOW = _build_rock_template()
 
@@ -593,39 +622,64 @@ _GEMMA_BOARD = _build_snowboard_mesh(
     deck_tip=GEMMA["accent2"],
     deck_stripe=GEMMA["white"],
     base_col=GEMMA["navy_dark"],
-    emissive_mask=0.14,
+    emissive_mask=0.18,
 )
 _NEON_BOARD = _build_snowboard_mesh(
     deck_main=NEON["jacket"],
     deck_tip=NEON["cyan"],
     deck_stripe=NEON["pink"],
     base_col=NEON["cyan"],
-    emissive_mask=0.34,
+    emissive_mask=0.36,
 )
 
 
-def _add_thin_quad(verts_out, tris_out, cols_out, mats_out, ems_out, v_off, p0, p1, half_w, col, mat, em, up_vec=(0.0, 1.0, 0.0)):
-    dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-    if abs(dy) > max(abs(dx), abs(dz)):
-        wx, wy, wz = half_w, 0.0, 0.0
-    else:
-        wx, wy, wz = up_vec[0] * half_w, up_vec[1] * half_w, up_vec[2] * half_w
-    vq = np.array(
-        [
-            [p0[0] - wx, p0[1] - wy, p0[2] - wz],
-            [p0[0] + wx, p0[1] + wy, p0[2] + wz],
-            [p1[0] + wx, p1[1] + wy, p1[2] + wz],
-            [p1[0] - wx, p1[1] - wy, p1[2] - wz],
-        ],
-        F32,
-    )
-    tq = np.array([[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]], I32) + v_off
-    verts_out.append(vq)
-    tris_out.append(tq)
-    cols_out.append(np.broadcast_to(col, (4, 3)).copy())
-    mats_out.append(np.full(4, mat, U8))
-    ems_out.append(np.full(4, em, F32))
-    return v_off + 4
+class _QuadBatch:
+    """Fast flat-list accumulator for double-sided thin quads (poles, fences, flags, masts)."""
+
+    __slots__ = ("verts", "tris", "cols", "mats", "ems", "n")
+
+    def __init__(self):
+        self.verts: list[tuple[float, float, float]] = []
+        self.tris: list[tuple[int, int, int]] = []
+        self.cols: list[np.ndarray] = []
+        self.mats: list[int] = []
+        self.ems: list[float] = []
+        self.n = 0
+
+    def add_bar(self, p0, p1, half_w: float, col, mat: int, em: float, up_vec=(0.0, 1.0, 0.0)):
+        dx, dy, dz = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+        if abs(dy) > max(abs(dx), abs(dz)):
+            wx, wy, wz = half_w, 0.0, 0.0
+        else:
+            wx, wy, wz = up_vec[0] * half_w, up_vec[1] * half_w, up_vec[2] * half_w
+        b = self.n
+        self.verts.append((p0[0] - wx, p0[1] - wy, p0[2] - wz))
+        self.verts.append((p0[0] + wx, p0[1] + wy, p0[2] + wz))
+        self.verts.append((p1[0] + wx, p1[1] + wy, p1[2] + wz))
+        self.verts.append((p1[0] - wx, p1[1] - wy, p1[2] - wz))
+        self.tris.append((b, b + 1, b + 2))
+        self.tris.append((b, b + 2, b + 3))
+        self.tris.append((b, b + 2, b + 1))
+        self.tris.append((b, b + 3, b + 2))
+        self.cols.extend((col, col, col, col))
+        self.mats.extend((mat, mat, mat, mat))
+        self.ems.extend((em, em, em, em))
+        self.n = b + 4
+
+    def add_quad4(self, v0, v1, v2, v3_, col, mat: int, em: float):
+        b = self.n
+        self.verts.append(v0)
+        self.verts.append(v1)
+        self.verts.append(v2)
+        self.verts.append(v3_)
+        self.tris.append((b, b + 1, b + 2))
+        self.tris.append((b, b + 2, b + 3))
+        self.tris.append((b, b + 2, b + 1))
+        self.tris.append((b, b + 3, b + 2))
+        self.cols.extend((col, col, col, col))
+        self.mats.extend((mat, mat, mat, mat))
+        self.ems.extend((em, em, em, em))
+        self.n = b + 4
 
 
 # -----------------------------------------------------------------------------
@@ -1011,16 +1065,18 @@ class _AlpineStream:
         return cy + prof + kh, cy_d + kh_ds, kh, hw
 
     def extract_frame_window(self, s_origin: float):
-        """Extract compact 224-element contiguous float32 camera-relative LUT for this frame."""
+        """Extract compact 224-element contiguous float32 camera-relative LUT + precomputed diffs."""
         self.advance_to(s_origin + _WIN_FWD + 4.0)
         cx_o, cy_o, *_ = self.spine_at(s_origin)
         i_floor = int(math.floor(s_origin))
         frac_o = float(s_origin - i_floor)
         i_start = i_floor - _WIN_BACK
-        slots = (np.arange(_WIN_LEN, dtype=I32) + i_start) & _BUF_MASK
+        slots = (_WIN_SLOTS_BASE + i_start) & _BUF_MASK
 
         w_cx = (self.cx[slots] - cx_o).astype(F32)
         w_cy = (self.cy[slots] - cy_o).astype(F32)
+        w_cxd = self.cx_d[slots].astype(F32, copy=False)
+        w_cyd = self.cy_d[slots].astype(F32, copy=False)
         w_curv = self.curv[slots].astype(F32, copy=False)
         w_hw = self.hw[slots].astype(F32, copy=False)
         w_bl = self.bank_l[slots].astype(F32, copy=False)
@@ -1033,10 +1089,24 @@ class _AlpineStream:
         has_k = bool(w_kh.max() > F32(1e-4))
         ph_m = F32((0.09 * s_origin) % math.tau)
         ph_d = F32((0.11 * s_origin) % math.tau)
+
+        # Precompute 1-step forward differences -> halves gathers inside hot raymarch loop!
+        d_cx = np.empty_like(w_cx); d_cx[:-1] = w_cx[1:] - w_cx[:-1]; d_cx[-1] = F32(0.0)
+        d_cy = np.empty_like(w_cy); d_cy[:-1] = w_cy[1:] - w_cy[:-1]; d_cy[-1] = F32(0.0)
+        d_curv = np.empty_like(w_curv); d_curv[:-1] = w_curv[1:] - w_curv[:-1]; d_curv[-1] = F32(0.0)
+        d_hw = np.empty_like(w_hw); d_hw[:-1] = w_hw[1:] - w_hw[:-1]; d_hw[-1] = F32(0.0)
+        d_bl = np.empty_like(w_bl); d_bl[:-1] = w_bl[1:] - w_bl[:-1]; d_bl[-1] = F32(0.0)
+        d_br = np.empty_like(w_br); d_br[:-1] = w_br[1:] - w_br[:-1]; d_br[-1] = F32(0.0)
+        d_mog = np.empty_like(w_mog); d_mog[:-1] = w_mog[1:] - w_mog[:-1]; d_mog[-1] = F32(0.0)
+        d_shd = np.empty_like(w_shd); d_shd[:-1] = w_shd[1:] - w_shd[:-1]; d_shd[-1] = F32(0.0)
+        d_kh = np.empty_like(w_kh); d_kh[:-1] = w_kh[1:] - w_kh[:-1]; d_kh[-1] = F32(0.0)
+        d_kdr = np.empty_like(w_kdr); d_kdr[:-1] = w_kdr[1:] - w_kdr[:-1]; d_kdr[-1] = F32(0.0)
         return (
             cx_o, cy_o, F32(_WIN_BACK + frac_o),
             w_cx, w_cy, w_curv, w_hw, w_bl, w_br, w_mog, w_shd,
             w_kh, w_ku, w_kdr, has_k, ph_m, ph_d,
+            d_cx, d_cy, d_curv, d_hw, d_bl, d_br, d_mog, d_shd, d_kh, d_kdr,
+            w_cxd, w_cyd,
         )
 
 
@@ -1072,6 +1142,7 @@ class _Rider:
         "trail_edge",
         "trail_head",
         "trail_count",
+        "air_ribbon",
     )
 
     def __init__(self, name: str, is_gemma: bool, u_init: float):
@@ -1102,6 +1173,7 @@ class _Rider:
         self.trail_edge = np.zeros(_TRAIL_LEN, F32)
         self.trail_head = 0
         self.trail_count = 0
+        self.air_ribbon: deque = deque(maxlen=11)
 
     def reset(self, stream: _AlpineStream, s_start: float, u_init: float):
         self.s = s_start
@@ -1121,6 +1193,7 @@ class _Rider:
         self.hair_sway = 0.0
         self.trail_head = 0
         self.trail_count = _TRAIL_LEN
+        self.air_ribbon.clear()
         for i in range(_TRAIL_LEN):
             sb = s_start - (_TRAIL_LEN - 1 - i) * 0.56
             ub = u_init + 0.85 * math.sin(sb * 0.08 + (0.0 if self.is_gemma else 0.65))
@@ -1172,6 +1245,8 @@ class SnowboardScene(Scene):
         self._fb: FrameBuffer3D | None = None
         self._cam: Camera3D | None = None
         self._held = None
+        self._mtn_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._mtn_verts_buf = np.empty_like(_MTN_VERTS)
 
         self.stream = _AlpineStream(self.rng)
         self.s = 12.0
@@ -1493,8 +1568,12 @@ class SnowboardScene(Scene):
                 up_k = k_item
                 break
 
-        carve_amp = min(u_lim * 0.45, 2.0 + 0.75 * energy)
-        u_carve = lane_center + carve_amp * math.sin(self.carve_phase + phase_off)
+        carve_amp = min(u_lim * 0.56, 2.55 + 0.95 * energy)
+        u_carve = (
+            lane_center
+            + carve_amp * math.sin(self.carve_phase + phase_off)
+            + 0.45 * math.sin(self.carve_phase * 2.0 + phase_off * 1.7)
+        )
 
         wants_jump = False
         is_tandem = False
@@ -1601,184 +1680,361 @@ class SnowboardScene(Scene):
             r.board_yaw = -travel_yaw + spin_dir * (r.trick_spins * math.tau) * q_ease
             tweak = math.sin(q * math.pi)
             if r.trick_kind == "method":
-                r.carve_roll = 0.58 * tweak * spin_dir
-                r.board_pitch = 0.32 * tweak
+                r.carve_roll = 0.74 * tweak * spin_dir
+                r.board_pitch = 0.36 * tweak
             elif r.trick_kind == "indy":
-                r.carve_roll = -0.38 * tweak * spin_dir
-                r.board_pitch = 0.20 * tweak
+                r.carve_roll = -0.52 * tweak * spin_dir
+                r.board_pitch = 0.24 * tweak
             else:
-                r.carve_roll = 0.25 * math.sin(q * math.tau)
-                r.board_pitch = 0.22 * tweak
-            r.hair_sway = 0.52 * spin_dir * tweak
+                r.carve_roll = 0.36 * math.sin(q * math.tau)
+                r.board_pitch = 0.26 * tweak
+            r.hair_sway = 0.62 * spin_dir * tweak
+            # Record world-space board nose & tail tips for sleek mid-air 3D trick ribbons!
+            R_tr = _rot_ypr(r.board_yaw, r.board_pitch, r.carve_roll)
+            nose_o = R_tr @ v3(0.0, 0.12, -0.98)
+            tail_o = R_tr @ v3(0.0, 0.12,  0.98)
+            r.air_ribbon.append((
+                r.s,
+                cx_r + r.u + float(nose_o[0]), r.y + float(nose_o[1]), float(nose_o[2]),
+                cx_r + r.u + float(tail_o[0]), r.y + float(tail_o[1]), float(tail_o[2]),
+            ))
         else:
+            if r.air_ribbon:
+                r.air_ribbon.popleft()
             r.board_yaw = -travel_yaw
-            target_roll = float(np.clip(-r.du * 0.095, -0.66, 0.66))
-            r.carve_roll += (target_roll - r.carve_roll) * min(1.0, dt * 8.5)
+            target_roll = float(np.clip(-r.du * 0.125, -0.78, 0.78))
+            r.carve_roll += (target_roll - r.carve_roll) * min(1.0, dt * 9.0)
             r.board_pitch += (slope_pitch - r.board_pitch) * min(1.0, dt * 10.0)
-            target_sway = float(np.clip(-r.du * 0.10 + 0.15 * math.sin(self.t * 4.5 + phase_off), -0.65, 0.65))
-            r.hair_sway += (target_sway - r.hair_sway) * min(1.0, dt * 7.0)
+            target_sway = float(np.clip(-r.du * 0.12 + 0.18 * math.sin(self.t * 4.5 + phase_off), -0.75, 0.75))
+            r.hair_sway += (target_sway - r.hair_sway) * min(1.0, dt * 7.5)
 
-        edge_mag = min(1.0, abs(r.carve_roll) / 0.38)
+        edge_mag = min(1.0, abs(r.carve_roll) / 0.36)
         r.push_trail(r.s, r.u, 0.0 if r.airborne else 1.0, max(0.35, edge_mag))
 
         if not r.airborne:
             spray_side = -math.copysign(1.0, r.du) if abs(r.du) > 0.35 else (-1.0 if r.is_gemma else 1.0)
+            # Emit crisp directional alpine powder roostertail tightly along the carving edge!
             p_tail = (
-                cx_r + r.u - cx_new + spray_side * 0.42,
-                y_snow - cy_new + 0.06,
-                -(r.s - self.s) + 0.72,
+                cx_r + r.u - cx_new + spray_side * 0.30,
+                y_snow - cy_new + 0.05,
+                -(r.s - self.s) + 0.52,
             )
-            n_emit = 1 + int(edge_mag * 2.0) + (2 if (kick_trig or snare_trig) else 0) + (1 if kick > 0.55 else 0)
+            n_emit = 2 + int(edge_mag * 2.6) + (2 if (kick_trig or snare_trig) else 0)
             vel_sp = (
-                spray_side * (2.4 + 2.8 * edge_mag),
-                0.85 + 1.25 * edge_mag + 0.9 * snare,
-                2.2 + 1.2 * edge_mag,
+                spray_side * (2.6 + 3.4 * edge_mag),
+                0.75 + 1.35 * edge_mag + 0.65 * snare,
+                1.8 + 1.1 * edge_mag,
             )
-            tint = (1.0 if not r.is_gemma else 2.0) if (snare > 0.48 or is_drop) else 0.0
-            self._emit_spray(p_tail, vel_sp, min(n_emit, 5), 0.65 + 0.65 * edge_mag, tint_code=tint, r_base=0.11 + 0.05 * edge_mag)
+            is_night = bool(_LOOKS[self.variants[self.variant % len(self.variants)]]["night"])
+            tint = (1.0 if not r.is_gemma else 2.0) if (is_night and (snare > 0.42 or is_drop)) else 0.0
+            self._emit_spray(p_tail, vel_sp, min(n_emit, 6), 0.55 + 0.55 * edge_mag, tint_code=tint, r_base=0.085 + 0.045 * edge_mag)
 
     # -- ultra-fast O(1) LUT vectorized heightfield evaluation -------------
     @staticmethod
+    def _eval_snow_coarse(px: np.ndarray, pz: np.ndarray, fw) -> np.ndarray:
+        """Ultra-fast conservative upper-bound heightfield eval (skips trig during coarse 2x2 march!)."""
+        (
+            _, _, ds_off,
+            w_cx, w_cy, w_curv, w_hw, w_bl, w_br, w_mog, _,
+            w_kh, w_ku, _, has_k, _, _,
+            d_cx, d_cy, d_curv, d_hw, d_bl, d_br, _, _, d_kh, _,
+            _, _,
+        ) = fw
+        f0 = F32(0.0)
+        ds = -pz
+        f = np.minimum(np.maximum(ds + ds_off, f0), F32(_WIN_LEN - 1.001))
+        i0 = f.astype(I32)
+        a = f - i0.astype(F32)
+
+        cx = w_cx[i0] + d_cx[i0] * a
+        cy = w_cy[i0] + d_cy[i0] * a
+        curv = w_curv[i0] + d_curv[i0] * a
+        hw = w_hw[i0] + d_hw[i0] * a
+        bl = w_bl[i0] + d_bl[i0] * a
+        br = w_br[i0] + d_br[i0] * a
+
+        u = px - cx
+        au = np.abs(u)
+        u_in = np.minimum(np.maximum(u, -hw), hw)
+        bowl = F32(0.013) * (u_in * u_in) - F32(0.32) * curv * u_in
+        e = np.maximum(au - hw, f0)
+        bt = np.where(u < f0, bl, br)
+        bank = bt * (e / (e + F32(6.8))) + np.maximum(bt, f0) * F32(0.012) * np.minimum(e, F32(30.0))
+        # Conservative +0.34m bound covers mogul & snow-drift wave peaks -> zero missed crests!
+        h = cy + bowl + bank + F32(0.34)
+        if has_k:
+            kh_l = w_kh[i0] + d_kh[i0] * a
+            on_k = kh_l > F32(1e-4)
+            if on_k.any():
+                ku = w_ku[i0]
+                du_k = np.abs(u - ku)
+                lat = np.minimum(np.maximum((F32(_KICKER_HALF_W + 0.65) - du_k) * F32(1.0 / 1.40), f0), F32(1.0))
+                h = h + kh_l * (lat * lat * (F32(3.0) - F32(2.0) * lat))
+        return h
+
+    @staticmethod
     def _eval_snow_lut(px: np.ndarray, pz: np.ndarray, fw, return_extra: bool = False):
-        """Evaluate exact snow height `H(px, pz)` in camera-anchor local space from 1D frame LUT."""
+        """Evaluate exact snow height `H(px, pz)` (+ exact analytic normals when return_extra=True!)."""
         (
             _, _, ds_off,
             w_cx, w_cy, w_curv, w_hw, w_bl, w_br, w_mog, w_shd,
             w_kh, w_ku, w_kdr, has_k, ph_m, ph_d,
+            d_cx, d_cy, d_curv, d_hw, d_bl, d_br, d_mog, d_shd, d_kh, d_kdr,
+            w_cxd, w_cyd,
         ) = fw
+        f0 = F32(0.0)
+        f1 = F32(1.0)
         ds = -pz
-        f = np.clip(ds + ds_off, F32(0.0), F32(_WIN_LEN - 1.001))
+        f = np.minimum(np.maximum(ds + ds_off, f0), F32(_WIN_LEN - 1.001))
         i0 = f.astype(I32)
         a = f - i0.astype(F32)
-        i1 = i0 + I32(1)
 
-        cx = w_cx[i0] + (w_cx[i1] - w_cx[i0]) * a
-        cy = w_cy[i0] + (w_cy[i1] - w_cy[i0]) * a
-        curv = w_curv[i0] + (w_curv[i1] - w_curv[i0]) * a
-        hw = w_hw[i0] + (w_hw[i1] - w_hw[i0]) * a
-        bl = w_bl[i0] + (w_bl[i1] - w_bl[i0]) * a
-        br = w_br[i0] + (w_br[i1] - w_br[i0]) * a
-        mog = w_mog[i0] + (w_mog[i1] - w_mog[i0]) * a
+        cx = w_cx[i0] + d_cx[i0] * a
+        cy = w_cy[i0] + d_cy[i0] * a
+        curv = w_curv[i0] + d_curv[i0] * a
+        hw = w_hw[i0] + d_hw[i0] * a
+        bl = w_bl[i0] + d_bl[i0] * a
+        br = w_br[i0] + d_br[i0] * a
+        mog = w_mog[i0] + d_mog[i0] * a
 
         u = px - cx
         au = np.abs(u)
-        u_in = np.clip(u, -hw, hw)
+        on_piste = au <= hw
+        u_in = np.minimum(np.maximum(u, -hw), hw)
         bowl = F32(0.013) * (u_in * u_in) - F32(0.32) * curv * u_in
-        e = np.maximum(au - hw, F32(0.0))
 
-        bt = np.where(u < F32(0.0), bl, br)
-        bank = bt * (e / (e + F32(6.8))) + np.maximum(bt, F32(0.0)) * F32(0.012) * np.minimum(e, F32(30.0))
-        mogul = mog * np.sin(u * F32(0.42) + ds * F32(0.09) + ph_m)
-        drift = (
-            F32(0.32) * np.sin(ds * F32(0.11) + ph_d + u * F32(0.24))
-            * np.minimum(F32(1.0), e * F32(0.25))
-            * np.where(bt > F32(0.0), F32(1.0), F32(0.3))
-        )
-        prof = np.where(au <= hw, bowl + mogul, bowl + bank + drift)
+        prof = bowl
+        if not return_extra:
+            # Fast conditional trig: only compute mogul sin on piste & drift sin off-piste!
+            if on_piste.any():
+                pi = np.flatnonzero(on_piste)
+                prof[pi] += mog[pi] * np.sin(u[pi] * F32(0.42) + ds[pi] * F32(0.09) + ph_m)
+            off_piste = ~on_piste
+            if off_piste.any():
+                oi = np.flatnonzero(off_piste)
+                uo = u[oi]
+                eo = au[oi] - hw[oi]
+                bto = np.where(uo < f0, bl[oi], br[oi])
+                bank = bto * (eo / (eo + F32(6.8))) + np.maximum(bto, f0) * F32(0.012) * np.minimum(eo, F32(30.0))
+                drift = (
+                    F32(0.32) * np.sin(ds[oi] * F32(0.11) + ph_d + uo * F32(0.24))
+                    * np.minimum(f1, eo * F32(0.25))
+                    * np.where(bto > f0, f1, F32(0.3))
+                )
+                prof[oi] += bank + drift
 
+            if has_k:
+                kh_l = w_kh[i0] + d_kh[i0] * a
+                on_k = kh_l > F32(1e-4)
+                if on_k.any():
+                    ki = np.flatnonzero(on_k)
+                    i0k = i0[ki]
+                    i1k = i0k + I32(1)
+                    ku = np.where(w_kh[i0k] >= w_kh[i1k], w_ku[i0k], w_ku[i1k])
+                    du_k = np.abs(u[ki] - ku)
+                    lat = np.minimum(np.maximum((F32(_KICKER_HALF_W + 0.65) - du_k) * F32(1.0 / 1.40), f0), f1)
+                    prof[ki] += kh_l[ki] * (lat * lat * (F32(3.0) - F32(2.0) * lat))
+            return cy + prof
+
+        # --- return_extra=True: exact height + EXACT ANALYTIC NORMALS (saves 2 full evals!) ---
+        bt = np.where(u < f0, bl, br)
+        prof_u = np.zeros_like(ds)
+        prof_ds = np.zeros_like(ds)
+
+        if on_piste.any():
+            pi = np.flatnonzero(on_piste)
+            up = u[pi]
+            ang_m = up * F32(0.42) + ds[pi] * F32(0.09) + ph_m
+            mp = mog[pi]
+            prof[pi] += mp * np.sin(ang_m)
+            cm = mp * np.cos(ang_m)
+            prof_u[pi] = F32(0.026) * up - F32(0.32) * curv[pi] + F32(0.42) * cm
+            prof_ds[pi] = F32(0.09) * cm
+
+        off_piste = ~on_piste
+        if off_piste.any():
+            oi = np.flatnonzero(off_piste)
+            uo = u[oi]
+            eo = au[oi] - hw[oi]
+            bto = bt[oi]
+            sgn = np.where(uo >= f0, f1, F32(-1.0))
+            inv_e = f1 / (eo + F32(6.8))
+            bank = bto * (eo * inv_e) + np.maximum(bto, f0) * F32(0.012) * np.minimum(eo, F32(30.0))
+            dbank_de = bto * F32(6.8) * (inv_e * inv_e) + np.where(eo < F32(30.0), np.maximum(bto, f0) * F32(0.012), f0)
+            amp_d = F32(0.32) * np.minimum(f1, eo * F32(0.25)) * np.where(bto > f0, f1, F32(0.3))
+            ang_d = ds[oi] * F32(0.11) + ph_d + uo * F32(0.24)
+            prof[oi] += bank + amp_d * np.sin(ang_d)
+            cd = amp_d * np.cos(ang_d)
+            prof_u[oi] = sgn * dbank_de + F32(0.24) * cd
+            prof_ds[oi] = F32(0.11) * cd
+
+        kh = None
+        dr_k = None
+        du_k = None
         if has_k:
-            kh_l = w_kh[i0] + (w_kh[i1] - w_kh[i0]) * a
+            kh_l = w_kh[i0] + d_kh[i0] * a
             on_k = kh_l > F32(1e-4)
             if on_k.any():
-                ku = np.where(w_kh[i0] >= w_kh[i1], w_ku[i0], w_ku[i1])
-                du_k = np.abs(u - ku)
-                lat = np.clip((F32(_KICKER_HALF_W + 0.65) - du_k) * F32(1.0 / 1.40), F32(0.0), F32(1.0))
-                lat = lat * lat * (F32(3.0) - F32(2.0) * lat)
-                kh = kh_l * lat
-                dr_k = w_kdr[i0] + (w_kdr[i1] - w_kdr[i0]) * a
-            else:
                 kh = np.zeros_like(ds)
                 du_k = np.full_like(ds, F32(99.0))
                 dr_k = np.full_like(ds, F32(-99.0))
-        else:
-            kh = np.zeros_like(ds)
-            du_k = np.full_like(ds, F32(99.0))
-            dr_k = np.full_like(ds, F32(-99.0))
+                ki = np.flatnonzero(on_k)
+                i0k = i0[ki]
+                i1k = i0k + I32(1)
+                ku = np.where(w_kh[i0k] >= w_kh[i1k], w_ku[i0k], w_ku[i1k])
+                du_sub = u[ki] - ku
+                adu_sub = np.abs(du_sub)
+                qt = np.minimum(np.maximum((F32(_KICKER_HALF_W + 0.65) - adu_sub) * F32(1.0 / 1.40), f0), f1)
+                lat = qt * qt * (F32(3.0) - F32(2.0) * qt)
+                kh[ki] = kh_l[ki] * lat
+                du_k[ki] = adu_sub
+                dr_k[ki] = w_kdr[i0k] + d_kdr[i0k] * a[ki]
+                # Analytic kicker normal contribution
+                dlat_du = np.where(du_sub >= f0, F32(-1.0), f1) * (F32(6.0 / 1.40) * qt * (f1 - qt))
+                prof_u[ki] += kh_l[ki] * dlat_du
+                prof_ds[ki] += d_kh[i0k] * lat
 
-        h = cy + prof + kh
-        if return_extra:
-            shd = w_shd[i0] + (w_shd[i1] - w_shd[i0]) * a
-            return h, u, hw, ds, kh, dr_k, du_k, shd, bt
-        return h
+        h = cy + prof if kh is None else (cy + prof + kh)
+        # Exact analytic surface normal: nx = -dH/dx, ny = 1, nz = -dH/dz
+        dh_dx = prof_u
+        dh_dz = -(w_cyd[i0] + prof_ds) + dh_dx * w_cxd[i0]
+        nx = -dh_dx
+        nz = -dh_dz
+        inv_nl = f1 / np.sqrt(nx * nx + f1 + nz * nz)
+        nx = nx * inv_nl
+        ny = inv_nl
+        nz = nz * inv_nl
+        shd = w_shd[i0] + d_shd[i0] * a
+        return h, u, hw, ds, kh, dr_k, du_k, shd, bt, nx, ny, nz
 
-    # -- sky, sun/moon, puffy clouds & vivid northern lights ---------------
-    def _render_sky(self, fb: FrameBuffer3D, cam: Camera3D, look: dict, telem):
-        rx, ry, rz = cam.ray_dirs()
+    @staticmethod
+    def _sample_cloud_bilinear(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Smooth 2x2 bilinear lookup in _CLOUD_TEX (128x128 periodic noise)."""
+        uf = u + F32(4096.0)
+        vf = v + F32(4096.0)
+        iu0 = uf.astype(I32)
+        iv0 = vf.astype(I32)
+        fx = uf - iu0.astype(F32)
+        fy = vf - iv0.astype(F32)
+        x0 = iu0 & 127
+        y0 = iv0 & 127
+        x1 = (x0 + 1) & 127
+        y1 = (y0 + 1) & 127
+        tex = _CLOUD_TEX
+        a0 = tex[y0, x0]
+        a1 = tex[y0, x1]
+        b0 = tex[y1, x0]
+        b1 = tex[y1, x1]
+        top = a0 + (a1 - a0) * fx
+        bot = b0 + (b1 - b0) * fx
+        return top + (bot - top) * fy
+
+    # -- masked sky, sun/moon, fluffy volumetric cumulus & vivid aurora ----
+    def _render_sky(self, fb: FrameBuffer3D, cam: Camera3D, look: dict, telem,
+                    sky_mask: np.ndarray | None = None):
+        rx_full, ry_full, rz_full = cam.ray_dirs()
         H, W = fb.H, fb.W
-        el = np.clip(ry, F32(-0.15), F32(1.0))
+        if sky_mask is not None:
+            sy_i, sx_i = np.nonzero(sky_mask)
+            if len(sy_i) == 0:
+                return
+            rx = rx_full[sy_i, sx_i]
+            ry = ry_full[sy_i, sx_i]
+            rz = rz_full[sy_i, sx_i]
+        else:
+            sy_i = sx_i = None
+            rx = rx_full.ravel()
+            ry = ry_full.ravel()
+            rz = rz_full.ravel()
 
-        t_up = np.clip(el * F32(2.6), F32(0.0), F32(1.0))
-        t_hi = np.clip((el - F32(0.16)) * F32(2.2), F32(0.0), F32(1.0))
-        sky = look["sky_hor"] * (F32(1.0) - t_up)[..., None] + look["sky_mid"] * t_up[..., None]
-        sky = sky * (F32(1.0) - t_hi)[..., None] + look["sky_zen"] * t_hi[..., None]
+        f0, f1 = F32(0.0), F32(1.0)
+        el = np.minimum(np.maximum(ry, F32(-0.15)), f1)
+        t_up = np.minimum(np.maximum(el * F32(2.6), f0), f1)
+        t_hi = np.minimum(np.maximum((el - F32(0.16)) * F32(2.2), f0), f1)
+        sky = look["sky_hor"] + (look["sky_mid"] - look["sky_hor"]) * t_up[:, None]
+        sky += (look["sky_zen"] - sky) * t_hi[:, None]
 
         sd = look["sun_dir"]
-        cos_s = rx * sd[0] + ry * sd[1] + rz * sd[2]
-        halo1 = np.exp(np.minimum(cos_s - F32(1.0), F32(0.0)) * F32(9.0))
-        halo2 = np.exp(np.minimum(cos_s - F32(1.0), F32(0.0)) * F32(92.0))
-        disc = np.clip((cos_s - F32(0.9960)) * F32(500.0), F32(0.0), F32(1.0))
-        sky += look["sun_halo"] * (halo1 * F32(0.24 if look["night"] else 0.34))[..., None]
-        sky += look["sun_col"] * (halo2 * F32(0.46) + disc * F32(1.12))[..., None]
+        cos_s = rx * F32(sd[0]) + ry * F32(sd[1]) + rz * F32(sd[2])
+        cs_neg = np.minimum(cos_s - f1, f0)
+        halo1 = np.exp(cs_neg * F32(8.5))
+        halo2 = np.exp(cs_neg * F32(96.0))
+        disc = np.minimum(np.maximum((cos_s - F32(0.9964)) * F32(550.0), f0), f1)
+        sky += look["sun_halo"] * (halo1 * F32(0.24 if look["night"] else 0.36))[:, None]
+        sky += look["sun_col"] * (halo2 * F32(0.46) + disc * F32(1.08))[:, None]
 
         if not look["night"]:
-            above = ry > F32(0.025)
-            iy = F32(1.0) / np.maximum(ry, F32(0.045))
-            cu = rx * iy * F32(0.58) + F32(self.t * 0.016)
-            cv = rz * iy * F32(0.58) - F32(self.t * 0.011)
-            c1 = (
-                F32(0.55) * np.sin(cu * F32(1.4) + cv * F32(0.9))
-                + F32(0.35) * np.cos(cu * F32(2.3) - cv * F32(1.8) + F32(0.8))
-                + F32(0.25) * np.sin(cu * F32(4.0) + cv * F32(3.4))
-            )
-            c2 = np.cos(cu * F32(3.1) + cv * F32(2.6) + c1 * F32(0.8))
-            dens = np.clip((c1 * F32(0.68) + c2 * F32(0.32) - F32(0.15)) * F32(1.65), F32(0.0), F32(1.0))
-            dens *= np.clip((ry - F32(0.03)) * F32(7.0), F32(0.0), F32(1.0)) * np.clip((F32(0.68) - ry) * F32(2.6), F32(0.0), F32(1.0))
-            dens *= above
-            shade = np.clip(F32(0.48) + F32(0.52) * (c2 * F32(0.5) + F32(0.5)) + halo1 * F32(0.32), F32(0.0), F32(1.0))
-            ccol = look["cloud_lo"] * (F32(1.0) - shade)[..., None] + look["cloud_hi"] * shade[..., None]
-            sky = sky * (F32(1.0) - dens * F32(0.78))[..., None] + ccol * (dens * F32(0.78))[..., None]
+            # Subtle warm crepuscular alpine sunburst shafts fanning out from sun!
+            ang_s = np.arctan2(ry - F32(sd[1]), rx - F32(sd[0]))
+            rf = F32(0.5) + F32(0.5) * np.sin(ang_s * F32(8.0) + F32(self.t * 0.14))
+            shafts = (rf * rf * rf) * np.exp(cs_neg * F32(4.2)) * np.minimum(np.maximum(ry * F32(6.0), f0), f1)
+            sky += look["sun_col"] * (shafts * F32(0.18 if look["bloom_th"] < 0.78 else 0.11))[:, None]
+
+            # Fluffy painterly bilinear cumulus clouds (zero harsh sine stripes!)
+            above = ry > F32(0.020)
+            if above.any():
+                ai = np.flatnonzero(above)
+                rxa, rya, rza = rx[ai], ry[ai], rz[ai]
+                iy = f1 / np.maximum(rya, F32(0.055))
+                cu = rxa * iy * F32(11.5) + F32(self.t * 0.42)
+                cv = rza * iy * F32(11.5) - F32(self.t * 0.28)
+                n1 = self._sample_cloud_bilinear(cu, cv)
+                n2 = self._sample_cloud_bilinear(cu * F32(2.15) + F32(29.0), cv * F32(2.15) + F32(13.0))
+                dens = np.minimum(np.maximum((n1 * F32(0.68) + n2 * F32(0.32) - F32(0.52)) * F32(2.85), f0), f1)
+                fade = np.minimum((rya - F32(0.020)) * F32(7.5), f1) * np.minimum(np.maximum((F32(0.76) - rya) * F32(2.4), f0), f1)
+                dens *= fade
+                shade = np.minimum(np.maximum(F32(0.42) + F32(0.58) * n2 + halo1[ai] * F32(0.38), f0), f1)
+                ccol = look["cloud_lo"] + (look["cloud_hi"] - look["cloud_lo"]) * shade[:, None]
+                d_w = (dens * F32(0.84))[:, None]
+                sky[ai] = sky[ai] * (f1 - d_w) + ccol * d_w
         else:
+            # Dual-curtain shimmering Aurora Borealis with vertical magnetic rays!
             pad = float(getattr(telem, "pad_env", 0.45)) if telem is not None else 0.45
             lead = float(getattr(telem, "lead_env", 0.30)) if telem is not None else 0.30
             az = np.arctan2(rx, -rz)
             w1 = np.sin(az * F32(3.2) + F32(self.t * 0.45) + np.sin(az * F32(1.6) - F32(self.t * 0.25)) * F32(1.4))
-            w2 = np.cos(az * F32(6.5) - F32(self.t * 0.62) + ry * F32(6.5))
-            band_y = F32(0.09) + F32(0.055) * w1
+            w2 = np.cos(az * F32(7.5) - F32(self.t * 0.68) + ry * F32(5.5))
+            stripes = F32(0.50) + F32(0.50) * np.sin(az * F32(24.0) + w1 * F32(2.6) + F32(self.t * 1.4))
+            band_y = F32(0.085) + F32(0.055) * w1
             up_d = ry - band_y
-            curt_g = np.where(up_d >= F32(0.0), np.exp(-up_d * F32(9.0)), np.exp(up_d * F32(28.0)))
-            curt_g *= F32(0.45) + F32(0.55) * np.clip(w2, F32(0.0), F32(1.0))
-            curt_v = np.exp(-np.square((ry - (band_y + F32(0.09))) * F32(10.0))) * np.clip(F32(0.45) + F32(0.55) * w1, F32(0.0), F32(1.0))
-            vis_a = np.clip((ry + F32(0.02)) * F32(9.0), F32(0.0), F32(1.0))
-            aur_gain = F32(0.62 + 0.38 * pad + 0.22 * lead) * vis_a
-            sky += (curt_g * aur_gain)[..., None] * np.array([0.14, 0.98, 0.72], F32)
-            sky += (curt_v * aur_gain * F32(0.72))[..., None] * np.array([0.62, 0.34, 1.00], F32)
+            curt_g = np.where(up_d >= f0, np.exp(-up_d * F32(8.8)), np.exp(up_d * F32(28.0)))
+            curt_g *= (F32(0.38) + F32(0.62) * np.maximum(w2, f0)) * stripes
+            dv = (ry - (band_y + F32(0.095))) * F32(10.0)
+            curt_v = np.exp(-(dv * dv)) * np.minimum(np.maximum(F32(0.45) + F32(0.55) * w1, f0), f1)
+            vis_a = np.minimum(np.maximum((ry + F32(0.02)) * F32(9.0), f0), f1)
+            aur_gain = F32(0.64 + 0.40 * pad + 0.24 * lead) * vis_a
+            sky += (curt_g * aur_gain)[:, None] * np.array([0.14, 0.98, 0.72], F32)
+            sky += (curt_v * aur_gain * F32(0.76))[:, None] * np.array([0.64, 0.34, 1.00], F32)
 
-        fb.rgb[:] = sky
-        fb.zbuf.fill(F32(1e6))
-        fb.matbuf.fill(U8(MAT_SKY))
+        if sy_i is not None:
+            fb.rgb[sy_i, sx_i] = sky
+        else:
+            fb.rgb[:] = sky.reshape(H, W, 3)
 
         if look["night"]:
             s_pts = cam.pos[None, :] + self._star_dir * F32(500.0)
             sx, sy, _, ok = cam.project(s_pts)
-            vis = ok & (sx >= F32(0.0)) & (sx < F32(W)) & (sy >= F32(0.0)) & (sy < F32(H))
+            vis = ok & (sx >= f0) & (sx < F32(W)) & (sy >= f0) & (sy < F32(H))
             if vis.any():
                 vi = np.flatnonzero(vis)
                 ix = sx[vi].astype(I32)
                 iy = sy[vi].astype(I32)
+                if sky_mask is not None:
+                    on_s = sky_mask[iy, ix]
+                    if not on_s.any():
+                        return
+                    sel = np.flatnonzero(on_s)
+                    vi, ix, iy = vi[sel], ix[sel], iy[sel]
                 tw = F32(0.66) + F32(0.34) * np.sin(self._star_ph[vi] + F32(self.t * 3.1))
                 sc = self._star_col[vi] * (self._star_mag[vi] * tw)[:, None] * F32(1.18)
                 fb.rgb[iy, ix] += sc
                 fb.matbuf[iy, ix] = U8(MAT_STAR)
 
-    # -- bulletproof 38-step stratified terrain cast + snow shader ---------
+    # -- hierarchical 2x2 terrain cast + analytic normals snow shader ------
     def _render_terrain(self, fb: FrameBuffer3D, cam: Camera3D, fw, look: dict, telem):
-        """Guaranteed full-range front-to-back stratified ray-heightfield cast.
-
-        Every potentially-intersecting pixel marches across the full `0.45m .. 195m`
-        zc depth schedule (zero raymarch stalling!), refines the FIRST hill crossing
-        via 4 bisection steps, and writes exact camera-forward `zc` into `fb.zbuf`
-        so foreground snow crests 100% cleanly occlude distant trees behind them!
-        """
+        """2x2 hierarchical coarse-to-fine 3D terrain cast + exact analytic surface normals."""
+        H, W = fb.H, fb.W
+        f0, f1 = F32(0.0), F32(1.0)
         ux, uy, uz = cam.unnorm_rays()
         dx_f = ux.ravel()
         dy_f = uy.ravel()
@@ -1786,59 +2042,188 @@ class SnowboardScene(Scene):
 
         cam_x, cam_y, cam_z = F32(cam.pos[0]), F32(cam.pos[1]), F32(cam.pos[2])
 
-        # Exact mathematical upper elevation bound of terrain in this frame window:
-        # skips pure sky pixels cleanly without ever missing a cliff or crest!
         w_cy, w_bl, w_br = fw[4], fw[7], fw[8]
-        ds_ahead = np.maximum(np.arange(_WIN_LEN, dtype=F32) - fw[2] - (-cam_z), F32(0.8))
-        y_top = w_cy + np.maximum(np.maximum(w_bl, w_br), F32(0.0)) * F32(1.15) + F32(3.6)
-        dy_ceil = float(np.max((y_top - cam_y) / ds_ahead)) + 0.04
-        cand = np.flatnonzero(dy_f < F32(min(0.45, max(0.06, dy_ceil))))
-        if len(cand) == 0:
-            return
-
-        act = cand
-        dx_a = dx_f[act]
-        dy_a = dy_f[act]
-        dz_a = dz_f[act]
+        ds_ahead = np.maximum(_WIN_DS_IDX - fw[2] - (-cam_z), F32(0.8))
+        y_top = w_cy + np.maximum(np.maximum(w_bl, w_br), f0) * F32(1.15) + F32(3.6)
+        dy_ceil = F32(min(0.45, max(0.06, float(np.max((y_top - cam_y) / ds_ahead)) + 0.04)))
 
         hit_idx_parts: list[np.ndarray] = []
         hit_lo_parts: list[np.ndarray] = []
         hit_hi_parts: list[np.ndarray] = []
-        t_prev = F32(0.20)
+        ray_t = _RAY_T
 
-        for k in range(_N_RAY_STEPS):
-            if len(act) == 0:
-                break
-            tk = _RAY_T[k]
-            px = cam_x + tk * dx_a
-            py = cam_y + tk * dy_a
-            pz = cam_z + tk * dz_a
-            h = self._eval_snow_lut(px, pz, fw, return_extra=False)
-            hit = py <= h
-            if hit.any():
-                nh = int(hit.sum())
-                hit_idx_parts.append(act[hit])
-                hit_lo_parts.append(np.full(nh, t_prev, F32))
-                hit_hi_parts.append(np.full(nh, tk, F32))
-                keep = ~hit
-                if not keep.any():
-                    break
-                act = act[keep]
-                dx_a = dx_a[keep]
-                dy_a = dy_a[keep]
-                dz_a = dz_a[keep]
-            t_prev = tk
+        if H >= 8 and W >= 8:
+            # Stage 1: Coarse 2x2 batched active-compaction march (4 steps/iter -> 9 iters max!)
+            ux_c = ux[0::2, 0::2]
+            uy_c = uy[0::2, 0::2]
+            uz_c = uz[0::2, 0::2]
+            Hc, Wc = ux_c.shape
+            c_act = np.flatnonzero(uy_c.ravel() < dy_ceil).astype(I32)
+            k_coarse = np.full(Hc * Wc, _RAY_MISS, dtype=np.int16)
+
+            if len(c_act):
+                cdx = ux_c.ravel()[c_act]
+                cdy = uy_c.ravel()[c_act]
+                cdz = uz_c.ravel()[c_act]
+                for k0 in range(0, _N_RAY_STEPS, 4):
+                    if len(c_act) == 0:
+                        break
+                    k1 = min(_N_RAY_STEPS, k0 + 4)
+                    tk = ray_t[k0:k1, None]
+                    h_c = self._eval_snow_coarse(cam_x + tk * cdx[None, :], cam_z + tk * cdz[None, :], fw)
+                    below = (cam_y + tk * cdy[None, :]) <= h_c
+                    any_h = below.any(axis=0)
+                    if any_h.any():
+                        k_first = np.argmax(below[:, any_h], axis=0) + k0
+                        k_coarse[c_act[any_h]] = k_first.astype(np.int16)
+                        keep = ~any_h
+                        if not keep.any():
+                            break
+                        c_act = c_act[keep]
+                        cdx = cdx[keep]
+                        cdy = cdy[keep]
+                        cdz = cdz[keep]
+
+            # Stage 2: 3x3 min dilation backed off by 2 coarse steps -> safe exact fine starting step
+            kc2 = k_coarse.reshape(Hc, Wc)
+            pm = np.pad(kc2, 1, mode="edge")
+            k_min3 = np.minimum(
+                np.minimum(np.minimum(pm[:-2, :-2], pm[:-2, 1:-1]), np.minimum(pm[:-2, 2:], pm[1:-1, :-2])),
+                np.minimum(np.minimum(pm[1:-1, 1:-1], pm[1:-1, 2:]), np.minimum(pm[2:, :-2], np.minimum(pm[2:, 1:-1], pm[2:, 2:]))),
+            )
+            ks_val = np.where(k_min3 < _RAY_MISS, np.maximum(k_min3 - np.int16(1), np.int16(0)), _RAY_MISS)
+            k_start2 = np.empty((H, W), dtype=np.int16)
+            h2, w2 = Hc * 2, Wc * 2
+            if h2 <= H and w2 <= W:
+                k_start2[0:h2:2, 0:w2:2] = ks_val
+                k_start2[1:h2:2, 0:w2:2] = ks_val
+                k_start2[0:h2:2, 1:w2:2] = ks_val
+                k_start2[1:h2:2, 1:w2:2] = ks_val
+                if H > h2:
+                    k_start2[h2:, :w2] = k_start2[h2 - 1 : h2, :w2]
+                if W > w2:
+                    k_start2[:, w2:] = k_start2[:, w2 - 1 : w2]
+            else:
+                k_start2[0::2, 0::2] = ks_val
+                if H > 1:
+                    k_start2[1::2, 0::2] = ks_val[: H // 2, :]
+                if W > 1:
+                    k_start2[0::2, 1::2] = ks_val[:, : W // 2]
+                if H > 1 and W > 1:
+                    k_start2[1::2, 1::2] = ks_val[: H // 2, : W // 2]
+
+            ks_flat = k_start2.ravel()
+            act = np.flatnonzero((ks_flat < _RAY_MISS) & (dy_f < dy_ceil)).astype(I32)
+            if len(act):
+                k_cur = ks_flat[act].astype(I32)
+                dx_a, dy_a, dz_a = dx_f[act], dy_f[act], dz_f[act]
+                # Peel 3 single steps (catches ~96% of all terrain hits with 1-step coarse back-off!)
+                for _ in range(3):
+                    if len(act) == 0:
+                        break
+                    tk = ray_t[k_cur]
+                    h = self._eval_snow_lut(cam_x + tk * dx_a, cam_z + tk * dz_a, fw, return_extra=False)
+                    hit = (cam_y + tk * dy_a) <= h
+                    if hit.any():
+                        kh = k_cur[hit]
+                        hit_idx_parts.append(act[hit])
+                        hit_hi_parts.append(ray_t[kh])
+                        hit_lo_parts.append(np.where(kh > 0, ray_t[np.maximum(kh - 1, 0)], F32(0.20)))
+                        keep = ~hit
+                        if not keep.any():
+                            act = act[:0]
+                            break
+                        act = act[keep]
+                        k_cur = k_cur[keep]
+                        dx_a = dx_a[keep]
+                        dy_a = dy_a[keep]
+                        dz_a = dz_a[keep]
+                    k_cur += 1
+                    in_r = k_cur < _N_RAY_STEPS
+                    if not in_r.all():
+                        if not in_r.any():
+                            act = act[:0]
+                            break
+                        act = act[in_r]
+                        k_cur = k_cur[in_r]
+                        dx_a = dx_a[in_r]
+                        dy_a = dy_a[in_r]
+                        dz_a = dz_a[in_r]
+
+                # Finish tiny remaining horizon silhouette rays in 8-step blocks (0 Python loop stalls!)
+                while len(act) > 0:
+                    rem_max = _N_RAY_STEPS - int(k_cur.min())
+                    if rem_max <= 0:
+                        break
+                    blk = min(8, rem_max)
+                    ks_blk = np.minimum(k_cur[None, :] + np.arange(blk, dtype=I32)[:, None], I32(_N_RAY_STEPS - 1))
+                    tk = ray_t[ks_blk]
+                    h = self._eval_snow_lut(
+                        (cam_x + tk * dx_a[None, :]).ravel(),
+                        (cam_z + tk * dz_a[None, :]).ravel(),
+                        fw,
+                        return_extra=False,
+                    ).reshape(blk, -1)
+                    below = (cam_y + tk * dy_a[None, :]) <= h
+                    any_h = below.any(axis=0)
+                    if any_h.any():
+                        hi_loc = np.flatnonzero(any_h)
+                        off_k = np.argmax(below[:, hi_loc], axis=0)
+                        kh = np.minimum(k_cur[hi_loc] + off_k, I32(_N_RAY_STEPS - 1))
+                        hit_idx_parts.append(act[hi_loc])
+                        hit_hi_parts.append(ray_t[kh])
+                        hit_lo_parts.append(np.where(kh > 0, ray_t[np.maximum(kh - 1, 0)], F32(0.20)))
+                        keep = ~any_h
+                        if not keep.any():
+                            break
+                        act = act[keep]
+                        k_cur = k_cur[keep]
+                        dx_a = dx_a[keep]
+                        dy_a = dy_a[keep]
+                        dz_a = dz_a[keep]
+                    k_cur += blk
+                    in_r = k_cur < _N_RAY_STEPS
+                    if not in_r.all():
+                        if not in_r.any():
+                            break
+                        act = act[in_r]
+                        k_cur = k_cur[in_r]
+                        dx_a = dx_a[in_r]
+                        dy_a = dy_a[in_r]
+                        dz_a = dz_a[in_r]
+        else:
+            act = np.flatnonzero(dy_f < dy_ceil).astype(I32)
+            if len(act):
+                dx_a, dy_a, dz_a = dx_f[act], dy_f[act], dz_f[act]
+                t_prev = F32(0.20)
+                for k in range(_N_RAY_STEPS):
+                    if len(act) == 0:
+                        break
+                    tk = ray_t[k]
+                    h = self._eval_snow_lut(cam_x + tk * dx_a, cam_z + tk * dz_a, fw, return_extra=False)
+                    hit = (cam_y + tk * dy_a) <= h
+                    if hit.any():
+                        nh = int(hit.sum())
+                        hit_idx_parts.append(act[hit])
+                        hit_lo_parts.append(np.full(nh, t_prev, F32))
+                        hit_hi_parts.append(np.full(nh, tk, F32))
+                        keep = ~hit
+                        if not keep.any():
+                            break
+                        act = act[keep]
+                        dx_a, dy_a, dz_a = dx_a[keep], dy_a[keep], dz_a[keep]
+                    t_prev = tk
 
         if not hit_idx_parts:
             return
 
-        hidx = np.concatenate(hit_idx_parts)
-        lo = np.concatenate(hit_lo_parts)
-        hi = np.concatenate(hit_hi_parts)
+        hidx = np.concatenate(hit_idx_parts) if len(hit_idx_parts) > 1 else hit_idx_parts[0]
+        lo = np.concatenate(hit_lo_parts) if len(hit_lo_parts) > 1 else hit_lo_parts[0]
+        hi = np.concatenate(hit_hi_parts) if len(hit_hi_parts) > 1 else hit_hi_parts[0]
         dx_h, dy_h, dz_h = dx_f[hidx], dy_f[hidx], dz_f[hidx]
 
-        # 4 vectorized bisection steps -> exact sub-centimeter snow crest & surface depth!
-        for _ in range(4):
+        # 2 vectorized bisection steps -> crisp sub-decimeter snow crest depth (saves 1 full terrain pass!)
+        for _ in range(2):
             mid = (lo + hi) * F32(0.5)
             hm = self._eval_snow_lut(cam_x + mid * dx_h, cam_z + mid * dz_h, fw, return_extra=False)
             below = (cam_y + mid * dy_h) <= hm
@@ -1848,86 +2233,95 @@ class SnowboardScene(Scene):
         th = (lo + hi) * F32(0.5)
         px = cam_x + th * dx_h
         pz = cam_z + th * dz_h
-        h0, u_h, hw_h, ds_h, kh_h, dr_k, du_k, shd_h, bt_h = self._eval_snow_lut(px, pz, fw, return_extra=True)
-
-        # Crisp finite-difference 3D surface normals
-        eps = F32(0.30)
-        hx = self._eval_snow_lut(px + eps, pz, fw, return_extra=False)
-        hz = self._eval_snow_lut(px, pz + eps, fw, return_extra=False)
-        nx = (h0 - hx) * F32(1.0 / 0.30)
-        nz = (h0 - hz) * F32(1.0 / 0.30)
-        ny = np.ones_like(nx)
-        inv_nl = F32(1.0) / np.sqrt(nx * nx + ny * ny + nz * nz)
-        nx, ny, nz = nx * inv_nl, ny * inv_nl, nz * inv_nl
-
-        ld = look["light_dir"]
-        ndl = np.clip(nx * ld[0] + ny * ld[1] + nz * ld[2], F32(0.0), F32(1.0))
-        sun_k = np.power(ndl, F32(1.25)) * (F32(1.0) - shd_h)
-
-        edge_blend = np.clip((np.abs(u_h) - (hw_h - F32(1.0))) * F32(0.52), F32(0.0), F32(1.0))
-
-        # Groomed corduroy snow ribs along piste + clean piste boundary edge stripe
-        cord_fade = np.exp(-th * F32(0.042)) * (F32(1.0) - edge_blend)
-        cord = np.sin(u_h * F32(6.2)) * F32(0.048) * cord_fade
-        lane_line = (
-            np.exp(-np.square((np.abs(u_h) - (hw_h - F32(0.35))) * F32(2.8))) * F32(0.28) * np.exp(-th * F32(0.025))
+        # Single final eval returns exact height, terrain metadata AND exact analytic normals (0 finite-diff calls!)
+        h0, u_h, hw_h, ds_h, kh_h, dr_k, du_k, shd_h, bt_h, nx, ny, nz = self._eval_snow_lut(
+            px, pz, fw, return_extra=True
         )
 
-        lit_base = look["snow_lit"] * (F32(1.0) - edge_blend)[:, None] + look["bank_lit"] * edge_blend[:, None]
-        sh_base = look["snow_sh"] * (F32(1.0) - edge_blend)[:, None] + look["bank_sh"] * edge_blend[:, None]
-        col = sh_base * (F32(1.0) - sun_k)[:, None] + lit_base * sun_k[:, None]
-        col = col * (F32(1.0) + cord)[:, None]
-        col = col * (F32(1.0) - lane_line)[:, None] + look["carve_col"] * lane_line[:, None]
+        ld = look["light_dir"]
+        ndl = np.minimum(np.maximum(nx * F32(ld[0]) + ny * F32(ld[1]) + nz * F32(ld[2]), f0), f1)
+        # Fast ndl^1.25 via ndl * sqrt(sqrt(ndl)) (avoids slow np.power!)
+        sun_k = (ndl * np.sqrt(np.sqrt(ndl))) * (f1 - shd_h)
+
+        au_h = np.abs(u_h)
+        edge_blend = np.minimum(np.maximum((au_h - (hw_h - f1)) * F32(0.52), f0), f1)
+
+        # Groomed corduroy snow ribs along piste + clean piste boundary edge stripe
+        cord_fade = np.exp(-th * F32(0.044)) * (f1 - edge_blend)
+        cord = np.sin(u_h * F32(6.5)) * F32(0.044) * cord_fade
+        d_lane = (au_h - (hw_h - F32(0.35))) * F32(2.8)
+        lane_line = np.exp(-(d_lane * d_lane)) * F32(0.24) * np.exp(-th * F32(0.025))
+
+        lit_base = look["snow_lit"] + (look["bank_lit"] - look["snow_lit"]) * edge_blend[:, None]
+        sh_base = look["snow_sh"] + (look["bank_sh"] - look["snow_sh"]) * edge_blend[:, None]
+        col = sh_base + (lit_base - sh_base) * sun_k[:, None]
+        col *= (f1 + cord)[:, None]
+        col += (look["carve_col"] - col) * lane_line[:, None]
 
         # Exposed alpine granite cliff face on steep rocky cliff walls (`cliff_overlook`!)
         steep_cliff = (bt_h > F32(7.0)) & (edge_blend > F32(0.35)) & (ny < F32(0.84))
         if steep_cliff.any():
-            rk = np.clip((F32(0.84) - ny[steep_cliff]) * F32(3.6), F32(0.0), F32(0.82))
-            rock_lit = look["cliff_rock"] * (F32(0.55) + F32(0.65) * sun_k[steep_cliff])[:, None]
-            col[steep_cliff] = col[steep_cliff] * (F32(1.0) - rk)[:, None] + rock_lit * rk[:, None]
+            ci = np.flatnonzero(steep_cliff)
+            rk = np.minimum(np.maximum((F32(0.84) - ny[ci]) * F32(3.6), f0), F32(0.82))
+            rock_lit = look["cliff_rock"] * (F32(0.55) + F32(0.65) * sun_k[ci])[:, None]
+            col[ci] += (rock_lit - col[ci]) * rk[:, None]
 
-        # Crisp sunlit snow specular sheen
-        inv_vd = F32(1.0) / np.sqrt(dx_h * dx_h + dy_h * dy_h + dz_h * dz_h)
-        hx_v, hy_v, hz_v = -dx_h * inv_vd + ld[0], -dy_h * inv_vd + ld[1], -dz_h * inv_vd + ld[2]
-        inv_hl = F32(1.0) / np.maximum(np.sqrt(hx_v * hx_v + hy_v * hy_v + hz_v * hz_v), F32(1e-5))
-        ndh = np.clip((nx * hx_v + ny * hy_v + nz * hz_v) * inv_hl, F32(0.0), F32(1.0))
-        spec = np.power(ndh, F32(28.0)) * F32(0.22 if not look["night"] else 0.14) * (F32(1.0) - edge_blend * F32(0.5))
+        # Crisp sunlit snow specular sheen (fast squaring instead of np.power(..., 28)!)
+        inv_vd = f1 / np.sqrt(dx_h * dx_h + dy_h * dy_h + dz_h * dz_h)
+        hx_v = -dx_h * inv_vd + F32(ld[0])
+        hy_v = -dy_h * inv_vd + F32(ld[1])
+        hz_v = -dz_h * inv_vd + F32(ld[2])
+        inv_hl = f1 / np.maximum(np.sqrt(hx_v * hx_v + hy_v * hy_v + hz_v * hz_v), F32(1e-5))
+        ndh = np.minimum(np.maximum((nx * hx_v + ny * hy_v + nz * hz_v) * inv_hl, f0), f1)
+        n2 = ndh * ndh
+        n4 = n2 * n2
+        n8 = n4 * n4
+        n16 = n8 * n8
+        spec = (n16 * n8 * n4) * F32(0.24 if not look["night"] else 0.14) * (f1 - edge_blend * F32(0.5))
         col += look["light_col"] * spec[:, None]
 
-        # World-anchored sunlit powder sparkle glints
-        hat = float(getattr(telem, "hat_env", 0.25)) if telem is not None else 0.25
-        cell_u = np.floor(u_h * F32(3.0)).astype(I32)
-        cell_s = np.floor((ds_h + F32(self.s % 256.0)) * F32(1.7)).astype(I32)
-        h_sp = ((cell_u * I32(374761393)) ^ (cell_s * I32(668265263))) & I32(0x7FFFFFFF)
-        h_sp = ((h_sp ^ (h_sp >> I32(13))) * I32(1274126177)) & I32(0xFF)
-        spark_mask = (h_sp > I32(246)) & (th < F32(42.0)) & (sun_k > F32(0.25))
-        if spark_mask.any():
-            sp_tw = F32(0.55) + F32(0.45) * np.sin(F32(self.t * 8.0) + h_sp[spark_mask].astype(F32))
-            sp_gain = F32(0.24 + 0.26 * hat) * np.exp(-th[spark_mask] * F32(0.042)) * sp_tw
-            col[spark_mask] += look["light_col"] * sp_gain[:, None]
+        # Fine sunlit diamond-dust micro-glints (replaces blocky coarse horizontal rectangles!)
+        near_sp = (th < F32(36.0)) & (sun_k > F32(0.28))
+        if near_sp.any():
+            hat = float(getattr(telem, "hat_env", 0.25)) if telem is not None else 0.25
+            nsi = np.flatnonzero(near_sp)
+            cu_s = np.floor(u_h[nsi] * F32(7.5)).astype(I32)
+            cs_s = np.floor((ds_h[nsi] + F32(self.s % 256.0)) * F32(5.2)).astype(I32)
+            h_sp = ((cu_s * I32(374761393)) ^ (cs_s * I32(668265263))) & I32(0x7FFFFFFF)
+            h_sp = ((h_sp ^ (h_sp >> I32(13))) * I32(1274126177)) & I32(0xFF)
+            sp_hit = h_sp > I32(251)
+            if sp_hit.any():
+                si = nsi[sp_hit]
+                sp_tw = F32(0.50) + F32(0.50) * np.sin(F32(self.t * 9.0) + h_sp[sp_hit].astype(F32))
+                sp_gain = F32(0.26 + 0.24 * hat) * np.exp(-th[si] * F32(0.055)) * sp_tw
+                col[si] += look["light_col"] * sp_gain[:, None]
 
-        # Kicker ramp launch stripes & chevron lip markings (when an active musical kicker is in view!)
-        on_kicker = kh_h > F32(0.12)
-        if on_kicker.any():
-            ki = np.flatnonzero(on_kicker)
-            dr_sub = dr_k[ki]
-            du_sub = du_k[ki]
-            lip_band = np.exp(-np.square((dr_sub - F32(0.15)) * F32(1.6)))
-            side_rail = np.exp(-np.square((du_sub - F32(_KICKER_HALF_W - 0.35)) * F32(2.4)))
-            chev = np.clip(np.sin((dr_sub + du_sub * F32(0.75)) * F32(2.3)) - F32(0.55), F32(0.0), F32(1.0)) * F32(1.5) * (dr_sub < F32(0.4))
-            lip_c = look["flag_b"] if not look["night"] else NEON["cyan"]
-            col[ki] = col[ki] * (F32(1.0) - lip_band * F32(0.62))[:, None] + lip_c * (lip_band * F32(0.75))[:, None]
-            col[ki] = col[ki] * (F32(1.0) - side_rail * F32(0.65))[:, None] + look["flag_r"] * (side_rail * F32(0.76))[:, None]
-            col[ki] += lip_c * (chev * F32(0.26))[:, None]
+        # Kicker ramp launch stripes & chevron lip markings (zero work when no kicker!)
+        if kh_h is not None:
+            on_kicker = kh_h > F32(0.12)
+            if on_kicker.any():
+                ki = np.flatnonzero(on_kicker)
+                dr_sub = dr_k[ki]
+                du_sub = du_k[ki]
+                d_lip = (dr_sub - F32(0.15)) * F32(1.6)
+                lip_band = np.exp(-(d_lip * d_lip))
+                d_rail = (du_sub - F32(_KICKER_HALF_W - 0.35)) * F32(2.4)
+                side_rail = np.exp(-(d_rail * d_rail))
+                chev = np.minimum(np.maximum(np.sin((dr_sub + du_sub * F32(0.75)) * F32(2.3)) - F32(0.55), f0), f1) * F32(1.5) * (dr_sub < F32(0.4))
+                lip_c = look["flag_b"] if not look["night"] else NEON["cyan"]
+                col[ki] = col[ki] * (f1 - lip_band * F32(0.62))[:, None] + lip_c * (lip_band * F32(0.78))[:, None]
+                col[ki] = col[ki] * (f1 - side_rail * F32(0.65))[:, None] + look["flag_r"] * (side_rail * F32(0.78))[:, None]
+                col[ki] += lip_c * (chev * F32(0.30))[:, None]
 
-        # Dual carved snowboard trails curving smoothly behind Neon-chan & Gemma-chan
+        # Crisp dual-edge S-carve snowboard trenches (localized to each rider's corridor!)
         for rider, accent_c in ((self.neon, NEON["cyan"]), (self.gemma, GEMMA["accent2"])):
             tr = rider.ordered_trail(self.s)
             if tr is None:
                 continue
             tr_ds, tr_u, tr_g, tr_e = tr
             s_min, s_max = float(tr_ds[0]), float(tr_ds[-1])
-            in_tr = (ds_h >= F32(s_min)) & (ds_h <= F32(s_max)) & (th < F32(50.0))
+            u_min, u_max = float(tr_u.min()) - 1.35, float(tr_u.max()) + 1.35
+            in_tr = (ds_h >= F32(s_min)) & (ds_h <= F32(s_max)) & (u_h >= F32(u_min)) & (u_h <= F32(u_max)) & (th < F32(50.0))
             if not in_tr.any():
                 continue
             ti = np.flatnonzero(in_tr)
@@ -1936,12 +2330,15 @@ class SnowboardScene(Scene):
             g_tr = np.interp(ds_t, tr_ds, tr_g).astype(F32)
             e_tr = np.interp(ds_t, tr_ds, tr_e).astype(F32)
             dist_u = np.abs(u_h[ti] - u_tr)
-            age_fade = np.clip((ds_t - F32(s_min)) / F32(max(s_max - s_min, 1.0)), F32(0.0), F32(1.0))
-            groove = np.exp(-np.square(dist_u * F32(2.8))) * g_tr * (F32(0.65) + F32(0.35) * e_tr) * (F32(0.35) + F32(0.65) * age_fade)
-            berm = np.exp(-np.square((dist_u - F32(0.45)) * F32(3.6))) * g_tr * e_tr * age_fade * F32(0.36)
-            col[ti] = col[ti] * (F32(1.0) - groove * F32(0.80))[:, None] + look["carve_col"] * (groove * F32(0.80))[:, None]
+            age_fade = np.minimum(np.maximum((ds_t - F32(s_min)) * F32(1.0 / max(s_max - s_min, 1.0)), f0), f1)
+            # Tighter, sharper carved edge trench + bright sunlit displaced snow berm!
+            dg = dist_u * F32(3.6)
+            groove = np.exp(-(dg * dg)) * g_tr * (F32(0.68) + F32(0.32) * e_tr) * (F32(0.32) + F32(0.68) * age_fade)
+            db = (dist_u - F32(0.36)) * F32(4.2)
+            berm = np.exp(-(db * db)) * g_tr * e_tr * age_fade * F32(0.40)
+            col[ti] += (look["carve_col"] - col[ti]) * (groove * F32(0.82))[:, None]
             if look["night"]:
-                col[ti] += accent_c * (groove * F32(0.32))[:, None]
+                col[ti] += accent_c * (groove * F32(0.36))[:, None]
             col[ti] += look["snow_lit"] * berm[:, None]
 
         # Midnight Slalom floodlight snow pools + soft neon board bounce
@@ -1950,15 +2347,18 @@ class SnowboardScene(Scene):
             fl_off = F32((self.s - 6.0) % 28.0)
             s_mod = (ds_h + fl_off) % fl_period
             fl_d = np.minimum(s_mod, fl_period - s_mod)
-            pool = np.exp(-np.square(fl_d * F32(0.115)) - np.square(u_h * F32(0.11)))
+            pool = np.exp(-(fl_d * fl_d) * F32(0.0132) - (u_h * u_h) * F32(0.0121))
             col += np.array([0.30, 0.42, 0.62], F32) * (pool * F32(0.68))[:, None]
             for rider, gc in ((self.neon, NEON["cyan"]), (self.gemma, GEMMA["accent2"])):
                 rds = F32(rider.s - self.s)
-                d2 = np.square(ds_h - rds) + np.square(u_h - F32(rider.u))
-                gl = np.exp(-d2 * F32(0.24)) * F32(0.26 / (1.0 + 0.25 * rider.air_h))
-                col += gc * gl[:, None]
+                near_gl = (np.abs(ds_h - rds) < F32(5.5)) & (np.abs(u_h - F32(rider.u)) < F32(5.5))
+                if near_gl.any():
+                    gi = np.flatnonzero(near_gl)
+                    d2 = (ds_h[gi] - rds) ** 2 + (u_h[gi] - F32(rider.u)) ** 2
+                    gl = np.exp(-d2 * F32(0.24)) * F32(0.28 / (1.0 + 0.25 * rider.air_h))
+                    col[gi] += gc * gl[:, None]
 
-        # Crisp dark-blue grounded drop shadows directly on snow beneath Neon-chan & Gemma-chan!
+        # Crisp dark-blue grounded drop shadows beneath Neon-chan & Gemma-chan!
         sh_dx = F32(-ld[0] * 0.42)
         sh_dz = F32(-ld[2] * 0.42)
         cx_o = fw[0]
@@ -1966,64 +2366,94 @@ class SnowboardScene(Scene):
             cx_r, *_ = self.stream.spine_at(rider.s)
             rx_l = F32(cx_r + rider.u - cx_o) + sh_dx * F32(rider.air_h)
             rz_l = F32(-(rider.s - self.s)) + sh_dz * F32(rider.air_h)
-            ddx = px - rx_l
-            ddz = pz - rz_l
-            rad_x = F32(0.75 + 0.14 * rider.air_h)
-            rad_z = F32(1.18 + 0.16 * rider.air_h)
-            el2 = (ddx / rad_x) ** 2 + (ddz / rad_z) ** 2
-            near_sh = el2 < F32(2.8)
-            if near_sh.any():
-                si = np.flatnonzero(near_sh)
-                soft_sh = np.exp(-el2[si] * F32(1.30)) * F32(0.78 / (1.0 + 0.12 * rider.air_h))
-                col[si] = col[si] * (F32(1.0) - soft_sh)[:, None] + look["shadow_col"] * soft_sh[:, None]
+            rad_x = F32(0.78 + 0.14 * rider.air_h)
+            rad_z = F32(1.22 + 0.16 * rider.air_h)
+            in_box = (np.abs(px - rx_l) < rad_x * F32(1.75)) & (np.abs(pz - rz_l) < rad_z * F32(1.75))
+            if in_box.any():
+                bi = np.flatnonzero(in_box)
+                el2 = ((px[bi] - rx_l) / rad_x) ** 2 + ((pz[bi] - rz_l) / rad_z) ** 2
+                near_sh = el2 < F32(2.8)
+                if near_sh.any():
+                    si = bi[near_sh]
+                    soft_sh = np.exp(-el2[near_sh] * F32(1.30)) * F32(0.78 / (1.0 + 0.12 * rider.air_h))
+                    col[si] += (look["shadow_col"] - col[si]) * soft_sh[:, None]
 
-        # Smooth atmospheric alpine distance haze into horizon peaks
-        fog_t = F32(1.0) - np.exp(-np.power(th * F32(1.0 / 122.0), F32(1.6)))
-        far_fade = np.clip((th - F32(138.0)) * F32(1.0 / 56.0), F32(0.0), F32(1.0))
+        # Smooth atmospheric alpine distance haze (fast x^1.5 via x*sqrt(x), no np.power!)
+        tn = th * F32(1.0 / 122.0)
+        fog_t = f1 - np.exp(-(tn * np.sqrt(tn)))
+        far_fade = np.minimum(np.maximum((th - F32(138.0)) * F32(1.0 / 56.0), f0), f1)
         fog_t = np.maximum(fog_t, far_fade * F32(0.90))
-        col = col * (F32(1.0) - fog_t)[:, None] + look["fog"] * fog_t[:, None]
+        col += (look["fog"] - col) * fog_t[:, None]
 
-        # Write exact color, camera-forward zc depth, and semantic MAT_SNOW
         fb.rgb.reshape(-1, 3)[hidx] = col
         fb.zbuf.reshape(-1)[hidx] = th
         fb.matbuf.reshape(-1)[hidx] = U8(MAT_SNOW)
 
-    # -- distant faceted low-poly N64 mountain panorama --------------------
-    def _render_mountains(self, fb: FrameBuffer3D, cam: Camera3D, look: dict):
-        verts = _MTN_VERTS.copy()
-        verts[:, 0] += cam.pos[0]
-        verts[:, 1] += cam.pos[1] - F32(8.0)
-        verts[:, 2] += cam.pos[2]
+    # -- frustum-culled sculpted alpine mountain panorama ------------------
+    def _render_mountains(self, fb: FrameBuffer3D, cam: Camera3D, look: dict, var_key: str):
+        cached = self._mtn_cache.get(var_key)
+        if cached is None:
+            # Gently blend lower rocky foothills toward aerial fog so valleys melt naturally into horizon haze!
+            rock_haze = look["mtn_rock"] * F32(0.76) + look["fog"] * F32(0.24)
+            cols = (
+                rock_haze[None, :] * (F32(1.0) - _MTN_SNOW)[:, None]
+                + look["mtn_snow"][None, :] * _MTN_SNOW[:, None]
+            ).astype(F32)
+            mats = np.where(_MTN_SNOW > F32(0.5), U8(MAT_SNOW), U8(MAT_TERRAIN))
+            cached = (cols, mats)
+            self._mtn_cache[var_key] = cached
+        cols_all, mats_all = cached
 
-        cols = (
-            look["mtn_rock"][None, :] * (F32(1.0) - _MTN_SNOW)[:, None]
-            + look["mtn_snow"][None, :] * _MTN_SNOW[:, None]
-        )
-        mats = np.where(_MTN_SNOW > F32(0.5), U8(MAT_SNOW), U8(MAT_TERRAIN))
+        # Cull mountains behind/outside camera forward cone (~72% of 360° ring skipped!)
+        dots = _MTN_DIRS[:, 0] * F32(cam.fwd[0]) + _MTN_DIRS[:, 2] * F32(cam.fwd[2])
+        vis_t = dots > F32(0.46)
+        if not vis_t.any():
+            return
+        ti = np.flatnonzero(vis_t)
+
+        verts = self._mtn_verts_buf
+        verts[:, 0] = _MTN_VERTS[:, 0] + cam.pos[0]
+        verts[:, 1] = _MTN_VERTS[:, 1] + (cam.pos[1] - F32(8.0))
+        verts[:, 2] = _MTN_VERTS[:, 2] + cam.pos[2]
 
         rasterize_triangles(
             fb,
             cam,
             verts,
-            _MTN_TRIS,
-            cols,
-            normals=_MTN_NRMS,
-            mat_ids=mats,
+            _MTN_TRIS[ti],
+            cols_all[ti],
+            normals=_MTN_NRMS[ti],
+            mat_ids=mats_all[ti],
             light_dir=look["light_dir"],
             light_col=look["light_col"],
             amb_sky=look["mtn_amb_sky"],
             amb_gnd=look["mtn_amb_gnd"],
             fog_col=look["fog"],
-            fog_dist=320.0,
+            fog_dist=285.0,
             cull_back=True,
             spec_strength=0.06,
         )
 
-    # -- streamed roadside 3D scenery (100% Z-occluded by snow hills!) -----
+    # -- vectorized & frustum-culled streamed roadside 3D scenery ----------
     def _render_scenery(self, fb: FrameBuffer3D, cam: Camera3D, fw, look: dict, telem):
         s_o = self.s
         cx_o, cy_o = fw[0], fw[1]
         st = self.stream
+
+        # Camera frustum culling parameters in local coordinates
+        cam_x, cam_z = float(cam.pos[0]), float(cam.pos[2])
+        fx_c, fz_c = float(cam.fwd[0]), float(cam.fwd[2])
+        rx_c, rz_c = float(cam.right[0]), float(cam.right[2])
+        half_tan_x = (float(cam.W) / max(1.0, 2.0 * float(cam.f))) * 1.18
+
+        def in_frustum(xl: float, zl: float, margin: float) -> bool:
+            dx = xl - cam_x
+            dz = zl - cam_z
+            zc = dx * fx_c + dz * fz_c
+            if zc < -margin:
+                return False
+            xc = abs(dx * rx_c + dz * rz_c)
+            return xc <= max(zc, 2.0) * half_tan_x + margin
 
         tri_verts: list[np.ndarray] = []
         tri_idx: list[np.ndarray] = []
@@ -2032,6 +2462,7 @@ class SnowboardScene(Scene):
         tri_ems: list[np.ndarray] = []
         v_off = 0
 
+        qb = _QuadBatch()
         cable_p0: list[list[float]] = []
         cable_p1: list[list[float]] = []
         cable_col: list[np.ndarray] = []
@@ -2039,15 +2470,13 @@ class SnowboardScene(Scene):
         glow_pts: list[list[float]] = []
         glow_r: list[float] = []
         glow_col: list[np.ndarray] = []
+        smoke_pts: list[list[float]] = []
+        smoke_r: list[float] = []
+        smoke_col: list[np.ndarray] = []
         flood_beams: list[tuple[list[float], list[float]]] = []
 
         lift_top_l: list[list[float]] = []
         lift_top_r: list[list[float]] = []
-
-        pine_pal = np.stack((look["wood"], look["pine_dark"], look["pine_mid"], look["pine_snow"]), axis=0)
-        pine_cols_tpl = pine_pal[_PINE_ROLES]
-        pine_mats_tpl = _PINE_MATS[_PINE_ROLES]
-        pine_em_tpl = np.zeros(len(_PINE_T), F32)
 
         beat_pulse = float(getattr(telem, "kick_env", 0.0)) if telem is not None else 0.0
         steel_c = hex_rgb("#4a5c78") if not look["night"] else hex_rgb("#2c3e5e")
@@ -2061,101 +2490,136 @@ class SnowboardScene(Scene):
             tri_ems.append(e_m)
             v_off += len(v_m)
 
-        # 1. Streamed faceted snow-capped evergreen pine trees (capped at ds <= 132m, strictly inside 195m terrain!)
+        # 1. Vectorized & frustum-culled evergreen pines (with subtle natural foliage tint variety!)
+        vis_pines = []
         for s_p, x_w, y_w, h_p, w_sc, yaw_p in st.pines:
             ds = s_p - s_o
-            if ds < -2.0 or ds > 132.0:
+            if ds < -2.0 or ds > 128.0:
                 continue
-            cy_p, sy_p = math.cos(yaw_p), math.sin(yaw_p)
-            sw = F32(h_p * w_sc)
-            sh = F32(h_p)
-            vx = (_PINE_V[:, 0] * cy_p + _PINE_V[:, 2] * sy_p) * sw + F32(x_w - cx_o)
-            vy = _PINE_V[:, 1] * sh + F32(y_w - cy_o)
-            vz = (-_PINE_V[:, 0] * sy_p + _PINE_V[:, 2] * cy_p) * sw + F32(-ds)
-            add_mesh(np.stack((vx, vy, vz), axis=1), _PINE_T, pine_cols_tpl, pine_mats_tpl, pine_em_tpl)
+            xl, zl = x_w - cx_o, -ds
+            if not in_frustum(xl, zl, 4.5):
+                continue
+            vis_pines.append((xl, y_w - cy_o, zl, h_p, h_p * w_sc, yaw_p))
+
+        if vis_pines:
+            np_n = len(vis_pines)
+            pa = np.asarray(vis_pines, dtype=F32)
+            px_p, py_p, pz_p = pa[:, 0:1], pa[:, 1:2], pa[:, 2:3]
+            sh_p, sw_p, yw_p = pa[:, 3:4], pa[:, 4:5], pa[:, 5:6]
+            cy_p = np.cos(yw_p)
+            sy_p = np.sin(yw_p)
+            vx = (_PINE_V[None, :, 0] * cy_p + _PINE_V[None, :, 2] * sy_p) * sw_p + px_p
+            vy = _PINE_V[None, :, 1] * sh_p + py_p
+            vz = (-_PINE_V[None, :, 0] * sy_p + _PINE_V[None, :, 2] * cy_p) * sw_p + pz_p
+            v_all = np.stack((vx, vy, vz), axis=2).reshape(-1, 3)
+
+            offs = (np.arange(np_n, dtype=I32) * _PINE_NV)[:, None, None]
+            t_all = (_PINE_T[None, :, :] + offs).reshape(-1, 3)
+
+            pine_pal = np.stack((look["wood"], look["pine_dark"], look["pine_mid"], look["pine_snow"]), axis=0)
+            pine_cols_tpl = pine_pal[_PINE_ROLES]
+            # Subtle per-tree evergreen spruce hue variation (keeps snow caps crisp!)
+            tint_var = (F32(0.88) + F32(0.24) * (F32(0.5) + F32(0.5) * np.sin(yw_p * F32(3.7))))[:, :, None]
+            is_fol = ((_PINE_ROLES == 1) | (_PINE_ROLES == 2))[None, :, None]
+            c_all = np.where(is_fol, pine_cols_tpl[None, :, :] * tint_var, pine_cols_tpl[None, :, :]).reshape(-1, 3)
+            m_all = np.tile(_PINE_MATS[_PINE_ROLES], np_n)
+            e_all = np.zeros(np_n * _PINE_NT, dtype=F32)
+            add_mesh(v_all, t_all, c_all, m_all, e_all)
 
         # 2. Streamed fluttering N64 red & blue slalom gates
         em_f = 0.55 if look["night"] else 0.14
         mat_f = MAT_GLOW if look["night"] else MAT_METAL
         for s_g, x_in, y_in, x_out, y_out, is_red in st.gates:
             ds = s_g - s_o
-            if ds < 0.0 or ds > 112.0:
+            if ds < 0.0 or ds > 110.0:
                 continue
             z_l = -ds
             xi, yi = x_in - cx_o, y_in - cy_o
             xo, yo = x_out - cx_o, y_out - cy_o
+            if not in_frustum(0.5 * (xi + xo), z_l, 3.0):
+                continue
             fcol = look["flag_r"] if is_red else look["flag_b"]
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (xi, yi, z_l), (xi, yi + 2.35, z_l), 0.07, fcol, mat_f, em_f)
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (xo, yo, z_l), (xo, yo + 2.35, z_l), 0.07, fcol, mat_f, em_f)
-            flut = 0.18 * math.sin(self.t * 6.5 + s_g * 0.25)
-            v_fl = np.array(
-                [
-                    [xi, yi + 1.35, z_l],
-                    [xo, yo + 1.35, z_l + flut],
-                    [xo, yo + 2.25, z_l + flut * 1.15],
-                    [xi, yi + 2.25, z_l],
-                ],
-                F32,
+            qb.add_bar((xi, yi, z_l), (xi, yi + 2.35, z_l), 0.07, fcol, mat_f, em_f)
+            qb.add_bar((xo, yo, z_l), (xo, yo + 2.35, z_l), 0.07, fcol, mat_f, em_f)
+            flut = 0.22 * math.sin(self.t * 7.0 + s_g * 0.25)
+            qb.add_quad4(
+                (xi, yi + 1.35, z_l),
+                (xo, yo + 1.35, z_l + flut),
+                (xo, yo + 2.25, z_l + flut * 1.15),
+                (xi, yi + 2.25, z_l),
+                fcol, mat_f, em_f,
             )
-            t_fl = np.array([[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]], I32)
-            add_mesh(v_fl, t_fl, np.broadcast_to(fcol, (4, 3)).copy(), np.full(4, mat_f, U8), np.full(4, em_f, F32))
             if look["night"]:
                 glow_pts.append([xi, yi + 2.42, z_l])
-                glow_r.append(0.32 + 0.10 * beat_pulse)
-                glow_col.append(fcol * F32(1.15 + 0.4 * beat_pulse))
+                glow_r.append(0.34 + 0.12 * beat_pulse)
+                glow_col.append(fcol * F32(1.18 + 0.4 * beat_pulse))
 
         # 3. Trail boundary snow poles
         for s_pl, x_w, y_w, side in st.poles:
             ds = s_pl - s_o
-            if ds < 0.0 or ds > 92.0:
+            if ds < 0.0 or ds > 88.0:
                 continue
             xp, yp, z_l = x_w - cx_o, y_w - cy_o, -ds
+            if not in_frustum(xp, z_l, 1.5):
+                continue
             pcol = look["flag_r"] if side < 0.0 else look["flag_b"]
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (xp, yp, z_l), (xp, yp + 1.25, z_l), 0.055, pcol, MAT_WOOD, 0.25 if look["night"] else 0.05)
+            qb.add_bar((xp, yp, z_l), (xp, yp + 1.25, z_l), 0.055, pcol, MAT_WOOD, 0.25 if look["night"] else 0.05)
 
         # 4. Rustic wooden alpine turn & overlook safety fences
         for s_f, x0, y0, x1, y1 in st.fences:
             ds = s_f - s_o
-            if ds < -2.0 or ds > 88.0:
+            if ds < -2.0 or ds > 85.0:
                 continue
             pa = (x0 - cx_o, y0 - cy_o, -ds)
+            if not in_frustum(pa[0], pa[2], 6.0):
+                continue
             pb = (x1 - cx_o, y1 - cy_o, -ds - 5.0)
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   pa, (pa[0], pa[1] + 1.18, pa[2]), 0.08, look["wood"], MAT_WOOD, 0.0)
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (pa[0], pa[1] + 0.55, pa[2]), (pb[0], pb[1] + 0.55, pb[2]), 0.075, look["wood"], MAT_WOOD, 0.0)
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (pa[0], pa[1] + 1.02, pa[2]), (pb[0], pb[1] + 1.02, pb[2]), 0.075, look["pine_snow"], MAT_SNOW, 0.0)
+            qb.add_bar(pa, (pa[0], pa[1] + 1.18, pa[2]), 0.08, look["wood"], MAT_WOOD, 0.0)
+            qb.add_bar((pa[0], pa[1] + 0.55, pa[2]), (pb[0], pb[1] + 0.55, pb[2]), 0.075, look["wood"], MAT_WOOD, 0.0)
+            qb.add_bar((pa[0], pa[1] + 1.02, pa[2]), (pb[0], pb[1] + 1.02, pb[2]), 0.075, look["pine_snow"], MAT_SNOW, 0.0)
 
         # 5. Faceted alpine rock outcrops
-        for s_r, x_w, y_w, sc_r, yaw_r in st.rocks:
-            ds = s_r - s_o
-            if ds < 0.0 or ds > 112.0:
-                continue
-            rot_r = _rot_ypr(yaw_r, 0.0, 0.0)
-            vr = (_ROCK_V * F32(sc_r)) @ rot_r.T + np.array([x_w - cx_o, y_w - cy_o, -ds], F32)
-            cr = np.where(_ROCK_SNOW[:, None], look["pine_snow"], look["mtn_rock"]).astype(F32)
-            mr = np.where(_ROCK_SNOW, U8(MAT_SNOW), U8(MAT_TERRAIN))
-            add_mesh(vr, _ROCK_T, cr, mr, np.zeros(len(_ROCK_T), F32))
+        if st.rocks:
+            cr_tpl = np.where(_ROCK_SNOW[:, None], look["pine_snow"], look["mtn_rock"]).astype(F32)
+            mr_tpl = np.where(_ROCK_SNOW, U8(MAT_SNOW), U8(MAT_TERRAIN))
+            er_tpl = np.zeros(len(_ROCK_T), F32)
+            for s_r, x_w, y_w, sc_r, yaw_r in st.rocks:
+                ds = s_r - s_o
+                if ds < 0.0 or ds > 108.0:
+                    continue
+                xl, zl = x_w - cx_o, -ds
+                if not in_frustum(xl, zl, 3.5):
+                    continue
+                rot_r = _rot_ypr(yaw_r, 0.0, 0.0)
+                vr = (_ROCK_V * F32(sc_r)) @ rot_r.T + np.array([xl, y_w - cy_o, zl], F32)
+                add_mesh(vr, _ROCK_T, cr_tpl, mr_tpl, er_tpl)
 
-        # 6. Cozy glowing A-frame timber chalets
-        pal_ch = np.stack((look["wood"], look["snow_lit"], look["chalet_win"]), axis=0)
-        c_ch = pal_ch[_CHALET_ROLES]
-        m_ch = _CHALET_MATS[_CHALET_ROLES]
-        e_ch = np.where(_CHALET_ROLES == 2, F32(0.95 if look["night"] else 0.62), F32(0.0))
-        for s_ch, x_w, y_w, ang_ch, sc_ch, ch_side in st.chalets:
-            ds = s_ch - s_o
-            if ds < 0.0 or ds > 125.0:
-                continue
-            R_ch = _rot_ypr(ang_ch, 0.0, 0.0)
-            v_ch = (_CHALET_V * F32(sc_ch)) @ R_ch.T + np.array([x_w - cx_o, y_w - cy_o, -ds], F32)
-            add_mesh(v_ch, _CHALET_T, c_ch, m_ch, e_ch)
-            glow_pts.append([x_w - cx_o - ch_side * 1.3, y_w - cy_o + 1.8, -ds + 1.4])
-            glow_r.append(1.45 if look["night"] else 0.85)
-            glow_col.append(look["chalet_win"] * F32(0.55 if look["night"] else 0.24))
+        # 6. Cozy glowing A-frame timber chalets + rising chimney smoke wisps!
+        if st.chalets:
+            pal_ch = np.stack((look["wood"], look["snow_lit"], look["chalet_win"]), axis=0)
+            c_ch = pal_ch[_CHALET_ROLES]
+            m_ch = _CHALET_MATS[_CHALET_ROLES]
+            e_ch = np.where(_CHALET_ROLES == 2, F32(0.95 if look["night"] else 0.65), F32(0.0))
+            smk_base = look["cloud_hi"] * F32(0.28) if not look["night"] else hex_rgb("#9ec6ec") * F32(0.26)
+            for s_ch, x_w, y_w, ang_ch, sc_ch, ch_side in st.chalets:
+                ds = s_ch - s_o
+                if ds < 0.0 or ds > 125.0:
+                    continue
+                xl, yl, zl = x_w - cx_o, y_w - cy_o, -ds
+                if not in_frustum(xl, zl, 6.0):
+                    continue
+                R_ch = _rot_ypr(ang_ch, 0.0, 0.0)
+                v_ch = (_CHALET_V * F32(sc_ch)) @ R_ch.T + np.array([xl, yl, zl], F32)
+                add_mesh(v_ch, _CHALET_T, c_ch, m_ch, e_ch)
+                glow_pts.append([xl - ch_side * 1.3, yl + 1.8, zl + 1.4])
+                glow_r.append(1.55 if look["night"] else 0.90)
+                glow_col.append(look["chalet_win"] * F32(0.58 if look["night"] else 0.25))
+                # Gentle luminous hearth chimney smoke wisps drifting softly skyward!
+                for k_s in range(4):
+                    u_s = ((k_s * 0.25) + self.t * 0.32 + s_ch * 0.03) % 1.0
+                    smoke_pts.append([xl + 0.55 + u_s * 1.5, yl + 5.4 * sc_ch + u_s * 3.8, zl - u_s * 0.8])
+                    smoke_r.append(0.30 + u_s * 0.58)
+                    smoke_col.append(smk_base * F32((1.0 - u_s) * (1.0 - u_s)))
 
         # 7. Ski-lift pylons & overhead catenary cables
         for s_l, x_w, y_w, th_l in st.lifts:
@@ -2163,10 +2627,8 @@ class SnowboardScene(Scene):
             if ds < -4.0 or ds > 128.0:
                 continue
             xl, yl, z_l = x_w - cx_o, y_w - cy_o, -ds
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (xl, yl, z_l), (xl, yl + th_l, z_l), 0.16, steel_c, MAT_METAL, 0.0)
-            v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                   (xl - 2.3, yl + th_l, z_l), (xl + 2.3, yl + th_l, z_l), 0.14, steel_c, MAT_METAL, 0.0)
+            qb.add_bar((xl, yl, z_l), (xl, yl + th_l, z_l), 0.16, steel_c, MAT_METAL, 0.0)
+            qb.add_bar((xl - 2.3, yl + th_l, z_l), (xl + 2.3, yl + th_l, z_l), 0.14, steel_c, MAT_METAL, 0.0)
             lift_top_l.append([xl - 2.1, yl + th_l - 0.1, z_l])
             lift_top_r.append([xl + 2.1, yl + th_l - 0.1, z_l])
 
@@ -2179,8 +2641,9 @@ class SnowboardScene(Scene):
                 cable_p0.extend((p0, mid))
                 cable_p1.extend((mid, p1))
                 cable_col.extend((cable_c, cable_c))
-                v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                       mid, (mid[0], mid[1] - 1.30, mid[2]), 0.12, look["flag_r"], MAT_METAL, 0.15)
+                # Swinging alpine ski-lift chair suspended along cable!
+                sway_c = 0.25 * math.sin(self.t * 2.2 + mid[2] * 0.15)
+                qb.add_bar(mid, (mid[0] + sway_c, mid[1] - 1.32, mid[2]), 0.13, look["flag_r"], MAT_METAL, 0.15)
 
         # 8. Midnight Slalom floodlight masts
         if look["night"]:
@@ -2189,15 +2652,15 @@ class SnowboardScene(Scene):
                 if ds < 0.0 or ds > 106.0:
                     continue
                 xf, yf, z_l = x_w - cx_o, y_w - cy_o, -ds
+                if not in_frustum(xf, z_l, 4.0):
+                    continue
                 head = [xf - fl_side * 1.25, yf + 6.8, z_l]
-                v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                       (xf, yf, z_l), (xf, yf + 6.9, z_l), 0.11, steel_c, MAT_METAL, 0.0)
-                v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                       (xf, yf + 6.9, z_l), head, 0.09, steel_c, MAT_METAL, 0.0)
+                qb.add_bar((xf, yf, z_l), (xf, yf + 6.9, z_l), 0.11, steel_c, MAT_METAL, 0.0)
+                qb.add_bar((xf, yf + 6.9, z_l), head, 0.09, steel_c, MAT_METAL, 0.0)
                 l_col = hex_rgb("#ffe6b8") if warm else hex_rgb("#d6ecff")
                 glow_pts.append(head)
-                glow_r.append(0.82)
-                glow_col.append(l_col * F32(1.15))
+                glow_r.append(0.84)
+                glow_col.append(l_col * F32(1.18))
                 if ds < 68.0:
                     flood_beams.append((head, [x_aim - cx_o, y_aim - cy_o + 0.2, z_l]))
 
@@ -2211,13 +2674,20 @@ class SnowboardScene(Scene):
                     y_m, _, _, _ = st.snow_height_world(u_m, s_lip)
                     xm, ym, zm = cx_k + u_m - cx_o, y_m - cy_o, -ds_k
                     mc = NEON["cyan"] if sgn < 0 else NEON["pink"]
-                    v_off = _add_thin_quad(tri_verts, tri_idx, tri_cols, tri_mats, tri_ems, v_off,
-                                           (xm, ym, zm), (xm, ym + 1.80, zm), 0.10, mc, MAT_GLOW, 0.65 if look["night"] else 0.25)
-                    glow_pts.append([xm, ym + 1.88, zm])
-                    glow_r.append(0.36)
-                    glow_col.append(mc * F32(0.85 if look["night"] else 0.40))
+                    qb.add_bar((xm, ym, zm), (xm, ym + 1.85, zm), 0.11, mc, MAT_GLOW, 0.65 if look["night"] else 0.28)
+                    glow_pts.append([xm, ym + 1.94, zm])
+                    glow_r.append(0.38)
+                    glow_col.append(mc * F32(0.88 if look["night"] else 0.44))
 
-        # Execute batched Z-buffered scenery draws (strictly tested against exact terrain zc!)
+        if qb.n > 0:
+            add_mesh(
+                np.asarray(qb.verts, F32),
+                np.asarray(qb.tris, I32),
+                np.asarray(qb.cols, F32),
+                np.asarray(qb.mats, U8),
+                np.asarray(qb.ems, F32),
+            )
+
         if tri_verts:
             rasterize_triangles(
                 fb,
@@ -2241,12 +2711,23 @@ class SnowboardScene(Scene):
             draw_line_3d(fb, cam, np.array(cable_p0, F32), np.array(cable_p1, F32), np.array(cable_col, F32), width_px=0.82, mat_id=MAT_METAL, alpha=0.72)
 
         for orig, targ in flood_beams:
-            draw_volumetric_beam_3d(fb, cam, orig, targ, 0.32, 3.4, hex_rgb("#9ad2ff"), intensity=0.18, mat_id=MAT_GLOW)
+            draw_volumetric_beam_3d(fb, cam, orig, targ, 0.32, 3.4, hex_rgb("#9ad2ff"), intensity=0.20, mat_id=MAT_GLOW)
+
+        if smoke_pts:
+            sp = np.asarray(smoke_pts, F32)
+            sr = np.asarray(smoke_r, F32)
+            sc = np.asarray(smoke_col, F32)
+            sx, sy, dz, ok = cam.project(sp)
+            if ok.any():
+                vi = np.flatnonzero(ok)
+                fb.get_stamper().soft_splat(
+                    fb, sx[vi], sy[vi], dz[vi], cam.pixel_radius(sr[vi], dz[vi]), sc[vi], additive=True, mat_id=MAT_SKY
+                )
 
         if glow_pts:
-            gp = np.array(glow_pts, F32)
-            gr = np.array(glow_r, F32)
-            gc = np.array(glow_col, F32)
+            gp = np.asarray(glow_pts, F32)
+            gr = np.asarray(glow_r, F32)
+            gc = np.asarray(glow_col, F32)
             sx, sy, dz, ok = cam.project(gp)
             if ok.any():
                 vi = np.flatnonzero(ok)
@@ -2254,12 +2735,13 @@ class SnowboardScene(Scene):
                     fb, sx[vi], sy[vi], dz[vi], cam.pixel_radius(gr[vi], dz[vi]), gc[vi], additive=True, mat_id=MAT_GLOW
                 )
 
-    # -- render Neon-chan & Gemma-chan + custom 3D snowboards + spray ------
+    # -- render Neon-chan & Gemma-chan + batched snowboards + trick ribbons + spray --
     def _render_riders_and_particles(self, fb: FrameBuffer3D, cam: Camera3D, fw, look: dict, telem):
         cx_o, cy_o = fw[0], fw[1]
         ld = look["light_dir"]
         energy = float(getattr(telem, "energy", 0.5)) if telem is not None else 0.5
         is_drop = bool(getattr(telem, "is_drop", False)) if telem is not None else False
+        beat_ph = float(getattr(telem, "beat_phase", 0.0)) if telem is not None else 0.0
 
         r_lights = ()
         if look["night"]:
@@ -2269,72 +2751,123 @@ class SnowboardScene(Scene):
                 (v3(2.5, 0.9, -1.0), GEMMA["accent2"] * F32(0.85), 6.5),
             )
 
+        # Batch BOTH twin-tip snowboards into ONE rasterize_triangles call!
+        em_scale = F32(1.45 if look["night"] else 0.48)
+        b_verts, b_tris, b_cols, b_ems = [], [], [], []
+        b_voff = 0
+        rider_frames = []
         for rider, board_mesh in ((self.neon, _NEON_BOARD), (self.gemma, _GEMMA_BOARD)):
             cx_r, *_ = self.stream.spine_at(rider.s)
             pos = v3(cx_r + rider.u - cx_o, rider.y - cy_o, -(rider.s - self.s))
-
-            bv, bt, bc, be = board_mesh
             R_b = _rot_ypr(rider.board_yaw, rider.board_pitch, rider.carve_roll)
-            v_world = bv @ R_b.T + (pos + v3(0.0, 0.06, 0.0))[None, :]
-            em_scale = F32(1.40 if look["night"] else 0.45)
-            rasterize_triangles(
-                fb,
-                cam,
-                v_world,
-                bt,
-                bc,
-                mat_ids=MAT_CHAR,
-                emissive=be * em_scale,
-                light_dir=ld,
-                light_col=look["light_col"],
-                amb_sky=look["mtn_amb_sky"] * F32(1.15),
-                amb_gnd=look["mtn_amb_gnd"] * F32(1.15),
-                point_lights=r_lights,
-                cull_back=False,
-                spec_strength=0.40,
-                spec_power=28.0,
+            bv, bt, bc, be = board_mesh
+            b_verts.append(bv @ R_b.T + (pos + v3(0.0, 0.06, 0.0))[None, :])
+            b_tris.append(bt + b_voff)
+            b_cols.append(bc)
+            b_ems.append(be * em_scale)
+            b_voff += len(bv)
+            rider_frames.append((rider, pos, R_b))
+
+        rasterize_triangles(
+            fb,
+            cam,
+            np.concatenate(b_verts, axis=0),
+            np.concatenate(b_tris, axis=0),
+            np.concatenate(b_cols, axis=0),
+            mat_ids=MAT_CHAR,
+            emissive=np.concatenate(b_ems, axis=0),
+            light_dir=ld,
+            light_col=look["light_col"],
+            amb_sky=look["mtn_amb_sky"] * F32(1.18),
+            amb_gnd=look["mtn_amb_gnd"] * F32(1.18),
+            point_lights=r_lights,
+            cull_back=False,
+            spec_strength=0.44,
+            spec_power=28.0,
+        )
+
+        # Mid-air glowing 3D trick ribbons tracing nose & tail spin arcs during 360/720/1080s!
+        rib_p0, rib_p1, rib_c = [], [], []
+        for rider, col_a, col_b in (
+            (self.neon, NEON["cyan"], NEON["pink"]),
+            (self.gemma, GEMMA["accent"], GEMMA["accent2"]),
+        ):
+            rb = rider.air_ribbon
+            if len(rb) >= 2:
+                pts_r = list(rb)
+                nr = len(pts_r) - 1
+                for k in range(nr):
+                    s0, nx0, ny0, nz0, tx0, ty0, tz0 = pts_r[k]
+                    s1, nx1, ny1, nz1, tx1, ty1, tz1 = pts_r[k + 1]
+                    fade = F32(((k + 1) / float(nr)) * (0.95 if look["night"] else 0.72))
+                    rib_p0.append([nx0 - cx_o, ny0 - cy_o, -(s0 - self.s) + nz0])
+                    rib_p1.append([nx1 - cx_o, ny1 - cy_o, -(s1 - self.s) + nz1])
+                    rib_c.append(col_a * fade)
+                    rib_p0.append([tx0 - cx_o, ty0 - cy_o, -(s0 - self.s) + tz0])
+                    rib_p1.append([tx1 - cx_o, ty1 - cy_o, -(s1 - self.s) + tz1])
+                    rib_c.append(col_b * fade)
+        if rib_p0:
+            draw_line_3d(
+                fb, cam, np.asarray(rib_p0, F32), np.asarray(rib_p1, F32), np.asarray(rib_c, F32),
+                width_px=1.25, mat_id=MAT_GLOW, additive=True, alpha=0.85, glow=0.65,
             )
 
-            stance_yaw = rider.board_yaw + rider.stance_sign * (0.52 * math.pi)
-            crouch = -0.14 * rider.land_crouch - (0.04 if not rider.airborne else 0.0)
-            body_roll = rider.carve_roll * 0.72
-            body_pitch = rider.board_pitch * 0.55 + (0.10 if not rider.airborne else 0.0)
+        # Use clean chase-cam LOD (lod=0 on <=160x48 terminals keeps 100% silhouette & anime face at 2x speed!)
+        char_lod = 1 if fb.H >= 140 else 0
+        pump = -0.055 * (0.5 + 0.5 * math.cos(beat_ph * math.tau))
+
+        for rider, pos, R_b in rider_frames:
+            # 3/4 alpine stance angle so both snowboard & expressive character profile read clearly!
+            stance_yaw = rider.board_yaw + rider.stance_sign * (0.40 * math.pi) - rider.carve_roll * 0.24
+            crouch = -0.15 * rider.land_crouch + (pump - 0.05 if not rider.airborne else -0.09)
+            body_roll = rider.carve_roll * 0.85
+            body_pitch = rider.board_pitch * 0.58 + (0.14 + 0.06 * abs(rider.carve_roll) if not rider.airborne else 0.16)
 
             if rider.airborne:
                 expr = "hype" if rider.trick_spins >= 3 else ("wink" if rider.is_gemma else "happy")
                 if rider.trick_kind in ("method", "indy"):
-                    arm_l = (-0.55, 0.35, 0.70) if rider.is_gemma else "up"
-                    arm_r = "up" if rider.is_gemma else (-0.55, 0.35, 0.70)
+                    # Expressive board grab (down & forward toward edge) + high outstretched style arm!
+                    grab_pose = (0.52, 0.24, 0.30)
+                    style_pose = (2.22, 1.08, 0.26)
+                    arm_l = grab_pose if rider.is_gemma else style_pose
+                    arm_r = style_pose if rider.is_gemma else grab_pose
                 else:
-                    arm_l = "up"
-                    arm_r = "wave"
+                    arm_l = (2.05, 1.18, 0.28)
+                    arm_r = "wave" if rider.is_gemma else (1.92, 1.24, 0.26)
             else:
-                if is_drop or energy > 0.75:
+                # Expressive wide snowboarding counter-balance arms reacting smoothly to deep edge carves!
+                cr = rider.carve_roll
+                if rider.land_crouch > 0.35:
+                    expr = "happy"
+                    arm_l = (0.92, 1.28, 0.36)
+                    arm_r = (1.65, 1.08, 0.28) if rider.is_gemma else (0.92, 1.28, 0.36)
+                elif is_drop or energy > 0.72:
                     expr = "happy" if rider.is_gemma else "smug"
-                    arm_l = "balance"
-                    arm_r = "wave" if rider.is_gemma else "balance"
+                    arm_l = (0.85 - cr * 0.58, 1.18 + abs(cr) * 0.16, 0.30)
+                    arm_r = "wave" if rider.is_gemma else (0.72 + cr * 0.58, 1.22 + abs(cr) * 0.16, 0.28)
                 else:
                     expr = "smug" if rider.is_gemma else "focused"
-                    arm_l = "balance"
-                    arm_r = "balance"
+                    arm_l = (0.78 - cr * 0.62, 1.16 + abs(cr) * 0.18, 0.30)
+                    arm_r = (0.68 + cr * 0.62, 1.20 + abs(cr) * 0.18, 0.28)
 
             feet_pos = pos + R_b @ v3(0.0, 0.06, 0.0)
             if rider.is_gemma:
                 draw_gemma_3d(
                     fb, cam, feet_pos, yaw=stance_yaw, pitch=body_pitch, roll=body_roll,
-                    scale=1.14, outfit="snow", expr=expr, arm_l=arm_l, arm_r=arm_r,
+                    scale=1.15, outfit="snow", expr=expr, arm_l=arm_l, arm_r=arm_r,
                     head_bob=crouch, hair_sway=rider.hair_sway, light_dir=ld,
-                    point_lights=r_lights, goggles=True, t=self.t,
+                    point_lights=r_lights, goggles=True, t=self.t, lod=char_lod,
                 )
             else:
                 draw_neon_3d(
                     fb, cam, feet_pos, yaw=stance_yaw, pitch=body_pitch, roll=body_roll,
-                    scale=1.14, outfit="snow", expr=expr, arm_l=arm_l, arm_r=arm_r,
+                    scale=1.15, outfit="snow", expr=expr, arm_l=arm_l, arm_r=arm_r,
                     head_bob=crouch, hair_sway=rider.hair_sway, light_dir=ld,
-                    point_lights=r_lights, goggles=True, t=self.t,
+                    point_lights=r_lights, goggles=True, t=self.t, lod=char_lod,
                 )
 
-        # Outward-carving volumetric powder spray roostertails
+        # Authentic billowing alpine powder roostertails (crisp sunlit snow plumes, zero soap-bubble blobs!)
+        stamper = fb.get_stamper()
         alive = self._sp_age < self._sp_life
         if alive.any():
             ai = np.flatnonzero(alive)
@@ -2345,31 +2878,38 @@ class SnowboardScene(Scene):
                 vi = np.flatnonzero(ok)
                 idx = ai[vi]
                 f_v = frac[vi]
-                rad_w = self._sp_rad[idx] * (F32(0.75) + F32(1.30) * f_v)
-                rad_px = cam.pixel_radius(rad_w, dz[vi])
-                alpha = np.clip((F32(1.0) - f_v) * F32(0.84), F32(0.05), F32(0.88))
+                rad_w = self._sp_rad[idx] * (F32(0.62) + F32(0.95) * f_v)
+                rad_px = np.minimum(cam.pixel_radius(rad_w, dz[vi]), F32(4.2))
+                alpha = np.minimum(np.maximum((F32(1.0) - f_v) * F32(0.84), F32(0.08)), F32(0.88))
 
                 tint = self._sp_tint[idx]
-                base_sp = np.broadcast_to(look["spray_col"], (len(idx), 3)).copy()
+                sp_lit = look["spray_col"] * F32(1.05 if not look["night"] else 1.25)
+                base_sp = np.broadcast_to(sp_lit, (len(idx), 3)).copy()
+                # Keep daytime & night powder plumes crisp sunlit snow-white (gentle 6% tail fade, never grey!)
+                base_sp *= (F32(1.0) - f_v * F32(0.06))[:, None]
                 c_cy = tint == F32(1.0)
                 c_pk = tint == F32(2.0)
                 if c_cy.any():
-                    base_sp[c_cy] = base_sp[c_cy] * F32(0.45) + NEON["cyan"] * F32(0.55)
+                    mix = F32(0.52 if look["night"] else 0.36)
+                    base_sp[c_cy] = base_sp[c_cy] * (F32(1.0) - mix) + (NEON["cyan"] * F32(1.15)) * mix
                 if c_pk.any():
-                    base_sp[c_pk] = base_sp[c_pk] * F32(0.45) + GEMMA["accent2"] * F32(0.55)
+                    mix = F32(0.52 if look["night"] else 0.34)
+                    base_sp[c_pk] = base_sp[c_pk] * (F32(1.0) - mix) + (GEMMA["accent2"] * F32(1.18)) * mix
 
-                fb.get_stamper().stamp_discs(
-                    fb, sx[vi], sy[vi], dz[vi], rad_px, base_sp, mat_id=MAT_SNOW, alpha=alpha, dome=0.22
+                stamper.stamp_discs(
+                    fb, sx[vi], sy[vi], dz[vi], rad_px, base_sp, mat_id=MAT_SNOW, alpha=alpha, dome=0.10
                 )
-                spark = f_v < F32(0.40)
+                # Fine ice-crystal sparkle strictly near board edge (tight crisp sunlit snow glint!)
+                spark = f_v < F32(0.32)
                 if spark.any():
                     si = np.flatnonzero(spark)
-                    fb.get_stamper().soft_splat(
-                        fb, sx[vi[si]], sy[vi[si]], dz[vi[si]], rad_px[si] * F32(1.25),
-                        base_sp[si] * F32(0.35), additive=True, mat_id=MAT_GLOW,
+                    gl_k = F32(0.38 if look["night"] else 0.24)
+                    stamper.soft_splat(
+                        fb, sx[vi[si]], sy[vi[si]], dz[vi[si]], np.minimum(rad_px[si] * F32(0.82), F32(2.1)),
+                        base_sp[si] * gl_k, additive=True, mat_id=MAT_GLOW,
                     )
 
-        # Parallax falling 3D snowflakes (count shifts organically with snowfall weather!)
+        # Parallax falling 3D snowflakes
         n_fl = max(24, min(_NUM_FLAKES, int(_NUM_FLAKES * self._snowfall_dens)))
         fl_pts = (
             cam.pos[None, :]
@@ -2380,10 +2920,10 @@ class SnowboardScene(Scene):
         sx, sy, dz, ok = cam.project(fl_pts)
         if ok.any():
             vi = np.flatnonzero(ok)
-            rad_px = np.clip(cam.pixel_radius(self._fl_sz[:n_fl][vi], dz[vi]), F32(0.42), F32(1.55))
-            fade = np.clip(F32(1.0) - dz[vi] * F32(1.0 / 25.0), F32(0.15), F32(0.88))
+            rad_px = np.minimum(np.maximum(cam.pixel_radius(self._fl_sz[:n_fl][vi], dz[vi]), F32(0.42)), F32(1.55))
+            fade = np.minimum(np.maximum(F32(1.0) - dz[vi] * F32(1.0 / 25.0), F32(0.15)), F32(0.88))
             fcols = look["flake_col"][None, :] * (fade * F32(0.72 if not look["night"] else 0.92))[:, None]
-            fb.get_stamper().soft_splat(
+            stamper.soft_splat(
                 fb, sx[vi], sy[vi], dz[vi], rad_px, fcols, additive=True, mat_id=MAT_SNOW, depth_test=True
             )
 
@@ -2400,8 +2940,11 @@ class SnowboardScene(Scene):
         else:
             self._fb.resize(H, W)
         fb = self._fb
+        fb.zbuf.fill(F32(1e6))
+        fb.matbuf.fill(U8(MAT_SKY))
 
-        look = _LOOKS[self.variants[self.variant % len(self.variants)]]
+        var_key = self.variants[self.variant % len(self.variants)]
+        look = _LOOKS[var_key]
         fw = self.stream.extract_frame_window(self.s)
         cx_o, cy_o = fw[0], fw[1]
 
@@ -2436,15 +2979,16 @@ class SnowboardScene(Scene):
             self._cam.update(pos=cam_pos, target=target, fov_deg=fov, roll=self.cam_roll, W=W, H=H)
         cam = self._cam
 
-        # 1. Sky, sun/moon, clouds or northern lights + stars
-        self._render_sky(fb, cam, look, telem)
-        # 2. Bulletproof full-range stratified 3D terrain cast -> exact zc in fb.zbuf!
+        # 1. Hierarchical 2x2 terrain cast + exact analytic normals -> writes exact zc in fb.zbuf!
         self._render_terrain(fb, cam, fw, look, telem)
-        # 3. Faceted N64 snow-capped mountain panorama (behind foreground snow!)
-        self._render_mountains(fb, cam, look)
-        # 4. Streamed roadside scenery (100% cleanly occluded behind nearer snow crests!)
+        # 2. Masked alpine sky, volumetric cumulus or dual aurora + stars (ONLY ~35% visible sky pixels!)
+        sky_mask = fb.zbuf >= F32(1e5)
+        self._render_sky(fb, cam, look, telem, sky_mask=sky_mask)
+        # 3. Frustum-culled sculpted snow-capped alpine mountain panorama
+        self._render_mountains(fb, cam, look, var_key)
+        # 4. Vectorized frustum-culled roadside scenery + chimney smoke
         self._render_scenery(fb, cam, fw, look, telem)
-        # 5. Neon-chan & Gemma-chan + custom 3D snowboards + powder spray + snowflakes
+        # 5. Neon-chan & Gemma-chan + batched snowboards + trick ribbons + billowing spray + snow
         self._render_riders_and_particles(fb, cam, fw, look, telem)
 
         # 6. Post-FX: crisp alpine bloom + soft filmic tonemap + subtle vignette

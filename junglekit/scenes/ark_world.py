@@ -497,6 +497,7 @@ class ExoplanetWorld:
         self.row_vein_col = np.zeros((GRID_NZ, 3), dtype=np.float32)
         self.row_snow_h = np.full(GRID_NZ, 28.0, dtype=np.float32)
         self.row_vein_str = np.zeros(GRID_NZ, dtype=np.float32)
+        self.row_terrace = np.zeros(GRID_NZ, dtype=np.float32)
 
         # Fixed lateral column offsets [-HALF_W .. +HALF_W]
         self._col_dx = ((np.arange(GRID_NX, dtype=np.float32) + 0.5) * DX - HALF_W)
@@ -515,6 +516,11 @@ class ExoplanetWorld:
         self._crit_dirty = True
         self._tree_arrs = None
         self._crit_arrs = None
+        self._pals_cache_key = None
+        self._pals_cache_flora = None
+        self._pals_cache_crit = None
+        self._tbuf_cache = None
+        self._wmask_cache = None
 
         self.reset(variant)
 
@@ -693,6 +699,7 @@ class ExoplanetWorld:
         self.row_vein_col[slot] = ba["vein_col"] * w_a + bb["vein_col"] * w_b
         self.row_snow_h[slot] = np.float32(ba["snow_h"] * w_a + bb["snow_h"] * w_b)
         self.row_vein_str[slot] = np.float32(ba["vein_str"] * w_a + bb["vein_str"] * w_b)
+        self.row_terrace[slot] = np.float32(ba["terrace"] * w_a + bb["terrace"] * w_b)
 
         wx = vc + self._col_dx
         dv = np.abs(self._col_dx)
@@ -950,7 +957,7 @@ class ExoplanetWorld:
         for i, row in enumerate(self._trees):
             tx[i], ty[i], tz[i], tt[i], ts[i], tyw[i], tph[i], ttn[i], bname = row
             tbi[i] = b_idx[bname]
-        self._tree_arrs = (tx, ty, tz, tt, ts, tyw, tph, ttn, tbi)
+        self._tree_arrs = (tx, ty, tz, tt, ts, np.cos(tyw).astype(np.float32), np.sin(tyw).astype(np.float32), tph, ttn, tbi)
         return self._tree_arrs
 
     def _pack_crits(self):
@@ -988,59 +995,126 @@ def build_world(seed: int = 42, variant: str = "exo_dawn") -> ExoplanetWorld:
 
 
 def sample_height(world: ExoplanetWorld, x, z):
-    """Exact bilinear terrain elevation from the sliding ring buffer (scalar or ndarray)."""
+    """Exact bilinear terrain elevation from the sliding ring buffer (fast scalar & array paths)."""
+    if isinstance(x, (int, float, np.floating, np.integer)) and isinstance(z, (int, float, np.floating, np.integer)):
+        r_min = world.row_lo + 1
+        r_max = max(r_min, world.row_hi - 3)
+        fz = float(z) * (1.0 / DZ) - 0.5
+        if fz < r_min:
+            fz = float(r_min)
+        elif fz > r_max:
+            fz = float(r_max)
+        rz0 = int(math.floor(fz))
+        uz = fz - rz0
+        s0 = rz0 & 255
+        s1 = (rz0 + 1) & 255
+        xf = float(x)
+        r_spine = world.row_spine
+        fx0 = (xf - float(r_spine[s0]) + HALF_W) * (1.0 / DX) - 0.5
+        if fx0 < 0.0:
+            fx0 = 0.0
+        elif fx0 > GRID_NX - 1.001:
+            fx0 = GRID_NX - 1.001
+        fx1 = (xf - float(r_spine[s1]) + HALF_W) * (1.0 / DX) - 0.5
+        if fx1 < 0.0:
+            fx1 = 0.0
+        elif fx1 > GRID_NX - 1.001:
+            fx1 = GRID_NX - 1.001
+        ix0 = int(fx0)
+        ix1 = int(fx1)
+        ux0 = fx0 - ix0
+        ux1 = fx1 - ix1
+        hm = world.hmap
+        h0 = float(hm[s0, ix0]) * (1.0 - ux0) + float(hm[s0, ix0 + 1]) * ux0
+        h1 = float(hm[s1, ix1]) * (1.0 - ux1) + float(hm[s1, ix1 + 1]) * ux1
+        return h0 * (1.0 - uz) + h1 * uz
+
+    F32 = np.float32
     is_scalar = (np.ndim(x) == 0 and np.ndim(z) == 0)
-    xa = np.asarray(x, dtype=np.float32)
-    za = np.asarray(z, dtype=np.float32)
-    fz = za * np.float32(1.0 / DZ) - np.float32(0.5)
+    xa = x if (isinstance(x, np.ndarray) and x.dtype == F32) else np.asarray(x, dtype=F32)
+    za = z if (isinstance(z, np.ndarray) and z.dtype == F32) else np.asarray(z, dtype=F32)
     r_min = world.row_lo + 1
-    r_max = world.row_hi - 3
-    fz = np.clip(fz, np.float32(r_min), np.float32(max(r_min, r_max)))
+    r_max = max(r_min, world.row_hi - 3)
+    fz = np.clip(za * F32(1.0 / DZ) - F32(0.5), F32(r_min), F32(r_max))
     rz0 = np.floor(fz).astype(np.int32)
     uz = fz - rz0
-    s0 = rz0 % GRID_NZ
-    s1 = (rz0 + 1) % GRID_NZ
+    s0 = rz0 & 255
+    s1 = (rz0 + 1) & 255
 
-    # Map world X relative to each row's valley spine
-    fx0 = np.clip((xa - world.row_spine[s0] + np.float32(HALF_W)) * np.float32(1.0 / DX) - np.float32(0.5),
-                  np.float32(0.0), np.float32(GRID_NX - 1.001))
-    fx1 = np.clip((xa - world.row_spine[s1] + np.float32(HALF_W)) * np.float32(1.0 / DX) - np.float32(0.5),
-                  np.float32(0.0), np.float32(GRID_NX - 1.001))
+    r_spine = world.row_spine
+    fx0 = np.clip((xa - r_spine[s0] + F32(HALF_W)) * F32(1.0 / DX) - F32(0.5), F32(0.0), F32(GRID_NX - 1.001))
+    fx1 = np.clip((xa - r_spine[s1] + F32(HALF_W)) * F32(1.0 / DX) - F32(0.5), F32(0.0), F32(GRID_NX - 1.001))
     ix0 = fx0.astype(np.int32)
     ix1 = fx1.astype(np.int32)
     ux0 = fx0 - ix0
     ux1 = fx1 - ix1
 
     hm = world.hmap
-    h0 = hm[s0, ix0] * (np.float32(1.0) - ux0) + hm[s0, ix0 + 1] * ux0
-    h1 = hm[s1, ix1] * (np.float32(1.0) - ux1) + hm[s1, ix1 + 1] * ux1
-    out = h0 * (np.float32(1.0) - uz) + h1 * uz
+    h0 = hm[s0, ix0] * (F32(1.0) - ux0) + hm[s0, ix0 + 1] * ux0
+    h1 = hm[s1, ix1] * (F32(1.0) - ux1) + hm[s1, ix1 + 1] * ux1
+    out = h0 * (F32(1.0) - uz) + h1 * uz
     return float(out) if is_scalar else out
 
 
 def world_to_grid(world: ExoplanetWorld, wx: np.ndarray, wz: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Convert world (wx, wz) arrays into ring-buffer (slot_z, col_x) int32 indices."""
+    F32 = np.float32
+    f0 = F32(0.0)
     r_min = world.row_lo + 1
     r_max = max(r_min, world.row_hi - 2)
-    rz = np.clip(np.floor(wz * np.float32(1.0 / DZ)).astype(np.int32), r_min, r_max)
-    slot = rz % GRID_NZ
-    col = np.clip(np.floor((wx - world.row_spine[slot] + np.float32(HALF_W)) * np.float32(1.0 / DX)).astype(np.int32),
-                  0, GRID_NX - 1)
+    r_span = F32(r_max - r_min)
+    rz = np.minimum(np.maximum(wz * F32(1.0 / DZ) - F32(r_min), f0), r_span).astype(np.int32) + np.int32(r_min)
+    slot = rz & 255
+    col = np.minimum(np.maximum((wx - world.row_spine[slot] + F32(HALF_W)) * F32(1.0 / DX), f0), F32(GRID_NX - 1)).astype(np.int32)
     return slot, col
 
 
-# Precomputed non-linear march distances from 1.6 m to 205.0 m (54 steps)
-_N_STEPS = 54
-_T_STEPS = (1.6 + 203.4 * (np.linspace(0.0, 1.0, _N_STEPS, dtype=np.float32) ** 1.66))
+# Precomputed non-linear march distances from 1.6 m to 212.0 m (48 steps)
+_N_STEPS = 48
+_T_STEPS = (1.6 + 210.4 * (np.linspace(0.0, 1.0, _N_STEPS, dtype=np.float32) ** 1.68)).astype(np.float32)
+_MISS_K = np.int16(127)
+
+
+def _sample_height_fast(hm: np.ndarray, r_spine: np.ndarray, r_min: int, r_span: float,
+                        xa: np.ndarray, za: np.ndarray) -> np.ndarray:
+    """Inlined bilinear heightfield lookup for float32 arrays (zero wrapper overhead)."""
+    F32 = np.float32
+    f0 = F32(0.0)
+    fz_off = np.minimum(np.maximum(za * F32(1.0 / DZ) - F32(0.5 + r_min), f0), F32(r_span))
+    rz_off = fz_off.astype(np.int32)
+    uz = fz_off - rz_off.astype(F32)
+    rz0 = rz_off + np.int32(r_min)
+    s0 = rz0 & 255
+    s1 = (rz0 + 1) & 255
+
+    nx_lim = F32(GRID_NX - 1.001)
+    hw_f = F32(HALF_W)
+    inv_dx = F32(1.0 / DX)
+    fx0 = np.minimum(np.maximum((xa - r_spine[s0] + hw_f) * inv_dx - F32(0.5), f0), nx_lim)
+    fx1 = np.minimum(np.maximum((xa - r_spine[s1] + hw_f) * inv_dx - F32(0.5), f0), nx_lim)
+    ix0 = fx0.astype(np.int32)
+    ix1 = fx1.astype(np.int32)
+    ux0 = fx0 - ix0.astype(F32)
+    ux1 = fx1 - ix1.astype(F32)
+
+    h00 = hm[s0, ix0]
+    h10 = hm[s1, ix1]
+    h0 = h00 + (hm[s0, ix0 + 1] - h00) * ux0
+    h1 = h10 + (hm[s1, ix1 + 1] - h10) * ux1
+    return h0 + (h1 - h0) * uz
 
 
 def raymarch_terrain(world: ExoplanetWorld, cam_pos: np.ndarray,
                      rx: np.ndarray, ry: np.ndarray, rz: np.ndarray):
-    """Fast chunked vectorized 3D heightfield raymarcher over the sliding ring buffer."""
+    """Blazing-fast 2x2 hierarchical active-compaction 3D heightfield raymarcher + water plane."""
+    F32 = np.float32
+    I32 = np.int32
+    f0 = F32(0.0)
     H, W = rx.shape
-    cx = np.float32(cam_pos[0])
-    cy = np.float32(cam_pos[1])
-    cz = np.float32(cam_pos[2])
+    HW = H * W
+    cx = F32(cam_pos[0])
+    cy = F32(cam_pos[1])
+    cz = F32(cam_pos[2])
 
     rfx = rx.ravel()
     rfy = ry.ravel()
@@ -1048,107 +1122,272 @@ def raymarch_terrain(world: ExoplanetWorld, cam_pos: np.ndarray,
 
     max_ry = float((world.max_h + 1.5 - float(cy)) / 22.0 + 0.06)
     max_ry = min(0.48, max(0.03, max_ry)) if float(cy) <= world.max_h + 1.5 else 0.02
-    cand = np.flatnonzero(rfy < max_ry)
-    if len(cand) == 0:
-        empty_i = np.zeros(0, dtype=np.int32)
-        empty_f = np.zeros(0, dtype=np.float32)
-        return dict(
-            terrain_idx=empty_i, terrain_t=empty_f,
-            terrain_wx=empty_f, terrain_wy=empty_f, terrain_wz=empty_f,
-            water_idx=empty_i, water_t=empty_f, water_wx=empty_f, water_wz=empty_f,
-        )
+    max_ry_f = F32(max_ry)
 
     hm = world.hmap
     r_spine = world.row_spine
-    r_min = np.int32(world.row_lo + 1)
-    r_max = np.int32(max(world.row_lo + 1, world.row_hi - 2))
-    inv_dx = np.float32(1.0 / DX)
-    inv_dz = np.float32(1.0 / DZ)
-    hw_f = np.float32(HALF_W)
-    t_col = _T_STEPS[:, None]
+    r_min_i = world.row_lo + 1
+    r_max_i = max(r_min_i, world.row_hi - 2)
+    r_span_f = F32(r_max_i - r_min_i)
+    r_min_f = F32(r_min_i)
+    r_min_i32 = I32(r_min_i)
+    inv_dx = F32(1.0 / DX)
+    inv_dz = F32(1.0 / DZ)
+    hw_f = F32(HALF_W)
+    nx_max = F32(GRID_NX - 1)
+    t_steps = _T_STEPS
 
-    chunk = 8192
-    hit_idx_parts = []
-    hit_lo_parts = []
-    hit_hi_parts = []
-    for a in range(0, len(cand), chunk):
-        sub = cand[a:a + chunk]
-        srx = rfx[sub][None, :]
-        sry = rfy[sub][None, :]
-        srz = rfz[sub][None, :]
+    hit_idx_parts: list[np.ndarray] = []
+    hit_lo_parts: list[np.ndarray] = []
+    hit_hi_parts: list[np.ndarray] = []
 
-        wx = cx + srx * t_col
-        wy = cy + sry * t_col
-        wz = cz + srz * t_col
+    if H >= 8 and W >= 8:
+        # ---- Stage 1: Coarse 2x2 subsampled batched raymarch (4 steps/iter -> 12 iters max!) ----
+        rx_c = rx[0::2, 0::2]
+        ry_c = ry[0::2, 0::2]
+        rz_c = rz[0::2, 0::2]
+        Hc, Wc = rx_c.shape
+        c_act = np.flatnonzero(ry_c.ravel() < max_ry_f).astype(I32)
+        k_coarse = np.full(Hc * Wc, _MISS_K, dtype=np.int16)
 
-        rz_i = np.clip(np.floor(wz * inv_dz).astype(np.int32), r_min, r_max)
-        sl_z = rz_i % GRID_NZ
-        ix_i = np.clip(np.floor((wx - r_spine[sl_z] + hw_f) * inv_dx).astype(np.int32), 0, GRID_NX - 1)
-        below = wy <= hm[sl_z, ix_i]
-        any_hit = below.any(axis=0)
-        if not any_hit.any():
-            continue
-        k = np.argmax(below[:, any_hit], axis=0)
-        sub_h = sub[any_hit]
-        t_hi = _T_STEPS[k]
-        t_lo = np.where(k > 0, _T_STEPS[np.maximum(k - 1, 0)], np.float32(0.4))
-        hit_idx_parts.append(sub_h)
-        hit_lo_parts.append(t_lo)
-        hit_hi_parts.append(t_hi)
+        if len(c_act):
+            crx = rx_c.ravel()[c_act]
+            cry = ry_c.ravel()[c_act]
+            crz = rz_c.ravel()[c_act]
+            for k0 in range(0, _N_STEPS, 4):
+                if len(c_act) == 0:
+                    break
+                k1 = min(_N_STEPS, k0 + 4)
+                tk = t_steps[k0:k1, None]
+                wx = cx + crx[None, :] * tk
+                wy = cy + cry[None, :] * tk
+                wz = cz + crz[None, :] * tk
+                rz_i = np.minimum(np.maximum(wz * inv_dz - r_min_f, f0), r_span_f).astype(I32) + r_min_i32
+                sl_z = rz_i & 255
+                ix_i = np.minimum(np.maximum((wx - r_spine[sl_z] + hw_f) * inv_dx, f0), nx_max).astype(I32)
+                below = wy <= hm[sl_z, ix_i]
+                any_h = below.any(axis=0)
+                if any_h.any():
+                    k_first = np.argmax(below[:, any_h], axis=0) + k0
+                    k_coarse[c_act[any_h]] = k_first.astype(np.int16)
+                    keep = ~any_h
+                    if not keep.any():
+                        break
+                    c_act = c_act[keep]
+                    crx = crx[keep]
+                    cry = cry[keep]
+                    crz = crz[keep]
 
+        # ---- Stage 2: 3x3 min dilation of coarse hits -> tight safe fine bounds ----
+        kc2 = k_coarse.reshape(Hc, Wc)
+        pad_min = np.pad(kc2, 1, mode="edge")
+        k_min3 = np.minimum(
+            np.minimum(np.minimum(pad_min[:-2, :-2], pad_min[:-2, 1:-1]), np.minimum(pad_min[:-2, 2:], pad_min[1:-1, :-2])),
+            np.minimum(np.minimum(pad_min[1:-1, 1:-1], pad_min[1:-1, 2:]), np.minimum(pad_min[2:, :-2], np.minimum(pad_min[2:, 1:-1], pad_min[2:, 2:]))),
+        )
+        k_start2 = np.empty((H, W), dtype=np.int16)
+        ks_val = np.where(k_min3 < _MISS_K, np.maximum(k_min3 - np.int16(2), np.int16(0)), _MISS_K)
+        h2, w2 = Hc * 2, Wc * 2
+        if h2 <= H and w2 <= W:
+            k_start2[0:h2:2, 0:w2:2] = ks_val
+            k_start2[1:h2:2, 0:w2:2] = ks_val
+            k_start2[0:h2:2, 1:w2:2] = ks_val
+            k_start2[1:h2:2, 1:w2:2] = ks_val
+            if H > h2:
+                k_start2[h2:, :w2] = k_start2[h2 - 1 : h2, :w2]
+            if W > w2:
+                k_start2[:, w2:] = k_start2[:, w2 - 1 : w2]
+        else:
+            k_start2[0::2, 0::2] = ks_val
+            if H > 1:
+                k_start2[1::2, 0::2] = ks_val[: H // 2, :]
+            if W > 1:
+                k_start2[0::2, 1::2] = ks_val[:, : W // 2]
+            if H > 1 and W > 1:
+                k_start2[1::2, 1::2] = ks_val[: H // 2, : W // 2]
+
+        ks_flat = k_start2.ravel()
+        act = np.flatnonzero((ks_flat < _MISS_K) & (rfy < max_ry_f)).astype(I32)
+        if len(act):
+            k_cur = ks_flat[act].astype(I32)
+            arx = rfx[act]
+            ary = rfy[act]
+            arz = rfz[act]
+            # Fast single-step peel for the first 5 iterations (catches ~94% of all terrain hits!)
+            for _ in range(5):
+                if len(act) == 0:
+                    break
+                tk = t_steps[k_cur]
+                wx = cx + arx * tk
+                wy = cy + ary * tk
+                wz = cz + arz * tk
+                rz_i = np.minimum(np.maximum(wz * inv_dz - r_min_f, f0), r_span_f).astype(I32) + r_min_i32
+                sl_z = rz_i & 255
+                ix_i = np.minimum(np.maximum((wx - r_spine[sl_z] + hw_f) * inv_dx, f0), nx_max).astype(I32)
+                hit = wy <= hm[sl_z, ix_i]
+                if hit.any():
+                    kh = k_cur[hit]
+                    hit_idx_parts.append(act[hit])
+                    hit_hi_parts.append(t_steps[kh])
+                    hit_lo_parts.append(np.where(kh > 0, t_steps[np.maximum(kh - 1, 0)], F32(0.4)))
+                    keep = ~hit
+                    if not keep.any():
+                        act = act[:0]
+                        break
+                    act = act[keep]
+                    k_cur = k_cur[keep]
+                    arx = arx[keep]
+                    ary = ary[keep]
+                    arz = arz[keep]
+                k_cur += 1
+                in_rng = k_cur < _N_STEPS
+                if not in_rng.all():
+                    if not in_rng.any():
+                        act = act[:0]
+                        break
+                    act = act[in_rng]
+                    k_cur = k_cur[in_rng]
+                    arx = arx[in_rng]
+                    ary = ary[in_rng]
+                    arz = arz[in_rng]
+
+            # Finish remaining silhouette/edge rays in batched 8-step blocks (eliminates 40 Python loop iters!)
+            while len(act) > 0:
+                rem_max = _N_STEPS - int(k_cur.min())
+                if rem_max <= 0:
+                    break
+                blk = min(8, rem_max)
+                ks_blk = np.minimum(k_cur[None, :] + np.arange(blk, dtype=I32)[:, None], I32(_N_STEPS - 1))
+                tk = t_steps[ks_blk]
+                wx = cx + arx[None, :] * tk
+                wy = cy + ary[None, :] * tk
+                wz = cz + arz[None, :] * tk
+                rz_i = np.minimum(np.maximum(wz * inv_dz - r_min_f, f0), r_span_f).astype(I32) + r_min_i32
+                sl_z = rz_i & 255
+                ix_i = np.minimum(np.maximum((wx - r_spine[sl_z] + hw_f) * inv_dx, f0), nx_max).astype(I32)
+                below = wy <= hm[sl_z, ix_i]
+                any_h = below.any(axis=0)
+                if any_h.any():
+                    hi_loc = np.flatnonzero(any_h)
+                    off_k = np.argmax(below[:, hi_loc], axis=0)
+                    kh = np.minimum(k_cur[hi_loc] + off_k, I32(_N_STEPS - 1))
+                    hit_idx_parts.append(act[hi_loc])
+                    hit_hi_parts.append(t_steps[kh])
+                    hit_lo_parts.append(np.where(kh > 0, t_steps[np.maximum(kh - 1, 0)], F32(0.4)))
+                    keep = ~any_h
+                    if not keep.any():
+                        break
+                    act = act[keep]
+                    k_cur = k_cur[keep]
+                    arx = arx[keep]
+                    ary = ary[keep]
+                    arz = arz[keep]
+                k_cur += blk
+                in_rng = k_cur < _N_STEPS
+                if not in_rng.all():
+                    if not in_rng.any():
+                        break
+                    act = act[in_rng]
+                    k_cur = k_cur[in_rng]
+                    arx = arx[in_rng]
+                    ary = ary[in_rng]
+                    arz = arz[in_rng]
+    else:
+        # Direct active-compaction fallback for tiny canvases (<8x8)
+        act = np.flatnonzero(rfy < max_ry_f).astype(I32)
+        if len(act):
+            arx, ary, arz = rfx[act], rfy[act], rfz[act]
+            t_prev = F32(0.4)
+            for k in range(_N_STEPS):
+                if len(act) == 0:
+                    break
+                tk = t_steps[k]
+                wx = cx + arx * tk
+                wy = cy + ary * tk
+                wz = cz + arz * tk
+                rz_i = np.minimum(np.maximum(wz * inv_dz - r_min_f, f0), r_span_f).astype(I32) + r_min_i32
+                sl_z = rz_i & 255
+                ix_i = np.minimum(np.maximum((wx - r_spine[sl_z] + hw_f) * inv_dx, f0), nx_max).astype(I32)
+                hit = wy <= hm[sl_z, ix_i]
+                if hit.any():
+                    nh = int(hit.sum())
+                    hit_idx_parts.append(act[hit])
+                    hit_lo_parts.append(np.full(nh, t_prev, F32))
+                    hit_hi_parts.append(np.full(nh, tk, F32))
+                    keep = ~hit
+                    if not keep.any():
+                        break
+                    act = act[keep]
+                    arx = arx[keep]
+                    ary = ary[keep]
+                    arz = arz[keep]
+                t_prev = tk
+
+    # ---- Stage 3: Fast 2-step inlined bilinear bisection refinement ----
+    r_max_bi = max(r_min_i, world.row_hi - 3)
+    r_span_bi = float(r_max_bi - r_min_i)
     if hit_idx_parts:
         h_idx = np.concatenate(hit_idx_parts) if len(hit_idx_parts) > 1 else hit_idx_parts[0]
         t_lo = np.concatenate(hit_lo_parts) if len(hit_lo_parts) > 1 else hit_lo_parts[0]
         t_hi = np.concatenate(hit_hi_parts) if len(hit_hi_parts) > 1 else hit_hi_parts[0]
         hrx, hry, hrz = rfx[h_idx], rfy[h_idx], rfz[h_idx]
-        for _ in range(3):
-            tm = (t_lo + t_hi) * np.float32(0.5)
+        for _ in range(2):
+            tm = (t_lo + t_hi) * F32(0.5)
             mx = cx + hrx * tm
             my = cy + hry * tm
             mz = cz + hrz * tm
-            mh = sample_height(world, mx, mz)
+            mh = _sample_height_fast(hm, r_spine, r_min_i, r_span_bi, mx, mz)
             under = my <= mh
             t_hi = np.where(under, tm, t_hi)
             t_lo = np.where(under, t_lo, tm)
-        t_ter = (t_lo + t_hi) * np.float32(0.5)
+        t_ter = (t_lo + t_hi) * F32(0.5)
         twx = cx + hrx * t_ter
         twy = cy + hry * t_ter
         twz = cz + hrz * t_ter
     else:
-        h_idx = np.zeros(0, dtype=np.int32)
-        t_ter = twx = twy = twz = np.zeros(0, dtype=np.float32)
+        h_idx = np.zeros(0, dtype=I32)
+        t_ter = twx = twy = twz = np.zeros(0, dtype=F32)
 
-    # Analytic water plane intersection at y = WATER_LEVEL
-    wl = np.float32(WATER_LEVEL)
-    w_cand = cand[rfy[cand] < np.float32(-1e-4)] if float(cy) > WATER_LEVEL else np.zeros(0, dtype=np.int32)
-    if len(w_cand):
+    # ---- Stage 4: Analytic water plane intersection at y = WATER_LEVEL + bed depth ----
+    wl = F32(WATER_LEVEL)
+    if float(cy) > WATER_LEVEL:
+        w_cand = np.flatnonzero(rfy < F32(-1e-4)).astype(I32)
         tw_all = (wl - cy) / rfy[w_cand]
-        ok_w = (tw_all > np.float32(0.8)) & (tw_all < np.float32(205.0))
+        ok_w = (tw_all > F32(0.8)) & (tw_all < F32(212.0))
         w_cand = w_cand[ok_w]
         tw_all = tw_all[ok_w]
     else:
-        tw_all = np.zeros(0, dtype=np.float32)
+        w_cand = np.zeros(0, dtype=I32)
+        tw_all = np.zeros(0, dtype=F32)
 
+    w_depth = np.zeros(0, dtype=F32)
     if len(w_cand):
         wwx = cx + rfx[w_cand] * tw_all
         wwz = cz + rfz[w_cand] * tw_all
-        bed_h = sample_height(world, wwx, wwz)
-        in_water = bed_h < wl + np.float32(0.03)
+        bed_h = _sample_height_fast(hm, r_spine, r_min_i, r_span_bi, wwx, wwz)
+        in_water = bed_h < wl + F32(0.03)
         if in_water.any():
             w_cand = w_cand[in_water]
             tw_all = tw_all[in_water]
             wwx = wwx[in_water]
             wwz = wwz[in_water]
+            w_depth = np.maximum(wl - bed_h[in_water], F32(0.0))
             if len(h_idx):
-                tbuf = np.full(H * W, np.float32(1e6), dtype=np.float32)
+                if world._tbuf_cache is None or len(world._tbuf_cache) != HW:
+                    world._tbuf_cache = np.empty(HW, dtype=F32)
+                    world._wmask_cache = np.empty(HW, dtype=bool)
+                tbuf = world._tbuf_cache
+                tbuf.fill(F32(1e6))
                 tbuf[h_idx] = t_ter
-                vis_w = tw_all < tbuf[w_cand] + np.float32(0.25)
+                vis_w = tw_all < tbuf[w_cand] + F32(0.25)
                 w_cand = w_cand[vis_w]
                 tw_all = tw_all[vis_w]
                 wwx = wwx[vis_w]
                 wwz = wwz[vis_w]
+                w_depth = w_depth[vis_w]
                 if len(w_cand):
-                    wmask = np.zeros(H * W, dtype=bool)
+                    wmask = world._wmask_cache
+                    wmask.fill(False)
                     wmask[w_cand] = True
                     keep_t = ~wmask[h_idx]
                     h_idx = h_idx[keep_t]
@@ -1157,45 +1396,58 @@ def raymarch_terrain(world: ExoplanetWorld, cam_pos: np.ndarray,
                     twy = twy[keep_t]
                     twz = twz[keep_t]
         else:
-            w_cand = np.zeros(0, dtype=np.int32)
-            tw_all = wwx = wwz = np.zeros(0, dtype=np.float32)
+            w_cand = np.zeros(0, dtype=I32)
+            tw_all = wwx = wwz = w_depth = np.zeros(0, dtype=F32)
     else:
-        wwx = wwz = np.zeros(0, dtype=np.float32)
+        wwx = wwz = np.zeros(0, dtype=F32)
 
     return dict(
-        terrain_idx=h_idx.astype(np.int32),
-        terrain_t=t_ter.astype(np.float32),
-        terrain_wx=twx.astype(np.float32),
-        terrain_wy=twy.astype(np.float32),
-        terrain_wz=twz.astype(np.float32),
-        water_idx=w_cand.astype(np.int32),
-        water_t=tw_all.astype(np.float32),
-        water_wx=wwx.astype(np.float32),
-        water_wz=wwz.astype(np.float32),
+        terrain_idx=h_idx,
+        terrain_t=t_ter,
+        terrain_wx=twx,
+        terrain_wy=twy,
+        terrain_wz=twz,
+        water_idx=w_cand,
+        water_t=tw_all,
+        water_wx=wwx,
+        water_wz=wwz,
+        water_depth=w_depth,
     )
+
+
+def _get_blended_pals(world: ExoplanetWorld, variant_pal: np.ndarray):
+    key = id(variant_pal)
+    if world._pals_cache_key != key:
+        world._pals_cache_key = key
+        world._pals_cache_flora = (_BIOME_FLORA_PALS * np.float32(0.72) + variant_pal[None, :, :] * np.float32(0.28)).astype(np.float32)
+        world._pals_cache_crit = (_BIOME_FLORA_PALS * np.float32(0.75) + variant_pal[None, :, :] * np.float32(0.25)).astype(np.float32)
+    return world._pals_cache_flora, world._pals_cache_crit
 
 
 def gather_dancing_flora(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np.ndarray,
                          variant_pal: np.ndarray, t: float, telem,
-                         scan_excite: float = 0.0, max_dist: float = 112.0):
-    """Build world-space disc arrays for all streamed dancing trees & plants around camera.
-
-    Blends each plant's native biome palette with the variant climate mood so biome
-    transitions are vividly unmistakable!
-    """
+                         scan_excite: float = 0.0, max_dist: float = 112.0,
+                         cam_right: np.ndarray | None = None, half_tan_x: float = 1.45):
+    """Build world-space disc arrays for frustum-culled streamed dancing trees & plants."""
+    F32 = np.float32
     packed = world._pack_trees()
     if packed is None:
         return None
-    tx, ty, tz, tt, ts, tyw, tph, ttn, tbi = packed
+    tx, ty, tz, tt, ts, tcy, tsy, tph, ttn, tbi = packed
 
     cx, cz = float(cam_pos[0]), float(cam_pos[2])
     fx, fz = float(cam_fwd[0]), float(cam_fwd[2])
-    dx = tx - np.float32(cx)
-    dz = tz - np.float32(cz)
+    dx = tx - F32(cx)
+    dz = tz - F32(cz)
     dist2 = dx * dx + dz * dz
-    fwd_dot = dx * np.float32(fx) + dz * np.float32(fz)
+    fwd_dot = dx * F32(fx) + dz * F32(fz)
     min_d = 11.0 if float(cam_pos[1]) < 10.5 else 7.5
-    vis = np.flatnonzero((dist2 < max_dist * max_dist) & (dist2 > min_d * min_d) & (fwd_dot > -6.0))
+    mask = (dist2 < F32(max_dist * max_dist)) & (dist2 > F32(min_d * min_d)) & (fwd_dot > F32(-5.0))
+    if cam_right is not None:
+        rx_c, rz_c = float(cam_right[0]), float(cam_right[2])
+        right_dot = np.abs(dx * F32(rx_c) + dz * F32(rz_c))
+        mask &= right_dot < np.maximum(fwd_dot, F32(4.0)) * F32(half_tan_x) + F32(10.0)
+    vis = np.flatnonzero(mask)
     if not len(vis):
         return None
 
@@ -1209,11 +1461,10 @@ def gather_dancing_flora(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np
     drop_boost = (1.35 if telem.is_drop else 1.0) * (1.0 + 0.30 * scan_excite)
 
     ox_v, oy_v, oz_v = tx[vis], ty[vis], tz[vis]
-    ty_v, sc_v, yw_v, ph_v, tn_v, bi_v = tt[vis], ts[vis], tyw[vis], tph[vis], ttn[vis], tbi[vis]
+    ty_v, sc_v, cy_v, sy_v, ph_v, tn_v, bi_v = tt[vis], ts[vis], tcy[vis], tsy[vis], tph[vis], ttn[vis], tbi[vis]
 
-    # Blend 70% native biome flora colors + 30% variant climate palette -> super vivid biomes!
-    pals_eff = _BIOME_FLORA_PALS * np.float32(0.72) + variant_pal[None, :, :] * np.float32(0.28)
-    blossom_gain = np.float32(0.85 + 0.55 * pad + 0.35 * bass + (0.25 if telem.is_drop else 0.0))
+    pals_eff, _ = _get_blended_pals(world, variant_pal)
+    blossom_gain = F32(0.85 + 0.55 * pad + 0.35 * bass + (0.25 if telem.is_drop else 0.0))
 
     xs, ys, zs, rs, cs, ms = [], [], [], [], [], []
     for atype, arch in enumerate(world.archetypes):
@@ -1223,14 +1474,14 @@ def gather_dancing_flora(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np
         k = len(arch.lx)
         n = len(sel)
 
-        ph = ph_v[sel] + ox_v[sel] * np.float32(0.06) + oz_v[sel] * np.float32(0.05)
-        groove = np.sin(np.float32(beat_ang) + ph) * np.float32((0.52 + 0.55 * energy) * drop_boost)
-        groove2 = np.cos(np.float32(beat_ang * 0.5) + ph * np.float32(1.3)) * np.float32(0.32 + 0.30 * energy)
-        kick_pulse = np.float32(kick * (0.26 if atype == 2 else 0.19) * drop_boost)
-        shimmy = np.sin(np.float32(t * 28.0) + ph * np.float32(3.1)) * np.float32(0.28 * snare + 0.14 * hat)
+        ph = ph_v[sel] + ox_v[sel] * F32(0.06) + oz_v[sel] * F32(0.05)
+        groove = np.sin(F32(beat_ang) + ph) * F32((0.52 + 0.55 * energy) * drop_boost)
+        groove2 = np.cos(F32(beat_ang * 0.5) + ph * F32(1.3)) * F32(0.32 + 0.30 * energy)
+        kick_pulse = F32(kick * (0.26 if atype == 2 else 0.19) * drop_boost)
+        shimmy = np.sin(F32(t * 28.0) + ph * F32(3.1)) * F32(0.28 * snare + 0.14 * hat)
 
-        cy_i = np.cos(yw_v[sel])[:, None]
-        sy_i = np.sin(yw_v[sel])[:, None]
+        cy_i = cy_v[sel][:, None]
+        sy_i = sy_v[sel][:, None]
         sc_i = sc_v[sel][:, None]
 
         lx, ly, lz = arch.lx[None, :], arch.ly[None, :], arch.lz[None, :]
@@ -1238,21 +1489,21 @@ def gather_dancing_flora(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np
         hf2 = hf * hf
         cr = arch.crown[None, :]
 
-        rx = (lx * cy_i + lz * sy_i) * sc_i
-        rz = (lz * cy_i - lx * sy_i) * sc_i
-        flare = np.float32(1.0) + kick_pulse * np.float32(0.55) * cr
-        wx = ox_v[sel][:, None] + rx * flare + (groove[:, None] * hf2 + shimmy[:, None] * cr) * sc_i
-        wz = oz_v[sel][:, None] + rz * flare + (groove2[:, None] * hf2) * sc_i
-        wy = oy_v[sel][:, None] + ly * sc_i * (np.float32(1.0) + kick_pulse * hf)
-        rad = (arch.rad[None, :] * sc_i * (np.float32(1.0) + kick_pulse * np.float32(0.35) * cr)).ravel()
+        rx_l = (lx * cy_i + lz * sy_i) * sc_i
+        rz_l = (lz * cy_i - lx * sy_i) * sc_i
+        flare = F32(1.0) + kick_pulse * F32(0.55) * cr
+        wx = ox_v[sel][:, None] + rx_l * flare + (groove[:, None] * hf2 + shimmy[:, None] * cr) * sc_i
+        wz = oz_v[sel][:, None] + rz_l * flare + (groove2[:, None] * hf2) * sc_i
+        wy = oy_v[sel][:, None] + ly * sc_i * (F32(1.0) + kick_pulse * hf)
+        rad = (arch.rad[None, :] * sc_i * (F32(1.0) + kick_pulse * F32(0.35) * cr)).ravel()
 
-        # Per-tree biome palette lookup: (n, k, 3)
         base_col = pals_eff[bi_v[sel]][:, arch.role, :]
         col = base_col * tn_v[sel][:, None, :]
         gl = arch.glow[None, :, None]
         if (arch.glow > 0.01).any():
-            col = col * (np.float32(1.0) + gl * (blossom_gain - np.float32(1.0)))
-        col = np.clip(col, 0.0, 1.35).reshape(-1, 3)
+            col = col * (F32(1.0) + gl * (blossom_gain - F32(1.0)))
+        np.clip(col, F32(0.0), F32(1.35), out=col)
+        col = col.reshape(-1, 3)
         mat = np.broadcast_to(arch.mat[None, :], (n, k)).ravel()
 
         xs.append(wx.ravel())
@@ -1274,10 +1525,58 @@ def gather_dancing_flora(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np
     )
 
 
+# Precomputed local creature disc templates for fully vectorized creature rendering!
+# Columns: (lx, ly, lz, rad, role, col_gain, mat, anim_tag)
+# anim_tag: 0=body, 1=leg+, 2=leg-, 3=neck_half, 4=head, 5=antler_L, 6=antler_R, 7=tail, 8=ear_L, 9=ear_R
+_STRIDER_TPL = np.array([
+    # 4 lower legs + 4 upper legs
+    [-0.36, 0.42,  0.48, 0.23, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 1],
+    [-0.36, 0.92,  0.43, 0.25, ROLE_CREATURE_BODY,   0.85, MAT_CHAR, 0],
+    [ 0.36, 0.42,  0.48, 0.23, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 2],
+    [ 0.36, 0.92,  0.43, 0.25, ROLE_CREATURE_BODY,   0.85, MAT_CHAR, 0],
+    [-0.36, 0.42, -0.48, 0.23, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 2],
+    [-0.36, 0.92, -0.43, 0.25, ROLE_CREATURE_BODY,   0.85, MAT_CHAR, 0],
+    [ 0.36, 0.42, -0.48, 0.23, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 1],
+    [ 0.36, 0.92, -0.43, 0.25, ROLE_CREATURE_BODY,   0.85, MAT_CHAR, 0],
+    # Torso & luminous spine crest
+    [ 0.00, 1.38, -0.45, 0.56, ROLE_CREATURE_BODY,   1.00, MAT_CHAR, 0],
+    [ 0.00, 1.45,  0.05, 0.60, ROLE_CREATURE_BODY,   1.06, MAT_CHAR, 0],
+    [ 0.00, 1.42,  0.52, 0.54, ROLE_CREATURE_BODY,   1.00, MAT_CHAR, 0],
+    [ 0.00, 1.72,  0.00, 0.32, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 0],
+    # Neck, head, snout
+    [ 0.00, 1.92,  0.72, 0.36, ROLE_CREATURE_BODY,   1.04, MAT_CHAR, 3],
+    [ 0.00, 2.35,  0.92, 0.42, ROLE_CREATURE_BODY,   1.12, MAT_CHAR, 4],
+    [ 0.00, 2.38,  1.24, 0.22, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 4],
+    # Glowing twin antlers
+    [-0.34, 2.75,  0.86, 0.24, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 5],
+    [-0.58, 3.12,  0.78, 0.26, ROLE_CREATURE_ACCENT, 1.15, MAT_GLOW, 5],
+    [ 0.34, 2.75,  0.86, 0.24, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 6],
+    [ 0.58, 3.12,  0.78, 0.26, ROLE_CREATURE_ACCENT, 1.15, MAT_GLOW, 6],
+    # Wagging biolum tail
+    [ 0.00, 1.62, -0.96, 0.30, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 7],
+], dtype=np.float32)
+
+_HOPPER_TPL = np.array([
+    [-0.28, 0.24,  0.14, 0.22, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 0],
+    [ 0.28, 0.24,  0.14, 0.22, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 0],
+    [ 0.00, 0.72,  0.00, 0.66, ROLE_CREATURE_BODY,   1.08, MAT_CHAR, 0],
+    [ 0.00, 1.08,  0.05, 0.56, ROLE_CREATURE_BODY,   1.15, MAT_CHAR, 0],
+    [-0.22, 1.08,  0.52, 0.16, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 0],
+    [ 0.22, 1.08,  0.52, 0.16, ROLE_CREATURE_DARK,   1.00, MAT_CHAR, 0],
+    [ 0.00, 1.32,  0.44, 0.22, ROLE_CREATURE_ACCENT, 1.15, MAT_GLOW, 0],
+    [-0.46, 1.48,  0.00, 0.28, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 8],
+    [-0.72, 1.76, -0.08, 0.25, ROLE_CREATURE_ACCENT, 1.10, MAT_GLOW, 8],
+    [ 0.46, 1.48,  0.00, 0.28, ROLE_CREATURE_ACCENT, 1.00, MAT_GLOW, 9],
+    [ 0.72, 1.76, -0.08, 0.25, ROLE_CREATURE_ACCENT, 1.10, MAT_GLOW, 9],
+], dtype=np.float32)
+
+
 def gather_dancing_creatures(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd: np.ndarray,
                              ark_pos: np.ndarray, variant_pal: np.ndarray, t: float, telem,
-                             scan_excite: float = 0.0, max_dist: float = 100.0):
-    """Build articulated 3D disc clouds for streamed dancing ground creature herds."""
+                             scan_excite: float = 0.0, max_dist: float = 100.0,
+                             cam_right: np.ndarray | None = None, half_tan_x: float = 1.45):
+    """Build fully vectorized articulated 3D disc clouds for streamed dancing ground creatures."""
+    F32 = np.float32
     packed = world._pack_crits()
     if packed is None:
         return None
@@ -1285,11 +1584,15 @@ def gather_dancing_creatures(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd
 
     cx, cz = float(cam_pos[0]), float(cam_pos[2])
     fx, fz = float(cam_fwd[0]), float(cam_fwd[2])
-    dx = ccx - np.float32(cx)
-    dz = ccz - np.float32(cz)
+    dx = ccx - F32(cx)
+    dz = ccz - F32(cz)
     dist2 = dx * dx + dz * dz
-    fwd_dot = dx * np.float32(fx) + dz * np.float32(fz)
-    vis = np.flatnonzero((dist2 < max_dist * max_dist) & (fwd_dot > -5.0))
+    fwd_dot = dx * F32(fx) + dz * F32(fz)
+    mask = (dist2 < F32(max_dist * max_dist)) & (fwd_dot > F32(-5.0))
+    if cam_right is not None:
+        rx_c, rz_c = float(cam_right[0]), float(cam_right[2])
+        mask &= np.abs(dx * F32(rx_c) + dz * F32(rz_c)) < np.maximum(fwd_dot, F32(4.0)) * F32(half_tan_x) + F32(8.0)
+    vis = np.flatnonzero(mask)
     if not len(vis):
         return None
 
@@ -1301,149 +1604,192 @@ def gather_dancing_creatures(world: ExoplanetWorld, cam_pos: np.ndarray, cam_fwd
     cyc = float(telem.cycle)
     drop_m = (1.45 if telem.is_drop else 1.0) * (1.0 + 0.40 * scan_excite)
 
-    pals_eff = _BIOME_FLORA_PALS * np.float32(0.75) + variant_pal[None, :, :] * np.float32(0.25)
+    _, pals_eff = _get_blended_pals(world, variant_pal)
+    ax, az = F32(ark_pos[0]), F32(ark_pos[2])
+    glow_pulse = F32(0.82 + 0.34 * pad + 0.28 * kick)
+
     xs, ys, zs, rs, cs, ms = [], [], [], [], [], []
-    ax, az = float(ark_pos[0]), float(ark_pos[2])
+    sp_v = csp[vis]
 
-    for i in vis.tolist():
-        wx0, wy0, wz0 = float(ccx[i]), float(ccy[i]), float(ccz[i])
-        sp = int(csp[i])
-        sc = float(csc[i]) * 1.18
-        ph = float(cph[i])
-        tint = ctn[i]
-        pal = pals_eff[int(cbi[i])]
-        col_body = pal[ROLE_CREATURE_BODY]
-        col_acc = pal[ROLE_CREATURE_ACCENT]
-        col_dark = pal[ROLE_CREATURE_DARK]
+    for sp_id, tpl in ((0, _STRIDER_TPL), (1, _HOPPER_TPL)):
+        sel_loc = np.flatnonzero(sp_v == sp_id)
+        if not len(sel_loc):
+            continue
+        ii = vis[sel_loc]
+        n = len(ii)
+        k = len(tpl)
 
-        to_ark = math.atan2(ax - wx0, az - wz0)
-        sway_yaw = to_ark + 0.42 * math.sin(cyc * math.tau + ph)
-        cyw, syw = math.cos(sway_yaw), math.sin(sway_yaw)
+        wx0 = ccx[ii]
+        wy0 = ccy[ii]
+        wz0 = ccz[ii]
+        sc = csc[ii] * F32(1.18)
+        ph = cph[ii]
+        tint = ctn[ii]
+        bi = cbi[ii]
 
-        beat_hop = abs(math.sin(cyc * math.tau * 2.0 + ph))
-        hop_h = (0.38 * beat_hop + 1.05 * kick * drop_m + 0.38 * snare) * sc
-        groove_x = 0.35 * math.sin(cyc * math.tau * 2.0 + ph) * sc
-        squash_y = 1.0 + 0.28 * kick * drop_m - 0.12 * math.cos(beat_ph * math.tau)
-        squash_xz = 1.0 / math.sqrt(max(0.65, squash_y))
+        # Extra excited bounce when the Ark hovers right overhead!
+        ark_d2 = (wx0 - ax) ** 2 + (wz0 - az) ** 2
+        ark_ex = F32(1.0) + F32(0.45) * np.exp(-ark_d2 * F32(1.0 / 320.0))
 
-        # Grounded drop shadow
+        to_ark = np.arctan2(ax - wx0, az - wz0)
+        sway_yaw = to_ark + F32(0.42) * np.sin(F32(cyc * math.tau) + ph)
+        cyw = np.cos(sway_yaw)[:, None]
+        syw = np.sin(sway_yaw)[:, None]
+
+        beat_hop = np.abs(np.sin(F32(cyc * math.tau * 2.0) + ph))
+        hop_h = (F32(0.38) * beat_hop + F32(1.05 * kick * drop_m + 0.38 * snare) * ark_ex) * sc
+        groove_x = F32(0.35) * np.sin(F32(cyc * math.tau * 2.0) + ph) * sc
+        squash_y = F32(1.0) + F32(0.28 * kick * drop_m) * ark_ex - F32(0.12 * math.cos(beat_ph * math.tau))
+        squash_xz = F32(1.0) / np.sqrt(np.maximum(squash_y, F32(0.65)))
+
+        # Grounded drop shadow discs
+        pals_i = pals_eff[bi]  # (n, 9, 3)
         xs.append(wx0 + groove_x)
-        ys.append(wy0 + 0.14)
+        ys.append(wy0 + F32(0.14))
         zs.append(wz0)
-        rs.append(0.72 * sc * max(0.55, 1.0 - 0.16 * hop_h))
-        cs.append(col_dark * np.float32(0.45))
-        ms.append(MAT_TERRAIN)
+        rs.append(F32(0.72) * sc * np.maximum(F32(0.55), F32(1.0) - F32(0.16) * hop_h))
+        cs.append(pals_i[:, ROLE_CREATURE_DARK, :] * F32(0.45))
+        ms.append(np.full(n, MAT_TERRAIN, dtype=np.uint8))
 
-        def _emit(lx, ly, lz, rad, col, mat=MAT_CHAR):
-            rx = (lx * cyw + lz * syw) * sc * squash_xz
-            rz = (lz * cyw - lx * syw) * sc * squash_xz
-            xs.append(wx0 + groove_x + rx)
-            ys.append(wy0 + hop_h + ly * sc * squash_y)
-            zs.append(wz0 + rz)
-            rs.append(rad * sc)
-            cs.append(col * tint)
-            ms.append(mat)
+        # Local template coordinates broadcast to (n, k)
+        lx = np.broadcast_to(tpl[None, :, 0], (n, k)).copy()
+        ly = np.broadcast_to(tpl[None, :, 1], (n, k)).copy()
+        lz = np.broadcast_to(tpl[None, :, 2], (n, k)).copy()
+        tags = tpl[:, 7].astype(np.int32)
 
-        glow_pulse = 0.78 + 0.32 * pad + 0.25 * kick
-
-        if sp == 0:
-            leg_kick = 0.32 * math.sin(cyc * math.tau * 4.0 + ph) * (0.4 + energy)
-            for s_lr, s_fb, sgn in ((-0.36, 0.48, 1.0), (0.36, 0.48, -1.0),
-                                    (-0.36, -0.48, -1.0), (0.36, -0.48, 1.0)):
-                _emit(s_lr, 0.42 + max(0.0, sgn * leg_kick * 0.6), s_fb + sgn * leg_kick,
-                      0.23, col_dark, MAT_CHAR)
-                _emit(s_lr, 0.92, s_fb * 0.9, 0.25, col_body * 0.85, MAT_CHAR)
-            _emit(0.0, 1.38, -0.45, 0.56, col_body, MAT_CHAR)
-            _emit(0.0, 1.45,  0.05, 0.60, col_body * 1.06, MAT_CHAR)
-            _emit(0.0, 1.42,  0.52, 0.54, col_body, MAT_CHAR)
-            _emit(0.0, 1.72,  0.00, 0.32, col_acc * glow_pulse, MAT_GLOW)
-            neck_sway = 0.22 * math.sin(cyc * math.tau * 2.0 + ph + 0.6)
-            _emit(neck_sway * 0.5, 1.92, 0.72, 0.36, col_body * 1.04, MAT_CHAR)
-            _emit(neck_sway,       2.35, 0.92, 0.42, col_body * 1.12, MAT_CHAR)
-            _emit(neck_sway, 2.38, 1.24, 0.22, col_dark, MAT_CHAR)
-            ant_wave = 0.20 * math.cos(cyc * math.tau * 4.0 + ph)
-            for side in (-1.0, 1.0):
-                _emit(neck_sway + side * (0.34 + ant_wave * 0.3), 2.75, 0.86,
-                      0.24, col_acc * glow_pulse, MAT_GLOW)
-                _emit(neck_sway + side * (0.58 + ant_wave * 0.6), 3.12, 0.78,
-                      0.26, col_acc * (glow_pulse * 1.15), MAT_GLOW)
-            tail_w = 0.28 * math.sin(t * 11.0 + ph)
-            _emit(tail_w, 1.62, -0.96, 0.30, col_acc * glow_pulse, MAT_GLOW)
+        if sp_id == 0:
+            leg_kick = F32(0.32 * (0.4 + energy)) * np.sin(F32(cyc * math.tau * 4.0) + ph)
+            neck_sway = F32(0.22) * np.sin(F32(cyc * math.tau * 2.0 + 0.6) + ph)
+            ant_wave = F32(0.20) * np.cos(F32(cyc * math.tau * 4.0) + ph)
+            tail_w = F32(0.28) * np.sin(F32(t * 11.0) + ph)
+            m1 = tags == 1
+            m2 = tags == 2
+            ly[:, m1] += np.maximum(F32(0.0), leg_kick * F32(0.6))[:, None]
+            lz[:, m1] += leg_kick[:, None]
+            ly[:, m2] += np.maximum(F32(0.0), -leg_kick * F32(0.6))[:, None]
+            lz[:, m2] -= leg_kick[:, None]
+            lx[:, tags == 3] += (neck_sway * F32(0.5))[:, None]
+            lx[:, tags == 4] += neck_sway[:, None]
+            lx[:, tags == 5] += (neck_sway - ant_wave * F32(0.45))[:, None]
+            lx[:, tags == 6] += (neck_sway + ant_wave * F32(0.45))[:, None]
+            lx[:, tags == 7] += tail_w[:, None]
         else:
-            ear_flap = 0.26 * math.sin(cyc * math.tau * 4.0 + ph) + 0.30 * kick
-            _emit(-0.28, 0.24, 0.14, 0.22, col_dark, MAT_CHAR)
-            _emit( 0.28, 0.24, 0.14, 0.22, col_dark, MAT_CHAR)
-            _emit(0.0, 0.72, 0.0, 0.66, col_body * 1.08, MAT_CHAR)
-            _emit(0.0, 1.08, 0.05, 0.56, col_body * 1.15, MAT_CHAR)
-            _emit(-0.22, 1.08, 0.52, 0.16, col_dark, MAT_CHAR)
-            _emit( 0.22, 1.08, 0.52, 0.16, col_dark, MAT_CHAR)
-            _emit( 0.00, 1.32, 0.44, 0.22, col_acc * (glow_pulse * 1.15), MAT_GLOW)
-            for side in (-1.0, 1.0):
-                _emit(side * (0.46 + ear_flap * 0.4), 1.48, 0.0,
-                      0.28, col_acc * glow_pulse, MAT_GLOW)
-                _emit(side * (0.72 + ear_flap * 0.7), 1.76 + ear_flap * 0.35, -0.08,
-                      0.25, col_acc * (glow_pulse * 1.1), MAT_GLOW)
+            ear_flap = F32(0.26) * np.sin(F32(cyc * math.tau * 4.0) + ph) + F32(0.30 * kick)
+            lx[:, tags == 8] -= (ear_flap * F32(0.55))[:, None]
+            ly[:, tags == 8] += (ear_flap * F32(0.22))[:, None]
+            lx[:, tags == 9] += (ear_flap * F32(0.55))[:, None]
+            ly[:, tags == 9] += (ear_flap * F32(0.22))[:, None]
+
+        sc_xz = (sc * squash_xz)[:, None]
+        sc_y = (sc * squash_y)[:, None]
+        rx_l = (lx * cyw + lz * syw) * sc_xz
+        rz_l = (lz * cyw - lx * syw) * sc_xz
+
+        wx = (wx0 + groove_x)[:, None] + rx_l
+        wy = (wy0 + hop_h)[:, None] + ly * sc_y
+        wz = wz0[:, None] + rz_l
+        rad = (tpl[None, :, 3] * sc[:, None]).ravel()
+
+        roles = tpl[:, 4].astype(np.int32)
+        gains = tpl[None, :, 5]
+        mats = tpl[:, 6].astype(np.uint8)
+        is_gl = (mats == MAT_GLOW)[None, :]
+        col_g = np.where(is_gl, gains * glow_pulse, gains)[:, :, None]
+        col = pals_i[:, roles, :] * col_g * tint[:, None, :]
+        np.clip(col, F32(0.0), F32(1.4), out=col)
+
+        xs.append(wx.ravel())
+        ys.append(wy.ravel())
+        zs.append(wz.ravel())
+        rs.append(rad)
+        cs.append(col.reshape(-1, 3))
+        ms.append(np.broadcast_to(mats[None, :], (n, k)).ravel())
 
     if not xs:
         return None
     return (
-        np.asarray(xs, dtype=np.float32),
-        np.asarray(ys, dtype=np.float32),
-        np.asarray(zs, dtype=np.float32),
-        np.asarray(rs, dtype=np.float32),
-        np.clip(np.asarray(cs, dtype=np.float32), 0.0, 1.4),
-        np.asarray(ms, dtype=np.uint8),
+        np.concatenate(xs),
+        np.concatenate(ys),
+        np.concatenate(zs),
+        np.concatenate(rs),
+        np.concatenate(cs),
+        np.concatenate(ms),
     )
+
+
+# Precomputed glider orbital parameters (14 graceful sky manta-gliders!)
+_GLIDER_I = np.arange(14, dtype=np.float32)
+_GLIDER_PH = (_GLIDER_I * np.float32(2.39996) + np.float32(0.4)).astype(np.float32)
+_GLIDER_ORBIT_R = (np.float32(16.0) + np.float32(13.0) * ((_GLIDER_I % 5) / np.float32(4.0))).astype(np.float32)
+_GLIDER_OMEGA = (np.float32(0.34) + np.float32(0.04) * (_GLIDER_I % 3)).astype(np.float32)
+_GLIDER_FLAP_F = (np.float32(4.8) + np.float32(0.5) * (_GLIDER_I % 4)).astype(np.float32)
 
 
 def gather_sky_gliders(ark_pos: np.ndarray, t: float, telem,
                        body_col=(0.86, 0.94, 1.00), tip_col=(0.40, 0.98, 1.00)):
-    """Build 3D discs for a graceful flock of 14 alien sky manta-gliders wheeling around the Ark."""
-    xs, ys, zs, rs, cs, ms = [], [], [], [], [], []
-    ax, ay, az = float(ark_pos[0]), float(ark_pos[1]), float(ark_pos[2])
-    bc = np.asarray(body_col, dtype=np.float32)
-    tc = np.asarray(tip_col, dtype=np.float32) * np.float32(0.95 + 0.45 * float(telem.lead_env) + 0.3 * float(telem.pad_env))
+    """Vectorized 3D discs for 14 graceful alien sky manta-gliders with glowing ribbon tails."""
+    F32 = np.float32
+    ax, ay, az = F32(ark_pos[0]), F32(ark_pos[1]), F32(ark_pos[2])
+    bc = np.asarray(body_col, dtype=F32)
+    tc = np.asarray(tip_col, dtype=F32) * F32(0.95 + 0.45 * float(telem.lead_env) + 0.30 * float(telem.pad_env))
 
-    for i in range(14):
-        ph = i * 2.39996 + 0.4
-        orbit_r = 16.0 + 13.0 * ((i % 5) / 4.0)
-        ang = t * (0.34 + 0.04 * (i % 3)) + ph
-        ca, sa = math.cos(ang), math.sin(ang)
-        bx = ax + ca * orbit_r + 4.5 * math.sin(t * 0.5 + ph)
-        bz = az + sa * (orbit_r * 1.25) + 4.0
-        by = ay - 3.0 + 6.5 * math.sin(t * 0.42 + ph * 1.3) + 1.8 * math.cos(ang * 2.0)
+    ft = F32(t)
+    ang = ft * _GLIDER_OMEGA + _GLIDER_PH
+    ca = np.cos(ang)
+    sa = np.sin(ang)
+    bx = ax + ca * _GLIDER_ORBIT_R + F32(4.5) * np.sin(ft * F32(0.5) + _GLIDER_PH)
+    bz = az + sa * (_GLIDER_ORBIT_R * F32(1.25)) + F32(4.0)
+    by = ay - F32(3.0) + F32(6.5) * np.sin(ft * F32(0.42) + _GLIDER_PH * F32(1.3)) + F32(1.8) * np.cos(ang * F32(2.0))
 
-        tx, tz = -sa, ca
-        rx, rz = tz, -tx
-        flap = math.sin(t * (4.8 + 0.5 * (i % 4)) + ph * 2.1)
-        wing_dy = 0.58 * flap
+    tx_d, tz_d = -sa, ca
+    rx_d, rz_d = tz_d, -tx_d
+    flap = np.sin(ft * _GLIDER_FLAP_F + _GLIDER_PH * F32(2.1))
+    wing_dy = F32(0.62) * flap
 
-        xs.extend([bx, bx - tx * 0.75])
-        ys.extend([by, by - 0.08])
-        zs.extend([bz, bz - tz * 0.75])
-        rs.extend([0.46, 0.32])
-        cs.extend([bc, tc * 0.85])
-        ms.extend([MAT_CHAR, MAT_GLOW])
+    # 8 discs per glider: head/body, inner tail, outer luminous tail tip, left/right mid-wings, left/right wingtips, dorsal crest
+    # Stack (14, 7) vectorized
+    px = np.stack((
+        bx,
+        bx - tx_d * F32(0.75),
+        bx - tx_d * F32(1.55),
+        bx - rx_d * F32(0.72) - tx_d * F32(0.18),
+        bx + rx_d * F32(0.72) - tx_d * F32(0.18),
+        bx - rx_d * F32(1.48) - tx_d * F32(0.55),
+        bx + rx_d * F32(1.48) - tx_d * F32(0.55),
+    ), axis=1).ravel()
+    py = np.stack((
+        by,
+        by - F32(0.08) - wing_dy * F32(0.12),
+        by - F32(0.16) - wing_dy * F32(0.25),
+        by + wing_dy * F32(0.45),
+        by + wing_dy * F32(0.45),
+        by + wing_dy * F32(1.08),
+        by + wing_dy * F32(1.08),
+    ), axis=1).ravel()
+    pz = np.stack((
+        bz,
+        bz - tz_d * F32(0.75),
+        bz - tz_d * F32(1.55),
+        bz - rz_d * F32(0.72) - tz_d * F32(0.18),
+        bz + rz_d * F32(0.72) - tz_d * F32(0.18),
+        bz - rz_d * F32(1.48) - tz_d * F32(0.55),
+        bz + rz_d * F32(1.48) - tz_d * F32(0.55),
+    ), axis=1).ravel()
 
-        for side in (-1.0, 1.0):
-            xs.append(bx + rx * (0.68 * side) - tx * 0.15)
-            ys.append(by + wing_dy * 0.45)
-            zs.append(bz + rz * (0.68 * side) - tz * 0.15)
-            rs.append(0.38)
-            cs.append(bc * 0.92)
-            ms.append(MAT_CHAR)
-            xs.append(bx + rx * (1.38 * side) - tx * 0.48)
-            ys.append(by + wing_dy * 1.05)
-            zs.append(bz + rz * (1.38 * side) - tz * 0.48)
-            rs.append(0.32)
-            cs.append(tc)
-            ms.append(MAT_GLOW)
+    r_tpl = np.array([0.48, 0.34, 0.24, 0.40, 0.40, 0.32, 0.32], dtype=F32)
+    c_tpl = np.clip(np.stack((
+        bc,
+        tc * F32(0.85),
+        tc * F32(0.55),
+        bc * F32(0.92),
+        bc * F32(0.92),
+        tc,
+        tc,
+    ), axis=0), F32(0.0), F32(1.4))
+    m_tpl = np.array([MAT_CHAR, MAT_GLOW, MAT_GLOW, MAT_CHAR, MAT_CHAR, MAT_GLOW, MAT_GLOW], dtype=np.uint8)
 
-    return (
-        np.asarray(xs, dtype=np.float32),
-        np.asarray(ys, dtype=np.float32),
-        np.asarray(zs, dtype=np.float32),
-        np.asarray(rs, dtype=np.float32),
-        np.clip(np.asarray(cs, dtype=np.float32), 0.0, 1.4),
-        np.asarray(ms, dtype=np.uint8),
-    )
+    n = 14
+    rs = np.tile(r_tpl, n)
+    cs = np.tile(c_tpl, (n, 1))
+    ms = np.tile(m_tpl, n)
+    return px, py, pz, rs, cs, ms

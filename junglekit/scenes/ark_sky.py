@@ -214,9 +214,9 @@ LOOKS = {
         zenith=_f3(0.018, 0.038, 0.085),
         mid_sky=_f3(0.045, 0.105, 0.175),
         horizon=_f3(0.180, 0.320, 0.360),
-        sun_dir=_norm3(0.50, 0.22, 0.84),
+        sun_dir=_norm3(0.64, 0.16, 0.75),
         sun_col=_f3(0.76, 0.92, 1.00),
-        sun_strength=0.68,
+        sun_strength=0.62,
         amb_sky=_f3(0.18, 0.28, 0.36),
         amb_gnd=_f3(0.12, 0.18, 0.20),
         cloud_col=_f3(0.18, 0.26, 0.34),
@@ -233,7 +233,7 @@ LOOKS = {
         planet_a=_f3(0.62, 0.78, 0.90),
         planet_b=_f3(0.32, 0.50, 0.68),
         ring_col=_f3(0.82, 0.95, 1.00),
-        moon_dir=_norm3(0.40, 0.22, 0.89),
+        moon_dir=_norm3(0.16, 0.28, 0.94),
         meadow_a=_f3(0.12, 0.28, 0.24),
         meadow_b=_f3(0.24, 0.38, 0.34),
         clearing_col=_f3(0.34, 0.48, 0.44),
@@ -287,89 +287,189 @@ class ExoSky:
         self.star_col = (np.array([0.74, 0.86, 1.00], np.float32) * (1.0 - tint)
                          + np.array([1.00, 0.88, 0.72], np.float32) * tint)
 
+        # Precomputed 512-sample seamless angular distant mountain horizon ridges (eliminates flat horizon void!)
+        ang = np.linspace(0.0, math.tau, 512, endpoint=False, dtype=np.float32)
+        ph_r = rng.uniform(0.0, math.tau, 10).astype(np.float32)
+        # Far alpine silhouettes (up to ~0.088 sin-elevation)
+        r_far = (
+            0.036
+            + 0.024 * np.sin(ang * 3.0 + ph_r[0])
+            + 0.015 * np.abs(np.cos(ang * 5.0 + ph_r[1]))
+            + 0.010 * np.sin(ang * 11.0 + ph_r[2])
+            + 0.006 * np.cos(ang * 19.0 + ph_r[3])
+            + 0.004 * np.sin(ang * 31.0 + ph_r[4])
+        )
+        # Closer lower foothill ridge line
+        r_near = (
+            0.015
+            + 0.015 * np.sin(ang * 4.0 + ph_r[5])
+            + 0.009 * np.cos(ang * 9.0 + ph_r[6])
+            + 0.006 * np.sin(ang * 17.0 + ph_r[7])
+            + 0.003 * np.cos(ang * 29.0 + ph_r[8])
+        )
+        self._ridge_far = np.clip(r_far, 0.008, 0.105).astype(np.float32)
+        self._ridge_near = np.clip(r_near, -0.005, 0.058).astype(np.float32)
+
         # Weather particles (normalized box coordinates in [0, 1]^3 wrapped around camera)
         n_part = 140
         self.part_pos = rng.uniform(0.0, 1.0, (n_part, 3)).astype(np.float32)
         self.part_ph = rng.uniform(0.0, math.tau, n_part).astype(np.float32)
         self.part_speed = rng.uniform(0.65, 1.35, n_part).astype(np.float32)
 
-    def draw(self, rgb: np.ndarray, mat: np.ndarray, cam, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
-             t: float, telem, look: dict, lightning_flash: float = 0.0, weather_state: dict | None = None):
-        """Render the full atmospheric exoplanet sky with procedurally evolving weather & celestial drift."""
-        H, W = rx.shape
-        ws = weather_state or {}
-        sinel = np.clip(ry, -0.25, 1.0)
-        el_pos = np.clip(sinel, 0.0, 1.0)
+    @staticmethod
+    def _sample_bilinear(tex: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        """Fast 2x2 bilinear sample on a 128x128 periodic float32 noise texture."""
+        uf = u + np.float32(4096.0)
+        vf = v + np.float32(4096.0)
+        iu0 = uf.astype(np.int32)
+        iv0 = vf.astype(np.int32)
+        fx = uf - iu0.astype(np.float32)
+        fy = vf - iv0.astype(np.float32)
+        x0 = iu0 & 127
+        y0 = iv0 & 127
+        x1 = (x0 + 1) & 127
+        y1 = (y0 + 1) & 127
+        a0 = tex[y0, x0]
+        a1 = tex[y0, x1]
+        b0 = tex[y1, x0]
+        b1 = tex[y1, x1]
+        top = a0 + (a1 - a0) * fx
+        bot = b0 + (b1 - b0) * fx
+        return top + (bot - top) * fy
 
-        # Biome + weather atmospheric color shift (so the sky subtly breathes as biomes & fronts pass!)
-        hz_tint = ws.get("horizon_tint", np.ones(3, np.float32))
-        storm_dim = np.float32(1.0 - 0.32 * float(ws.get("squall", 0.0)))
+    def draw(self, rgb: np.ndarray, mat: np.ndarray, cam, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
+             t: float, telem, look: dict, lightning_flash: float = 0.0, weather_state: dict | None = None,
+             sky_mask: np.ndarray | None = None):
+        """Render the full atmospheric exoplanet sky (restricted to visible sky_mask pixels when given!)."""
+        F32 = np.float32
+        ws = weather_state or {}
+        if sky_mask is not None:
+            sy_i, sx_i = np.nonzero(sky_mask)
+            if len(sy_i) == 0:
+                return
+            rrx = rx[sy_i, sx_i]
+            rry = ry[sy_i, sx_i]
+            rrz = rz[sy_i, sx_i]
+        else:
+            sy_i = sx_i = None
+            rrx = rx.ravel()
+            rry = ry.ravel()
+            rrz = rz.ravel()
+
+        n_pix = len(rrx)
+        el_pos = np.maximum(rry, F32(0.0))
+
+        # Biome + weather atmospheric color shift
+        hz_tint = ws.get("horizon_tint", np.ones(3, F32))
+        squall = float(ws.get("squall", 0.0))
+        storm_dim = F32(1.0 - 0.32 * squall)
         zen_c = look["zenith"] * storm_dim
         mid_c = look["mid_sky"] * storm_dim
-        hz_c = np.clip(look["horizon"] * hz_tint * storm_dim, 0.0, 1.2)
+        hz_c = np.clip(look["horizon"] * hz_tint * storm_dim, F32(0.0), F32(1.2))
 
         # 1. Three-stop atmospheric sky gradient (horizon -> mid -> zenith)
-        k_hz = np.exp(-el_pos * np.float32(5.2))
-        k_zen = np.clip(el_pos * np.float32(1.45), 0.0, 1.0) ** np.float32(0.75)
-        sky = (mid_c * (1.0 - k_zen)[..., None] + zen_c * k_zen[..., None])
-        sky = sky * (1.0 - k_hz)[..., None] + hz_c * k_hz[..., None]
+        k_hz = np.exp(-el_pos * F32(5.0))
+        el_s = np.minimum(el_pos * F32(1.45), F32(1.0))
+        # Fast x^0.75 via sqrt(x * sqrt(x))
+        k_zen = np.sqrt(el_s * np.sqrt(el_s))
+        sky = mid_c * (F32(1.0) - k_zen)[:, None] + zen_c * k_zen[:, None]
+        sky = sky * (F32(1.0) - k_hz)[:, None] + hz_c * k_hz[:, None]
 
-        # 2. Sun / Moon directional atmospheric scatter + bright solar corona + crepuscular sunbeams!
+        # 2. Sun / Moon directional atmospheric scatter + corona + crepuscular sunbeams!
         sdir = ws.get("sun_dir", look["sun_dir"])
-        sx, sy, sz = sdir
-        c_sun = rx * sx + ry * sy + rz * sz
-        g_wide = np.exp(np.minimum(c_sun - np.float32(1.0), np.float32(0.0)) * np.float32(6.0))
-        g_core = np.exp(np.minimum(c_sun - np.float32(1.0), np.float32(0.0)) * np.float32(180.0))
-        sun_disc = np.clip((c_sun - np.float32(0.9982)) * np.float32(950.0), 0.0, 1.0)
-        s_str = np.float32(look["sun_strength"] * (1.0 - 0.50 * float(ws.get("squall", 0.0))))
-        sky += ((0.18 * g_wide + 0.55 * g_core + 0.75 * sun_disc) * s_str)[..., None] * look["sun_col"]
+        sx, sy, sz = F32(sdir[0]), F32(sdir[1]), F32(sdir[2])
+        c_sun = rrx * sx + rry * sy + rrz * sz
+        cs_neg = np.minimum(c_sun - F32(1.0), F32(0.0))
+        g_wide = np.exp(cs_neg * F32(6.0))
+        g_core = np.exp(cs_neg * F32(175.0))
+        sun_disc = np.clip((c_sun - F32(0.9983)) * F32(1000.0), F32(0.0), F32(1.0))
+        s_str = F32(look["sun_strength"] * (1.0 - 0.50 * squall))
+        sky += ((F32(0.20) * g_wide + F32(0.54) * g_core + F32(0.72) * sun_disc) * s_str)[:, None] * look["sun_col"]
 
-        # Crepuscular light shafts fanning down from sun breaks when sunbeams swell!
+        # Crepuscular light shafts fanning down from sun breaks!
         beams = float(ws.get("sunbeams", 0.0))
-        if beams > 0.05 and float(s_str) > 0.25:
-            # Diagonal fan angles relative to sun direction
-            du = rx - sx
-            dv = ry - sy
-            ang_s = np.arctan2(dv, du)
-            ray_fan = (0.5 + 0.5 * np.sin(ang_s * np.float32(9.0) + np.float32(t * 0.18))) ** 3
-            ray_fan *= np.exp(np.minimum(c_sun - np.float32(1.0), np.float32(0.0)) * np.float32(3.2))
-            ray_fan *= np.clip(el_pos * np.float32(5.5), 0.0, 1.0) * np.clip(np.float32(0.65) - el_pos, 0.0, 1.0)
-            sky += (ray_fan * np.float32(0.24 * beams * float(s_str)))[..., None] * look["sun_col"]
+        if beams > 0.05 and float(s_str) > 0.22:
+            ang_s = np.arctan2(rry - sy, rrx - sx)
+            rf_s = F32(0.5) + F32(0.5) * np.sin(ang_s * F32(9.0) + F32(t * 0.18))
+            ray_fan = (rf_s * rf_s * rf_s) * np.exp(cs_neg * F32(3.0))
+            ray_fan *= np.minimum(el_pos * F32(5.5), F32(1.0)) * np.clip(F32(0.68) - el_pos, F32(0.0), F32(1.0))
+            sky += (ray_fan * F32(0.26 * beams * float(s_str)))[:, None] * look["sun_col"]
 
         # Subtle galactic band when stars are prominent
         star_lvl = float(ws.get("stars", look["stars"]))
         if star_lvl > 0.22:
-            dm = rx * np.float32(0.32) + ry * np.float32(0.55) - rz * np.float32(0.77)
-            band = np.exp(-(dm * np.float32(5.2)) ** 2) * np.clip(el_pos * np.float32(4.0), 0.0, 1.0)
-            sky += (band * np.float32(0.055 * star_lvl))[..., None] * np.array([0.45, 0.55, 0.90], np.float32)
+            dm = rrx * F32(0.32) + rry * F32(0.55) - rrz * F32(0.77)
+            band = np.exp(-(dm * F32(5.2)) ** 2) * np.minimum(el_pos * F32(4.0), F32(1.0))
+            sky += (band * F32(0.062 * star_lvl))[:, None] * np.array([0.46, 0.56, 0.92], F32)
 
-        # 3. Twinkling celestial stars
-        mat[:] = MAT_SKY
-        if star_lvl > 0.04:
-            self._draw_stars(sky, mat, cam, t, star_lvl)
+        # Track per-pixel material ID for sky pixels
+        smat = np.full(n_pix, MAT_SKY, dtype=np.uint8)
 
-        # 4. Analytic 3D Ringed Gas Giant + Companion Crescent Moon (slowly drifting!)
-        self._draw_ringed_planet(sky, mat, rx, ry, rz, look, ws)
-        self._draw_crescent_moon(sky, rx, ry, rz, look)
+        # 3. Analytic 3D Ringed Gas Giant + Sculpted Companion Crescent Moon
+        self._draw_ringed_planet_1d(sky, smat, rrx, rry, rrz, t, look, ws)
+        self._draw_crescent_moon_1d(sky, rrx, rry, rrz, look, ws)
 
-        # 5. Shimmering procedural Aurora Borealis curtains (evolving with biomes & swells!)
+        # 4. Shimmering dual-curtain Aurora Borealis
         aurora_lvl = float(ws.get("aurora", look["aurora"]))
         if aurora_lvl > 0.05:
-            self._draw_aurora(sky, mat, rx, ry, rz, t, telem, aurora_lvl)
+            self._draw_aurora_1d(sky, rrx, rry, rrz, t, telem, aurora_lvl)
 
-        # 6. Drifting layered volumetric sky clouds + storm lightning illumination
-        self._draw_clouds(sky, rx, ry, rz, t, look, g_wide, lightning_flash, ws)
+        # 5. Smooth bilinear volumetric drifting clouds + high cirrus wisps + storm lightning
+        self._draw_clouds_1d(sky, rrx, rry, rrz, t, look, g_wide, lightning_flash, ws)
 
-        below = ry < np.float32(0.0)
-        if below.any():
-            mist_c = ws.get("mist_col", look["mist_col"])
-            sky[below] = mist_c
+        # 6. Seamless Multi-Layered Distant Mountain Horizon Silhouette + Below-Horizon Mist
+        #    (Completely eliminates the harsh flat fog seam at the edge of terrain raymarch!)
+        mist_c = ws.get("mist_col", look["mist_col"])
+        hor_band = rry < F32(0.115)
+        if hor_band.any():
+            hi = np.flatnonzero(hor_band)
+            hrx, hry, hrz = rrx[hi], rry[hi], rrz[hi]
+            az_h = np.arctan2(hrx, hrz)
+            # Map [-pi, pi] -> [0, 511]
+            idx_a = ((az_h * F32(512.0 / math.tau) + F32(512.0)).astype(np.int32)) & 511
+            rf_h = self._ridge_far[idx_a]
+            rn_h = self._ridge_near[idx_a]
 
-        rgb[:] = sky
+            # Far distant mountain range silhouette (veiled in atmospheric haze + warm sun-scatter rim!)
+            in_far = hry < rf_h
+            if in_far.any():
+                fi = hi[in_far]
+                depth_f = np.minimum((rf_h[in_far] - hry[in_far]) * F32(22.0), F32(1.0))
+                far_base = mist_c * F32(0.76) + mid_c * F32(0.24)
+                sun_rim = g_wide[fi] * F32(0.22 * float(s_str))
+                far_col = far_base[None, :] + look["sun_col"][None, :] * sun_rim[:, None]
+                # Soft crest anti-aliasing
+                cov_f = np.minimum((rf_h[in_far] - hry[in_far]) * F32(120.0), F32(1.0))
+                blend_f = cov_f * (F32(0.52) + F32(0.32) * depth_f)
+                sky[fi] = sky[fi] * (F32(1.0) - blend_f)[:, None] + far_col * blend_f[:, None]
 
-    def _draw_stars(self, sky: np.ndarray, mat: np.ndarray, cam, t: float, strength: float):
-        H, W = sky.shape[:2]
-        # Place stars at huge distance along their celestial directions relative to cam.pos
+            # Closer foothill silhouette blending seamlessly into valley mist below horizon
+            in_near = hry < rn_h
+            if in_near.any():
+                ni = hi[in_near]
+                h_n = hry[in_near]
+                cov_n = np.minimum((rn_h[in_near] - h_n) * F32(120.0), F32(1.0))
+                below_k = np.clip(-h_n * F32(14.0), F32(0.0), F32(1.0))
+                near_ridge_c = mist_c * F32(0.58) + look["amb_gnd"] * F32(0.45)
+                near_col = near_ridge_c[None, :] * (F32(1.0) - below_k)[:, None] + mist_c[None, :] * below_k[:, None]
+                blend_n = cov_n * (F32(0.76) + F32(0.24) * below_k)
+                sky[ni] = sky[ni] * (F32(1.0) - blend_n)[:, None] + near_col * blend_n[:, None]
+
+        # Scatter back into framebuffer
+        if sy_i is not None:
+            rgb[sy_i, sx_i] = sky
+            mat[sy_i, sx_i] = smat
+        else:
+            rgb[:] = sky.reshape(rx.shape[0], rx.shape[1], 3)
+            mat[:] = smat.reshape(rx.shape[0], rx.shape[1])
+
+        # 7. Twinkling celestial stars + occasional shooting stars (strictly masked to sky!)
+        if star_lvl > 0.04:
+            self._draw_stars(rgb, mat, cam, t, star_lvl, sky_mask)
+
+    def _draw_stars(self, rgb: np.ndarray, mat: np.ndarray, cam, t: float, strength: float,
+                    sky_mask: np.ndarray | None = None):
+        H, W = rgb.shape[:2]
         pts = cam.pos[None, :] + self.star_dir * np.float32(500.0)
         sx, sy, _depth, valid = cam.project(pts)
         ix = np.rint(sx).astype(np.int32)
@@ -379,207 +479,248 @@ class ExoSky:
             return
         idx = np.flatnonzero(ok)
         ix, iy = ix[idx], iy[idx]
-        twinkle = np.float32(0.70) + np.float32(0.30) * np.sin(np.float32(t) * self.star_freq[idx] + self.star_ph[idx])
+        if sky_mask is not None:
+            on_sky = sky_mask[iy, ix]
+            if not on_sky.any():
+                return
+            sel = np.flatnonzero(on_sky)
+            idx, ix, iy = idx[sel], ix[sel], iy[sel]
+        twinkle = np.float32(0.68) + np.float32(0.32) * np.sin(np.float32(t) * self.star_freq[idx] + self.star_ph[idx])
         mag = self.star_mag[idx] * twinkle * np.float32(strength)
         col = self.star_col[idx] * mag[:, None]
-        np.add.at(sky, (iy, ix), col)
+        np.add.at(rgb, (iy, ix), col)
         bright = mag > np.float32(0.28)
         if bright.any():
             mat[iy[bright], ix[bright]] = MAT_STAR
 
-    def _draw_ringed_planet(self, sky: np.ndarray, mat: np.ndarray,
-                            rx: np.ndarray, ry: np.ndarray, rz: np.ndarray, look: dict, ws: dict | None = None):
-        """Analytic 3D banded gas giant + tilted planetary ring system with Cassini gap & shadow."""
-        ws = ws or {}
+        # Occasional delicate shooting star streaking across starry twilight/highland skies
+        if strength > 0.35:
+            cyc_s = t * 0.16
+            slot = int(math.floor(cyc_s))
+            frac = cyc_s - slot
+            if frac < 0.16:
+                u_m = frac / 0.16
+                # Deterministic per-slot meteor trajectory in upper sky
+                az0 = ((slot * 1.6180339) % 1.0) * math.tau
+                el0 = 0.24 + ((slot * 0.75487) % 1.0) * 0.28
+                d_az = 0.22 if (slot & 1) == 0 else -0.22
+                d_el = -0.11
+                m_pts = []
+                for k in range(6):
+                    uk = max(0.0, u_m - k * 0.032)
+                    a_k = az0 + d_az * uk
+                    e_k = el0 + d_el * uk
+                    ce = math.cos(e_k)
+                    m_pts.append((math.sin(a_k) * ce, math.sin(e_k), math.cos(a_k) * ce))
+                mp = cam.pos[None, :] + np.asarray(m_pts, dtype=np.float32) * np.float32(500.0)
+                mx, my, _, mv = cam.project(mp)
+                fade_m = math.sin(u_m * math.pi) * min(1.0, strength)
+                for k in range(6):
+                    if not mv[k]:
+                        continue
+                    px_k, py_k = int(round(float(mx[k]))), int(round(float(my[k])))
+                    if 0 <= px_k < W and 0 <= py_k < H and (sky_mask is None or sky_mask[py_k, px_k]):
+                        gain_k = np.float32((1.0 - k / 6.0) * 0.95 * fade_m)
+                        rgb[py_k, px_k] += np.array([0.85, 0.94, 1.00], np.float32) * gain_k
+                        if k == 0 and gain_k > 0.25:
+                            mat[py_k, px_k] = MAT_STAR
+
+    def _draw_ringed_planet_1d(self, sky: np.ndarray, smat: np.ndarray,
+                               rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
+                               t: float, look: dict, ws: dict):
+        """Analytic 3D banded gas giant + tilted planetary ring system with Cassini gap & atmospheric limb."""
+        F32 = np.float32
         pdir = ws.get("planet_dir", look["planet_dir"])
         R = float(look["planet_rad"])
-        pvis = np.float32(ws.get("planet_vis", look.get("planet_vis", 1.0)))
+        pvis = F32(ws.get("planet_vis", look.get("planet_vis", 1.0)))
         if float(pvis) <= 0.04:
             return
-        # Quick angular proximity cull (planet + rings span <= 2.7*R)
-        dot_p = rx * pdir[0] + ry * pdir[1] + rz * pdir[2]
+        dot_p = rx * F32(pdir[0]) + ry * F32(pdir[1]) + rz * F32(pdir[2])
         cos_cut = math.cos(min(1.2, R * 2.85))
-        mask = (dot_p > np.float32(cos_cut)) & (ry > np.float32(-0.02))
+        mask = (dot_p > F32(cos_cut)) & (ry > F32(-0.02))
         if not mask.any():
             return
 
-        # Build local planet tangent frame (pu right, pv tilted polar up)
-        up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        up_ref = np.array([0.0, 1.0, 0.0], dtype=F32)
         pu = np.cross(up_ref, pdir)
         pu /= max(1e-6, float(np.linalg.norm(pu)))
         pv0 = np.cross(pdir, pu)
-        # Tilt planet axis ~21 degrees for iconic dramatic ring slant!
         tilt = 0.36
         ct, st = math.cos(tilt), math.sin(tilt)
         pu_t = pu * ct + pv0 * st
         pv_t = -pu * st + pv0 * ct
 
-        ys, xs = np.nonzero(mask)
-        rrx, rry, rrz = rx[ys, xs], ry[ys, xs], rz[ys, xs]
-        dp = dot_p[ys, xs]
-        inv_dp = np.float32(1.0) / np.maximum(dp, np.float32(0.2))
-        # Normalized tangent plane coordinates in units of planet radius R
-        u = (rrx * pu_t[0] + rry * pu_t[1] + rrz * pu_t[2]) * inv_dp / np.float32(R)
-        v = (rrx * pv_t[0] + rry * pv_t[1] + rrz * pv_t[2]) * inv_dp / np.float32(R)
+        idx = np.flatnonzero(mask)
+        rrx, rry, rrz = rx[idx], ry[idx], rz[idx]
+        inv_dp = F32(1.0) / np.maximum(dot_p[idx], F32(0.2))
+        inv_R = F32(1.0 / R)
+        u = (rrx * F32(pu_t[0]) + rry * F32(pu_t[1]) + rrz * F32(pu_t[2])) * inv_dp * inv_R
+        v = (rrx * F32(pv_t[0]) + rry * F32(pv_t[1]) + rrz * F32(pv_t[2])) * inv_dp * inv_R
 
-        # Sun direction in planet local coordinates
         sdir = look["sun_dir"]
         su = float(np.dot(sdir, pu_t))
         sv = float(np.dot(sdir, pv_t))
-        sw = float(np.dot(sdir, -pdir))  # positive when sun lights the face toward us
+        sw = float(np.dot(sdir, -pdir))
         sn = math.sqrt(su * su + sv * sv + sw * sw) + 1e-6
         su, sv, sw = su / sn, sv / sn, sw / sn
 
-        # Sphere intersection in normalized disk coords
         r2 = u * u + v * v
-        in_sphere = r2 < np.float32(1.0)
-        sphere_cov = np.clip((np.float32(1.0) - np.sqrt(np.maximum(r2, np.float32(0.0)))) * np.float32(12.0), 0.0, 1.0)
+        in_sphere = r2 < F32(1.0)
+        sphere_cov = np.clip((F32(1.0) - np.sqrt(np.maximum(r2, F32(0.0)))) * F32(12.0), F32(0.0), F32(1.0))
 
-        # Tilted ring plane intersection: clean elliptical Saturn-like rings wrapping around equator
-        sin_rp = np.float32(0.32)
+        # Tilted ring plane intersection
         xr = u
-        zr = v / sin_rp
+        zr = v * F32(1.0 / 0.32)
         rr = np.sqrt(xr * xr + zr * zr)
-        in_ring = (rr > np.float32(1.30)) & (rr < np.float32(2.48))
-        # Crisp Cassini division gap + smooth alias-free concentric ringlet bands
-        cassini = 1.0 - np.exp(-((rr - np.float32(1.94)) / np.float32(0.085)) ** 2)
-        bands = 0.74 + 0.26 * np.sin(rr * np.float32(10.5))
-        ring_edge = (np.clip((rr - np.float32(1.30)) * np.float32(7.0), 0.0, 1.0)
-                     * np.clip((np.float32(2.48) - rr) * np.float32(6.5), 0.0, 1.0))
-        # Attenuate rings proportionally to planet_vis (veiled softly in monsoon storms!)
-        ring_alpha = np.where(in_ring, np.clip(bands * cassini * ring_edge * np.float32(0.84) * pvis, 0.0, 0.88), np.float32(0.0))
-        # Planet casts soft smooth shadow on the far back side of the rings
-        behind_sun = np.clip((zr - np.float32(0.10)) * np.float32(2.5), 0.0, 1.0) * np.clip((np.float32(0.95) - np.abs(xr)) * np.float32(3.5), 0.0, 1.0)
-        ring_lit = np.float32(0.96) - np.float32(0.62) * behind_sun
-        ring_col = look["ring_col"][None, :] * ring_lit[:, None]
+        in_ring = (rr > F32(1.30)) & (rr < F32(2.48))
+        cassini = F32(1.0) - np.exp(-((rr - F32(1.94)) * F32(1.0 / 0.085)) ** 2)
+        bands = F32(0.72) + F32(0.22) * np.sin(rr * F32(11.0)) + F32(0.08) * np.cos(rr * F32(23.0))
+        ring_edge = (np.clip((rr - F32(1.30)) * F32(7.0), F32(0.0), F32(1.0))
+                     * np.clip((F32(2.48) - rr) * F32(6.5), F32(0.0), F32(1.0)))
+        ring_alpha = np.where(in_ring, np.clip(bands * cassini * ring_edge * F32(0.84) * pvis, F32(0.0), F32(0.88)), F32(0.0))
+        behind_sun = (np.clip((zr - F32(0.10)) * F32(2.5), F32(0.0), F32(1.0))
+                      * np.clip((F32(0.95) - np.abs(xr)) * F32(3.5), F32(0.0), F32(1.0)))
+        ring_lit = F32(0.96) - F32(0.64) * behind_sun
+        # Subtle warm/cool radial tint across the inner & outer rings
+        ring_tint = F32(0.92) + F32(0.14) * np.sin(rr * F32(4.2))
+        ring_col = look["ring_col"][None, :] * (ring_lit * ring_tint)[:, None]
 
-        # Back half of rings (v >= 0 passes cleanly behind top half of planet; v < 0 crosses cleanly in front!)
-        back_ring = ring_alpha * (v >= np.float32(0.0)).astype(np.float32)
-        front_ring = ring_alpha * (v < np.float32(0.0)).astype(np.float32)
+        is_back = v >= F32(0.0)
+        back_ring = np.where(is_back, ring_alpha, F32(0.0))
+        front_ring = np.where(is_back, F32(0.0), ring_alpha)
 
-        cur = sky[ys, xs].copy()
-        # Composite back rings first
-        cur = cur * (1.0 - back_ring)[:, None] + ring_col * back_ring[:, None]
+        cur = sky[idx].copy()
+        cur = cur * (F32(1.0) - back_ring)[:, None] + ring_col * back_ring[:, None]
 
-        # Composite banded gas giant sphere (keep disc silhouette clearly readable whenever rings show!)
         if in_sphere.any():
-            w = np.sqrt(np.clip(np.float32(1.0) - r2, 0.0, 1.0))
-            lat_band = np.float32(0.5) + np.float32(0.5) * np.sin(v * np.float32(13.5) + np.float32(0.5) * np.sin(u * np.float32(4.5)))
-            storm = np.exp(-((u - np.float32(0.22)) ** 2 / np.float32(0.03) + (v + np.float32(0.18)) ** 2 / np.float32(0.012)))
-            alb = look["planet_a"][None, :] * (1.0 - lat_band)[:, None] + look["planet_b"][None, :] * lat_band[:, None]
-            alb += storm[:, None] * np.array([0.22, 0.14, 0.08], np.float32)
-            # Soft spherical Lambert + subtle atmospheric limb glow
-            ndotl = u * np.float32(su) + v * np.float32(sv) + w * np.float32(max(0.25, sw + 0.48))
-            lit = np.clip(ndotl * np.float32(1.15) + np.float32(0.20), 0.0, 1.0)
-            limb = (np.float32(1.0) - w) ** np.float32(2.4) * (np.float32(0.35) + np.float32(0.65) * lit)
-            p_col = alb * (np.float32(0.18) + np.float32(0.84) * lit)[:, None] + look["sun_col"][None, :] * (limb * np.float32(0.34))[:, None]
-            # Blend smoothly with atmospheric sky haze (sphere stays cohesive with rings at all pvis!)
-            eff_cov = sphere_cov * np.clip(np.float32(0.52) + np.float32(0.48) * lit, 0.0, 1.0) * np.clip(pvis * np.float32(1.35), 0.0, 1.0)
-            cur = cur * (1.0 - eff_cov)[:, None] + p_col * eff_cov[:, None]
+            w = np.sqrt(np.clip(F32(1.0) - r2, F32(0.0), F32(1.0)))
+            lat_band = F32(0.5) + F32(0.5) * np.sin(v * F32(14.0) + F32(0.45) * np.sin(u * F32(4.5) + F32(t * 0.04)))
+            storm = np.exp(-((u - F32(0.22)) ** 2 * F32(33.3) + (v + F32(0.18)) ** 2 * F32(83.3)))
+            alb = look["planet_a"][None, :] * (F32(1.0) - lat_band)[:, None] + look["planet_b"][None, :] * lat_band[:, None]
+            alb += storm[:, None] * np.array([0.24, 0.15, 0.09], F32)
+            ndotl = u * F32(su) + v * F32(sv) + w * F32(max(0.25, sw + 0.48))
+            lit = np.clip(ndotl * F32(1.18) + F32(0.18), F32(0.0), F32(1.0))
+            mw = F32(1.0) - w
+            limb = (mw * mw * np.sqrt(mw)) * (F32(0.32) + F32(0.68) * lit)
+            p_col = alb * (F32(0.16) + F32(0.86) * lit)[:, None] + look["sun_col"][None, :] * (limb * F32(0.38))[:, None]
+            eff_cov = sphere_cov * np.clip(F32(0.55) + F32(0.45) * lit, F32(0.0), F32(1.0)) * np.minimum(pvis * F32(1.35), F32(1.0))
+            cur = cur * (F32(1.0) - eff_cov)[:, None] + p_col * eff_cov[:, None]
 
-        # Composite front rings crossing cleanly over the planet!
-        cur = cur * (1.0 - front_ring)[:, None] + ring_col * front_ring[:, None]
-        sky[ys, xs] = cur
-        # Mark bright ring/planet pixels as MAT_STAR only when clearly visible (not buried in storm clouds)
+        cur = cur * (F32(1.0) - front_ring)[:, None] + ring_col * front_ring[:, None]
+        sky[idx] = cur
         if float(pvis) > 0.55:
-            bright_p = (sphere_cov > np.float32(0.6)) | (ring_alpha > np.float32(0.45))
+            bright_p = (sphere_cov > F32(0.6)) | (ring_alpha > F32(0.45))
             if bright_p.any():
-                mat[ys[bright_p], xs[bright_p]] = MAT_STAR
+                smat[idx[bright_p]] = MAT_STAR
 
-    def _draw_crescent_moon(self, sky: np.ndarray, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray, look: dict):
-        """Small sculpted companion crescent moon high in the exoplanet sky."""
+    def _draw_crescent_moon_1d(self, sky: np.ndarray, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
+                               look: dict, ws: dict):
+        """Sculpted companion crescent moon with crisp dark terminator so it never blooms into a white blob."""
+        F32 = np.float32
         mdir = look["moon_dir"]
-        R = 0.044
-        dot_m = rx * mdir[0] + ry * mdir[1] + rz * mdir[2]
-        mask = dot_m > np.float32(math.cos(R * 1.35))
+        R = 0.042
+        dot_m = rx * F32(mdir[0]) + ry * F32(mdir[1]) + rz * F32(mdir[2])
+        mask = dot_m > F32(math.cos(R * 1.35))
         if not mask.any():
             return
-        up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        up_ref = np.array([0.0, 1.0, 0.0], dtype=F32)
         mu = np.cross(up_ref, mdir)
         mu /= max(1e-6, float(np.linalg.norm(mu)))
         mv = np.cross(mdir, mu)
-        ys, xs = np.nonzero(mask)
-        rrx, rry, rrz = rx[ys, xs], ry[ys, xs], rz[ys, xs]
-        u = (rrx * mu[0] + rry * mu[1] + rrz * mu[2]) / np.float32(R)
-        v = (rrx * mv[0] + rry * mv[1] + rrz * mv[2]) / np.float32(R)
+        idx = np.flatnonzero(mask)
+        rrx, rry, rrz = rx[idx], ry[idx], rz[idx]
+        inv_R = F32(1.0 / R)
+        u = (rrx * F32(mu[0]) + rry * F32(mu[1]) + rrz * F32(mu[2])) * inv_R
+        v = (rrx * F32(mv[0]) + rry * F32(mv[1]) + rrz * F32(mv[2])) * inv_R
         r2 = u * u + v * v
-        cov = np.clip((np.float32(1.0) - np.sqrt(np.maximum(r2, np.float32(0.0)))) * np.float32(6.0), 0.0, 1.0)
-        w = np.sqrt(np.clip(np.float32(1.0) - r2, 0.0, 1.0))
-        lit = np.clip((u * np.float32(0.75) + v * np.float32(0.32) + w * np.float32(0.58)) * np.float32(2.2), 0.0, 1.0)
-        mcol = np.array([0.96, 0.94, 0.88], dtype=np.float32) * (np.float32(0.10) + np.float32(0.95) * lit)[:, None]
-        eff = cov * (np.float32(0.35) + np.float32(0.65) * lit)
-        sky[ys, xs] = sky[ys, xs] * (1.0 - eff)[:, None] + mcol * eff[:, None]
+        cov = np.clip((F32(1.0) - np.sqrt(np.maximum(r2, F32(0.0)))) * F32(7.5), F32(0.0), F32(1.0))
+        w = np.sqrt(np.clip(F32(1.0) - r2, F32(0.0), F32(1.0)))
+        # Crisp sculptural crescent phase (sun grazing from side-behind -> thin glowing sickle!)
+        lit = np.clip((u * F32(0.88) + v * F32(0.30) + w * F32(0.18) - F32(0.32)) * F32(2.8), F32(0.0), F32(1.0))
+        vis_m = F32(max(0.25, 1.0 - 0.65 * float(ws.get("squall", 0.0))))
+        mcol = np.array([0.92, 0.94, 0.96], dtype=F32) * (F32(0.08) + F32(0.80) * lit)[:, None]
+        eff = cov * (F32(0.24) + F32(0.76) * lit) * vis_m
+        sky[idx] = sky[idx] * (F32(1.0) - eff)[:, None] + mcol * eff[:, None]
 
-    def _draw_aurora(self, sky: np.ndarray, mat: np.ndarray,
-                     rx: np.ndarray, ry: np.ndarray, rz: np.ndarray, t: float, telem, strength: float):
-        """Shimmering vertical Aurora Borealis curtains undulating to pad_env & spectrum."""
-        band = (ry > np.float32(0.05)) & (ry < np.float32(0.72))
+    def _draw_aurora_1d(self, sky: np.ndarray, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
+                        t: float, telem, strength: float):
+        """Dual-ribbon shimmering Aurora Borealis curtains with fine vertical ray striations."""
+        F32 = np.float32
+        band = (ry > F32(0.05)) & (ry < F32(0.76))
         if not band.any():
             return
-        ys, xs = np.nonzero(band)
-        rrx, rry, rrz = rx[ys, xs], ry[ys, xs], rz[ys, xs]
+        idx = np.flatnonzero(band)
+        rrx, rry, rrz = rx[idx], ry[idx], rz[idx]
         az = np.arctan2(rrx, rrz)
 
-        # Dual undulating luminous ribbons
         pad = float(telem.pad_env)
-        e_boost = np.float32((0.72 + 0.55 * pad + 0.30 * float(telem.lead_env)) * strength)
-        w1 = np.sin(az * np.float32(3.2) + np.float32(t * 0.42)) + np.float32(0.55) * np.sin(az * np.float32(7.5) - np.float32(t * 0.78))
-        y_base = np.float32(0.24) + np.float32(0.07) * w1
-        dy = rry - y_base
-        curtain = np.exp(-np.where(dy > 0, dy * np.float32(5.2), dy * np.float32(16.0)) ** 2)
-        stripes = np.float32(0.55) + np.float32(0.45) * np.sin(az * np.float32(26.0) + w1 * np.float32(2.8) + np.float32(t * 1.4))
-        intensity = curtain * stripes * e_boost * np.clip(rry * np.float32(6.0), 0.0, 1.0)
+        e_boost = F32((0.72 + 0.55 * pad + 0.30 * float(telem.lead_env)) * strength)
+        el_fade = np.minimum(rry * F32(6.0), F32(1.0))
 
-        # Emerald-cyan lower edge transitioning to shimmering violet-magenta upper fringe
-        up_mix = np.clip(dy * np.float32(3.8), 0.0, 1.0)[:, None]
-        c_low = np.array([0.14, 0.96, 0.68], dtype=np.float32)
-        c_hi = np.array([0.52, 0.30, 0.96], dtype=np.float32)
-        acol = c_low * (1.0 - up_mix) + c_hi * up_mix
-        sky[ys, xs] += acol * (intensity * np.float32(0.62))[:, None]
+        # Primary emerald-to-violet ribbon
+        w1 = np.sin(az * F32(3.2) + F32(t * 0.42)) + F32(0.55) * np.sin(az * F32(7.5) - F32(t * 0.78))
+        dy1 = rry - (F32(0.23) + F32(0.068) * w1)
+        s1 = np.where(dy1 > F32(0.0), dy1 * F32(5.2), dy1 * F32(16.5))
+        curt1 = np.exp(-(s1 * s1))
+        stripes1 = F32(0.52) + F32(0.48) * np.sin(az * F32(28.0) + w1 * F32(2.8) + F32(t * 1.45))
+        int1 = curt1 * stripes1 * e_boost * el_fade
 
-    def _draw_clouds(self, sky: np.ndarray, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
-                     t: float, look: dict, sun_glow: np.ndarray, lightning_flash: float,
-                     ws: dict | None = None):
-        """Planar projected drifting volumetric sky clouds with evolving fronts & lightning."""
-        ws = ws or {}
+        # Secondary higher counter-drifting teal-magenta ribbon
+        w2 = np.cos(az * F32(2.4) - F32(t * 0.32)) + F32(0.45) * np.sin(az * F32(6.2) + F32(t * 0.58))
+        dy2 = rry - (F32(0.36) + F32(0.06) * w2)
+        s2 = np.where(dy2 > F32(0.0), dy2 * F32(6.2), dy2 * F32(14.0))
+        curt2 = np.exp(-(s2 * s2))
+        stripes2 = F32(0.55) + F32(0.45) * np.cos(az * F32(22.0) - w2 * F32(2.2) - F32(t * 1.15))
+        int2 = curt2 * stripes2 * e_boost * el_fade * F32(0.55)
+
+        up_mix = np.clip(dy1 * F32(3.8), F32(0.0), F32(1.0))[:, None]
+        c_low = np.array([0.14, 0.96, 0.68], dtype=F32)
+        c_hi = np.array([0.52, 0.30, 0.96], dtype=F32)
+        c_sec = np.array([0.26, 0.72, 1.00], dtype=F32)
+        acol = c_low * (F32(1.0) - up_mix) + c_hi * up_mix
+        sky[idx] += acol * (int1 * F32(0.58))[:, None] + c_sec[None, :] * (int2 * F32(0.42))[:, None]
+
+    def _draw_clouds_1d(self, sky: np.ndarray, rx: np.ndarray, ry: np.ndarray, rz: np.ndarray,
+                        t: float, look: dict, sun_glow: np.ndarray, lightning_flash: float, ws: dict):
+        """Smooth bilinear dual-layer volumetric clouds with backlit silver-lining rims & storm lightning."""
+        F32 = np.float32
         cover = float(ws.get("cloud_cover", look["cloud_cover"]))
         alpha = float(ws.get("cloud_alpha", look["cloud_alpha"]))
         if alpha <= 0.02:
             return
-        above = ry > np.float32(0.015)
+        above = ry > F32(0.015)
         if not above.any():
             return
-        ys, xs = np.nonzero(above)
-        rrx, rry, rrz = rx[ys, xs], ry[ys, xs], rz[ys, xs]
+        idx = np.flatnonzero(above)
+        rrx, rry, rrz = rx[idx], ry[idx], rz[idx]
 
         wind_x = float(ws.get("wind_x", 0.95))
         wind_z = float(ws.get("wind_z", 0.45))
-        inv_y = np.float32(1.0) / np.maximum(rry, np.float32(0.045))
-        u = rrx * inv_y * np.float32(16.0) + np.float32(t * wind_x)
-        v = rrz * inv_y * np.float32(16.0) + np.float32(t * wind_z)
+        inv_y = F32(1.0) / np.maximum(rry, F32(0.048))
+        u = rrx * inv_y * F32(14.5) + F32(t * wind_x)
+        v = rrz * inv_y * F32(14.5) + F32(t * wind_z)
         tex = self.cloud_tex
-        n1 = tex[(v + np.float32(2048.0)).astype(np.int32) & 127,
-                 (u + np.float32(2048.0)).astype(np.int32) & 127]
-        n2 = tex[(v * np.float32(2.3) + np.float32(2079.0)).astype(np.int32) & 127,
-                 (u * np.float32(2.3) + np.float32(2111.0)).astype(np.int32) & 127]
-        dens = np.clip((n1 * np.float32(0.66) + n2 * np.float32(0.34) - np.float32(0.76 - cover * 0.48)) * np.float32(3.1),
-                       0.0, 1.0)
-        # Soft fade near horizon so clouds dissolve naturally into mist
-        fade = np.clip((rry - np.float32(0.018)) * np.float32(6.5), 0.0, 1.0)
-        dens *= fade * np.float32(alpha)
 
-        # Sunlit cloud rims + optional storm lightning core glow on snares!
+        # Smooth bilinear primary deck + higher wispy cirrus layer
+        n1 = self._sample_bilinear(tex, u, v)
+        n2 = self._sample_bilinear(tex, u * F32(2.25) + F32(31.0), v * F32(2.25) + F32(17.0))
+        dens = np.clip((n1 * F32(0.68) + n2 * F32(0.32) - F32(0.75 - cover * 0.48)) * F32(3.15), F32(0.0), F32(1.0))
+        fade = np.minimum((rry - F32(0.015)) * F32(6.5), F32(1.0))
+        dens *= fade * F32(alpha)
+
         squall = float(ws.get("squall", 0.0))
-        sg = sun_glow[ys, xs]
-        rim = np.clip(sg * np.float32(0.85 * (1.0 - 0.5 * squall)) + (np.float32(1.0) - dens) * np.float32(0.35), 0.0, 1.0)
-        c_base = look["cloud_col"] * np.float32(1.0 - 0.45 * squall)
-        c_lit = look["cloud_lit"] * np.float32(1.0 - 0.35 * squall)
-        ccol = c_base[None, :] * (1.0 - rim)[:, None] + c_lit[None, :] * rim[:, None]
+        sg = sun_glow[idx]
+        # Rich sunlit upper edge / silver lining vs cool shaded cloud belly
+        rim = np.clip(
+            sg * F32(0.92 * (1.0 - 0.5 * squall)) + (F32(1.0) - dens) * F32(0.38) + (n2 - F32(0.45)) * F32(0.30),
+            F32(0.0), F32(1.0),
+        )
+        c_base = look["cloud_col"] * F32(1.0 - 0.45 * squall)
+        c_lit = look["cloud_lit"] * F32(1.0 - 0.32 * squall)
+        ccol = c_base[None, :] * (F32(1.0) - rim)[:, None] + c_lit[None, :] * rim[:, None]
         if lightning_flash > 0.02:
-            # Concentrated storm cell illumination inside dense clouds!
-            cell = np.clip((n1 - np.float32(0.45)) * np.float32(3.0), 0.0, 1.0)
-            bolt = cell * np.float32(lightning_flash * 1.15)
-            ccol = ccol + bolt[:, None] * np.array([0.62, 0.80, 1.00], dtype=np.float32)
+            cell = np.clip((n1 - F32(0.45)) * F32(3.0), F32(0.0), F32(1.0))
+            bolt = cell * F32(lightning_flash * 1.15)
+            ccol = ccol + bolt[:, None] * np.array([0.62, 0.80, 1.00], dtype=F32)
 
-        # Dense storm clouds genuinely veil sky/planet behind them!
-        sky[ys, xs] = sky[ys, xs] * (1.0 - dens * np.float32(0.95))[:, None] + ccol * dens[:, None]
+        sky[idx] = sky[idx] * (F32(1.0) - dens * F32(0.94))[:, None] + ccol * dens[:, None]

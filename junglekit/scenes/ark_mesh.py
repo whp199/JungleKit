@@ -45,6 +45,11 @@ class ArkMesh:
     beacons: tuple[tuple[float, float, float, tuple[float, float, float], float], ...]
     portholes: np.ndarray        # (Np, 4) float32 (x, y, z, radius)
     porthole_cols: np.ndarray    # (Np, 3) float32
+    beacon_pts: np.ndarray       # (Nb, 3) float32 precomputed for batched splat
+    beacon_cols: np.ndarray      # (Nb, 3) float32
+    beacon_phases: np.ndarray    # (Nb,) float32
+    dome_core_mask: np.ndarray   # (Nt,) bool warm botanical inner crest panes
+    conduit_mask: np.ndarray     # (Nt,) bool subtle pulsing hull energy trim
 
 
 class _MeshBuilder:
@@ -143,24 +148,28 @@ def build_ark_mesh() -> ArkMesh:
     """Construct the colossal StasisKit Space Ark multi-part 3D triangle mesh."""
     mb = _MeshBuilder()
 
-    # Luminous brushed pearlescent ceramic-titanium hull + crisp bronze trim (pops cleanly in blocks & ASCII!)
-    HULL_TOP = (0.78, 0.83, 0.90)      # Gleaming sunlit ceramic-titanium dorsal deck
-    HULL_UPPER = (0.64, 0.71, 0.81)    # Crisp metallic upper beveled armor plates
-    HULL_FLANK = (0.48, 0.56, 0.68)    # Luminous steel-blue hull flanks (clean contrast vs hills!)
-    HULL_LOWER = (0.38, 0.46, 0.58)    # Sculpted ventral lower hull bevels
-    HULL_BELLY = (0.26, 0.33, 0.45)    # Armored dark-slate ventral keel (readable, never pitch black!)
-    HULL_TRIM = (0.90, 0.70, 0.38)     # Warm bronze-gold structural accent ribs
-    PROW_GOLD = (1.00, 0.78, 0.32)     # Forward Viewport command bridge panoramic slit
-    STASIS_WIN = (0.98, 0.74, 0.34)    # Warm golden flank viewport gallery strips
-    DOME_GLASS_A = (0.18, 0.82, 0.52)  # Deep luminous emerald-jade Hydroponics skylight
-    DOME_GLASS_B = (0.64, 0.90, 0.34)  # Warm golden-emerald conservatory glass crest
-    DOME_RIB = (0.20, 0.26, 0.36)      # Dark vaulted steel structural ribs
-    WING_TOP = (0.68, 0.75, 0.85)
-    WING_BOT = (0.28, 0.36, 0.48)
-    TOWER_WALL = (0.52, 0.60, 0.72)
-    NOZZLE_DARK = (0.12, 0.15, 0.22)
-    ENGINE_CORE = (0.28, 0.88, 1.00)
-    SCAN_EMITTER = (0.26, 0.94, 0.96)
+    # Sculpted pearlescent ceramic-titanium hull + warm bronze ribs + conservatory dome glass
+    HULL_TOP = (0.84, 0.88, 0.94)      # Gleaming sunlit ceramic-titanium dorsal deck
+    HULL_UPPER = (0.62, 0.70, 0.82)    # Crisp metallic upper beveled armor plates
+    HULL_FLANK = (0.42, 0.51, 0.65)    # Sculpted steel-blue hull flanks (high facet contrast)
+    HULL_LOWER = (0.31, 0.39, 0.52)    # Ventral lower hull bevels
+    HULL_BELLY = (0.20, 0.27, 0.38)    # Armored dark-slate ventral keel
+    HULL_TRIM = (0.94, 0.72, 0.36)     # Warm bronze-gold structural accent ribs
+    CONDUIT_CYAN = (0.24, 0.88, 0.96)  # Subtle luminous cyan architectural trim strip
+    PROW_GOLD = (1.00, 0.80, 0.34)     # Forward Viewport command bridge panoramic slit
+    STASIS_WIN = (1.00, 0.74, 0.32)    # Warm golden flank viewport gallery strips
+    DOME_GLASS_A = (0.12, 0.66, 0.44)  # Deep emerald-viridian conservatory side glass
+    DOME_GLASS_B = (0.42, 0.84, 0.36)  # Sunlit lush botanical canopy mid-glass
+    DOME_CORE = (0.86, 0.92, 0.42)     # Warm golden-emerald sunlit conservatory crown
+    DOME_RIB = (0.18, 0.23, 0.32)      # Crisp dark vaulted steel structural ribs
+    DOME_SILL = (0.82, 0.62, 0.32)     # Bronze conservatory base sill ring
+    WING_TOP = (0.72, 0.79, 0.89)
+    WING_BOT = (0.24, 0.32, 0.44)
+    TOWER_WALL = (0.46, 0.55, 0.68)
+    TOWER_DARK = (0.24, 0.31, 0.43)
+    NOZZLE_DARK = (0.10, 0.13, 0.20)
+    ENGINE_CORE = (0.28, 0.90, 1.00)
+    SCAN_EMITTER = (0.26, 0.96, 0.98)
 
     # ------------------------------------------------------------------
     # 1. ELONGATED ARMORED GENERATION HULL (8 stations, z = -22.5 .. +25.0)
@@ -179,15 +188,20 @@ def build_ark_mesh() -> ArkMesh:
     hull_rings = [_oct_ring(*st) for st in hull_stations]
 
     def _hull_style(seg: int, face: int):
-        # Crisp Forward Viewport panoramic slit on seg 4 upper bevels (faces 1 & 7) + narrow top
+        # Crisp Forward Viewport panoramic slit on seg 4 upper bevels (faces 1 & 7)
         if seg == 4 and face in (1, 7):
-            return (PROW_GOLD, MAT_GLOW, 0.78, "window")
-        # Warm bronze ceremonial trim bands on forward prow deck & aft bulkhead
-        if (seg == 5 and face == 0) or (seg == 0 and face == 0):
+            return (PROW_GOLD, MAT_GLOW, 0.82, "window")
+        # Warm bronze ceremonial trim bands on forward prow deck, prow ridge & aft bulkhead
+        if (seg in (5, 6) and face == 0) or (seg == 0 and face == 0):
             return (HULL_TRIM, MAT_METAL, 0.08, "hull")
-        # Illuminated midship flank viewing galleries (subtle narrow warm strip along seg 2)
+        # Illuminated midship flank viewing galleries along seg 2
         if seg == 2 and face in (2, 6):
-            return (STASIS_WIN, MAT_GLOW, 0.45, "window")
+            return (STASIS_WIN, MAT_GLOW, 0.50, "window")
+        # Warm bronze architectural trim on midship shoulder; clean steel-blue prow flank
+        if seg == 3 and face in (1, 7):
+            return (HULL_TRIM, MAT_METAL, 0.06, "hull")
+        if seg == 5 and face in (1, 7):
+            return (HULL_TRIM, MAT_METAL, 0.08, "hull")
         if face == 0:
             return (HULL_TOP, MAT_METAL, 0.0, "hull")
         if face in (1, 7):
@@ -202,29 +216,33 @@ def build_ark_mesh() -> ArkMesh:
         hull_rings,
         _hull_style,
         cap_start=(NOZZLE_DARK, MAT_METAL, 0.0, "hull", (0.0, 0.0, -1.0)),
-        cap_end=(HULL_TRIM, MAT_METAL, 0.08, "hull", (0.0, 0.0, 1.0)),
+        cap_end=(HULL_TRIM, MAT_METAL, 0.12, "hull", (0.0, 0.0, 1.0)),
     )
 
     # ------------------------------------------------------------------
     # 2. ICONIC RIBBED-GLASS HYDROPONICS DOME / BIOSPHERE VAULT
-    #    Elongated emerald-gold crystal vault along dorsal midship (z = -6.8 .. +10.2)
+    #    Multi-tone botanical conservatory with bronze base sill & vaulted ribs
     # ------------------------------------------------------------------
     dome_z = [-6.8, -3.4, -2.3, 1.1, 2.2, 5.6, 6.7, 10.2]
     dome_scale = [0.68, 0.96, 1.00, 1.02, 1.02, 0.98, 0.92, 0.58]
     dome_rings = []
     for z, s in zip(dome_z, dome_scale):
-        w0 = 3.85 * s
-        w1 = 2.75 * s
-        w2 = 1.20 * s
-        y0 = 3.25
-        y1 = 3.30 + 2.05 * s
-        y2 = 3.30 + 3.35 * s
-        y3 = 3.30 + 3.75 * s
+        w0 = 3.92 * s
+        w1 = 3.65 * s
+        w2 = 2.65 * s
+        w3 = 1.18 * s
+        y0 = 3.22
+        y1 = 3.30 + 0.55 * s
+        y2 = 3.30 + 2.25 * s
+        y3 = 3.30 + 3.45 * s
+        y4 = 3.30 + 3.85 * s
         dome_rings.append([
             (-w0, y0, z),
             (-w1, y1, z),
             (-w2, y2, z),
-            (0.0, y3, z),
+            (-w3, y3, z),
+            (0.0, y4, z),
+            (w3, y3, z),
             (w2, y2, z),
             (w1, y1, z),
             (w0, y0, z),
@@ -235,41 +253,55 @@ def build_ark_mesh() -> ArkMesh:
         is_rib = i in (1, 3, 5)
         r0, r1 = dome_rings[i], dome_rings[i + 1]
         id0, id1 = dome_ids[i], dome_ids[i + 1]
-        for j in range(6):
+        for j in range(8):
             mx = 0.25 * (r0[j][0] + r0[j + 1][0] + r1[j][0] + r1[j + 1][0])
             my = 0.25 * (r0[j][1] + r0[j + 1][1] + r1[j][1] + r1[j + 1][1])
             hint = (mx, my - 2.6, 0.0)
-            if is_rib:
+            if j in (0, 7):
+                # Bronze architectural conservatory base sill ring
+                col, mat, em, tag = (DOME_SILL if not is_rib else DOME_RIB, MAT_METAL, 0.04, "hull")
+            elif is_rib:
                 col, mat, em, tag = (DOME_RIB, MAT_METAL, 0.0, "hull")
+            elif j in (3, 4):
+                # Sunlit warm golden-botanical upper conservatory crest
+                col, mat, em, tag = (DOME_CORE, MAT_GLOW, 0.42, "dome_core")
+            elif j in (2, 5):
+                col, mat, em, tag = (DOME_GLASS_B, MAT_GLOW, 0.36, "dome")
             else:
-                col = DOME_GLASS_B if j in (2, 3) else DOME_GLASS_A
-                mat, em, tag = (MAT_GLOW, 0.64, "dome")
+                col, mat, em, tag = (DOME_GLASS_A, MAT_GLOW, 0.32, "dome")
             mb.add_quad(id0[j], id0[j + 1], id1[j + 1], id1[j], col, mat, em, tag, hint)
 
     for end_idx, hint_z in ((0, -1.0), (-1, 1.0)):
         ids = dome_ids[end_idx]
-        cid = mb.add_vert(0.0, 3.40, dome_z[end_idx])
-        for j in range(6):
-            mb.add_tri(cid, ids[j], ids[j + 1], DOME_GLASS_A, MAT_GLOW, 0.56, "dome", (0.0, 0.2, hint_z))
+        cid = mb.add_vert(0.0, 3.45, dome_z[end_idx])
+        for j in range(8):
+            is_sill = j in (0, 7)
+            mb.add_tri(
+                cid, ids[j], ids[j + 1],
+                DOME_SILL if is_sill else DOME_GLASS_A,
+                MAT_METAL if is_sill else MAT_GLOW,
+                0.04 if is_sill else 0.36,
+                "hull" if is_sill else "dome",
+                (0.0, 0.2, hint_z),
+            )
 
     # ------------------------------------------------------------------
-    # 3. TIERED AFT COMMAND BRIDGE & LOW DORSAL SPINE KEEL
-    #    Architectural capital-ship superstructure (sleek & proportional, NOT a shark fin!)
+    # 3. TIERED AFT COMMAND BRIDGE & DORSAL COMMS SPIRE
     # ------------------------------------------------------------------
     tower_rings = [
-        [(-2.2, 2.8, -8.5), (2.2, 2.8, -8.5), (2.4, 2.3, -19.8), (-2.4, 2.3, -19.8)],
-        [(-1.5, 4.7, -10.8), (1.5, 4.7, -10.8), (1.6, 4.3, -20.5), (-1.6, 4.3, -20.5)],
-        [(-0.9, 5.5, -12.2), (0.9, 5.5, -12.2), (1.0, 5.2, -19.2), (-1.0, 5.2, -19.2)],
+        [(-2.3, 2.8, -8.4), (2.3, 2.8, -8.4), (2.5, 2.3, -19.8), (-2.5, 2.3, -19.8)],
+        [(-1.55, 4.75, -10.8), (1.55, 4.75, -10.8), (1.65, 4.35, -20.5), (-1.65, 4.35, -20.5)],
+        [(-0.92, 5.60, -12.2), (0.92, 5.60, -12.2), (1.02, 5.30, -19.2), (-1.02, 5.30, -19.2)],
     ]
 
     def _tower_style(seg: int, face: int):
         # Forward-facing bridge window slit on upper tier!
         if seg == 1 and face == 0:
-            return (PROW_GOLD, MAT_GLOW, 0.72, "window")
+            return (PROW_GOLD, MAT_GLOW, 0.78, "window")
         if face == 0:
-            return (HULL_TRIM, MAT_METAL, 0.06, "hull")
+            return (HULL_TRIM, MAT_METAL, 0.08, "hull")
         if face in (1, 3):
-            return (TOWER_WALL, MAT_METAL, 0.0, "hull")
+            return (TOWER_WALL if seg == 0 else TOWER_DARK, MAT_METAL, 0.0, "hull")
         return (HULL_LOWER, MAT_METAL, 0.0, "hull")
 
     mb.add_loft(
@@ -279,8 +311,20 @@ def build_ark_mesh() -> ArkMesh:
         cap_end=(HULL_TOP, MAT_METAL, 0.0, "hull", (0.0, 1.0, 0.0)),
     )
 
+    # Sleek tapered dorsal comms / telemetry fin-spire atop the aft command deck
+    spire_rings = [
+        [(-0.24, 5.35, -14.2), (0.24, 5.35, -14.2), (0.24, 5.25, -17.6), (-0.24, 5.25, -17.6)],
+        [(-0.12, 7.35, -15.6), (0.12, 7.35, -15.6), (0.12, 7.30, -17.1), (-0.12, 7.30, -17.1)],
+    ]
+    mb.add_loft(
+        spire_rings,
+        lambda _s, f: (HULL_TRIM if f == 0 else TOWER_DARK, MAT_METAL, 0.06 if f == 0 else 0.0, "hull"),
+        cap_start=None,
+        cap_end=(HULL_TRIM, MAT_METAL, 0.12, "hull", (0.0, 1.0, 0.0)),
+    )
+
     # ------------------------------------------------------------------
-    # 4. SWEPT ARMORED HABITAT WINGS & OUTBOARD ENGINE NACELLES
+    # 4. SWEPT ARMORED HABITAT WINGS, WINGLETS & OUTBOARD ENGINE NACELLES
     # ------------------------------------------------------------------
     for side in (-1.0, 1.0):
         w_sections = [
@@ -300,7 +344,7 @@ def build_ark_mesh() -> ArkMesh:
 
         def _wing_style(seg: int, face: int):
             if face == 0:
-                return (HULL_TRIM if seg == 0 else HULL_TOP, MAT_METAL, 0.05 if seg == 0 else 0.0, "hull")
+                return (HULL_TRIM if seg == 0 else HULL_TOP, MAT_METAL, 0.06 if seg == 0 else 0.0, "hull")
             if face == 1:
                 return (WING_TOP, MAT_METAL, 0.0, "hull")
             if face == 2:
@@ -312,6 +356,22 @@ def build_ark_mesh() -> ArkMesh:
             _wing_style,
             cap_start=None,
             cap_end=(HULL_TRIM, MAT_METAL, 0.10, "hull", (side, 0.0, 0.0)),
+        )
+
+        # Swept vertical wingtip stabilizer winglets
+        wx0 = 16.5 * side
+        wx1 = 17.5 * side
+        wl_rings = [
+            [(wx0 - 0.18 * side, -0.35, -9.2), (wx0 + 0.18 * side, -0.35, -9.2),
+             (wx0 + 0.18 * side, -0.35, -17.4), (wx0 - 0.18 * side, -0.35, -17.4)],
+            [(wx1 - 0.10 * side, 2.05, -13.0), (wx1 + 0.10 * side, 2.05, -13.0),
+             (wx1 + 0.10 * side, 1.85, -18.4), (wx1 - 0.10 * side, 1.85, -18.4)],
+        ]
+        mb.add_loft(
+            wl_rings,
+            lambda _s, f: (HULL_TRIM if f == 0 else TOWER_WALL, MAT_METAL, 0.06 if f == 0 else 0.0, "hull"),
+            cap_start=None,
+            cap_end=(HULL_TRIM, MAT_METAL, 0.10, "hull", (0.0, 1.0, 0.0)),
         )
 
         # Outboard Hover-Descent Engine Nacelle Pod at x = ±13.2
@@ -385,9 +445,11 @@ def build_ark_mesh() -> ArkMesh:
     normals = (raw_n / np.maximum(nlen, 1e-6)).astype(np.float32)
 
     tags = mb.tags
-    dome_mask = np.array([t == "dome" for t in tags], dtype=bool)
+    dome_mask = np.array([t in ("dome", "dome_core") for t in tags], dtype=bool)
+    dome_core_mask = np.array([t == "dome_core" for t in tags], dtype=bool)
     window_mask = np.array([t == "window" for t in tags], dtype=bool)
     engine_mask = np.array([t == "engine" for t in tags], dtype=bool)
+    conduit_mask = np.array([t == "conduit" for t in tags], dtype=bool)
 
     rear_thrusters = np.array([
         (-2.25,  0.72, -24.3, 1.15),
@@ -406,11 +468,14 @@ def build_ark_mesh() -> ArkMesh:
     ], dtype=np.float32)
 
     beacons = (
-        (-16.9, -0.2, -13.2, (1.00, 0.22, 0.18), 0.00),   # Port red wingtip
-        ( 16.9, -0.2, -13.2, (0.20, 0.94, 1.00), 0.50),   # Starboard cyan wingtip
-        (  0.0,  5.7, -15.6, (1.00, 0.84, 0.45), 0.25),   # Aft bridge tower strobe
-        (  0.0,  0.4,  25.1, (1.00, 0.82, 0.42), 0.75),   # Prow tip beacon
+        (-17.6,  2.15, -15.6, (1.00, 0.22, 0.18), 0.00),  # Port red winglet tip
+        ( 17.6,  2.15, -15.6, (0.20, 0.96, 1.00), 0.50),  # Starboard cyan winglet tip
+        (  0.0,  7.55, -16.3, (1.00, 0.84, 0.42), 0.25),  # Aft comms spire strobe
+        (  0.0,  0.40,  25.1, (1.00, 0.84, 0.44), 0.75),  # Prow tip beacon
     )
+    beacon_pts = np.array([[b[0], b[1], b[2]] for b in beacons], dtype=np.float32)
+    beacon_cols = np.array([b[3] for b in beacons], dtype=np.float32)
+    beacon_phases = np.array([b[4] * math.tau for b in beacons], dtype=np.float32)
 
     ph_pts = []
     ph_cols = []
@@ -451,6 +516,11 @@ def build_ark_mesh() -> ArkMesh:
         beacons=beacons,
         portholes=np.asarray(ph_pts, dtype=np.float32),
         porthole_cols=np.asarray(ph_cols, dtype=np.float32),
+        beacon_pts=beacon_pts,
+        beacon_cols=beacon_cols,
+        beacon_phases=beacon_phases,
+        dome_core_mask=dome_core_mask,
+        conduit_mask=conduit_mask,
     )
 
 
@@ -459,10 +529,14 @@ def ark_rotation_matrix(yaw: float, pitch: float, roll: float) -> np.ndarray:
     cy, sy = math.cos(yaw), math.sin(yaw)
     cp, sp = math.cos(pitch), math.sin(pitch)
     cr, sr = math.cos(roll), math.sin(roll)
-    rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
-    rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float32)
-    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float32)
-    return (ry @ (rx @ rz)).astype(np.float32)
+    return np.array(
+        [
+            [cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp],
+            [cp * sr,                 cp * cr,               -sp],
+            [-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp],
+        ],
+        dtype=np.float32,
+    )
 
 
 def transform_points(pts: np.ndarray, pos: np.ndarray, rot: np.ndarray, scale: float = 1.0) -> np.ndarray:
