@@ -181,7 +181,10 @@ christmas = [
   "LLM-tan Christmas—Cloud and Local friends trading gifts, clinking warm cocoa mugs, and gathering quietly around the candlelit Nativity under the white dove.",
   "Claude's still wrestling that strand of fairy lights on the ladder while Gemma gives 'helpful' directions from below. Never a dull winter night with this crew.",
 ]
-jets = ["Supersonic echelon cruising through twilight clouds. Clean lines, hot afterburners."]
+jetski = [
+  "Wave Race Jetskis—carving deep around red and yellow buoys across Twilight City swells while Kimi and Dipsy draft our cyan-magenta wakes.",
+  "Lean into the chop, catch the chevron ramp on the drop, and let the liquid breaks carry the splashdown.",
+]
 pacman = [
   "Chibi Pac-Party—even I can't stay cool when everyone's bouncing around as pastel Pac-orbs chasing cakes and trading heart-burst hugs.",
 ]

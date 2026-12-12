@@ -16,7 +16,7 @@ _REGISTRY_SPEC: tuple[tuple[str, str], ...] = (
     ("kart", "KartScene"),
     ("whiplash", "WhiplashScene"),
     ("christmas", "ChristmasScene"),
-    ("jets", "JetsScene"),
+    ("jetski", "JetskiScene"),
     ("pacman", "PacmanScene"),
     ("band", "BandScene"),
 )

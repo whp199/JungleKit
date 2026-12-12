@@ -136,7 +136,7 @@ talk = [
   "Every break in my crate is an original, played 1969-style by a drummer made of pure NumPy. Zero WAV files, 100% attitude, nyo~",
   "Press [m] for the stem mixer—drop the breaks out for two bars, let the sub growl, then slam them back in!",
   "Need more speed? Tap [>] and I'll hold the tempo 2 BPM faster, all the way up to 200! [/] hands it back to the set, {human}~ Nyo~",
-  "Press [l] to lock the style if you want Halftime dub over fighter jets. Honestly? Respect, nyo~",
+  "Press [l] to lock the style if you want Halftime dub while carving jetskis through Dolphin Park. Honestly? Respect, nyo~",
   "Press [b] to change the mood: Focus for working, Cruise for rolling, Rave for bigger drops and busier breaks, nyo~",
   "My headphones are glowing in sync with the 808 sub. Yeah, I built them myself—impressed yet, dummy? Nyo~",
 ]
@@ -214,9 +214,9 @@ christmas = [
   "Merry Christmas, {human}!! Cloud AND Local models under one dove-topped tree—okay, don't stare at Claude tangled in fairy lights on the step-ladder, I'm TOTALLY steadying it, nyo~",
   "Hot cocoa toasts, Chonk batting the low baubles, surprise VRAM plushies under the tree, and a candlelit Nativity by the fire... best holiday party ever, dummy~ Nyo~",
 ]
-jets = [
-  "Supersonic canyon run! Afterburners roaring on every kick drum—Mach 2 feels just like a liquid roller, nyo~",
-  "Locking onto the wingman's contrails! Watch the cockpit HUD flash when the snare snaps, nyo~",
+jetski = [
+  "Wave Race Jetskis!! Pass RIGHT of the red buoys, LEFT of the yellow ones—and watch me stomp a full backflip off that chevron ramp, nyo~",
+  "Salt spray in my goggles, MAX POWER gauge full, and Neon-nee eating my rooster-tail wake! Try to keep up across Dolphin Park, {human}, nyo~",
 ]
 pacman = [
   "Chibi Pac-Party!! Waka-waka-NYO~! Don't laugh at how round my beret looks—watch me chomp that strawberry shortcake before Chonk gets it!",

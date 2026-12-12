@@ -43,8 +43,8 @@ from junglekit.scenes import SCENES, SCENE_MAP, get_scene_class
 from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
-EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jets", "pacman", "band"]
-PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "pacman", "band")
+EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band"]
+PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band")
 STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
                 "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
 MOOD_LABELS = ["Focus", "Cruise", "Rave"]
