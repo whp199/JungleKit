@@ -13,9 +13,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.1.0)"
         type: string
-        default: "v2.0.0"
+        default: "v2.1.0"
 
 permissions:
   contents: write
@@ -57,6 +57,10 @@ jobs:
           $ver = .\dist\JungleKit.exe --version
           Write-Host "Version: $ver"
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $ver -notmatch [regex]::Escape($env:GITHUB_REF_NAME.TrimStart('v'))) {
+            Write-Error "Binary version '$ver' does not match tag '$($env:GITHUB_REF_NAME)'"
+            exit 1
+          }
 
           $listOut = .\dist\JungleKit.exe --list | Out-String
           Write-Host $listOut
@@ -68,7 +72,8 @@ jobs:
             }
           }
 
-          .\dist\JungleKit.exe --export-audio smoke.wav --minutes 0.08 --seed 42
+          $env:JUNGLEKIT_SAMPLES = "1"
+          .\dist\JungleKit.exe --export-audio smoke.wav --minutes 0.08 --seed 42 --start drop
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $wav = Get-Item smoke.wav
           Write-Host "Exported smoke.wav ($($wav.Length) bytes)"
@@ -92,10 +97,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "${{ inputs.release_tag }}" }
-          $notes = @"
+          $notes = @'
           ## JungleKit for Windows (`JungleKit.exe`)
 
           Standalone Windows 10/11 executable — no Python, WSL, or external audio player required.
+
+          ### Highlights
+          - **New Wave Race Jetskis scene (`8`)** — Wave Race 64-style 3D wave racing with Gemma, Neon, Kimi & Dipsy (`dolphin_park`, `sunset_bay`, `twilight_city`).
+          - **Visual & performance overhaul** — upgraded 3D visuals and major CPU optimizations across all 10 scenes, the shared 3D renderer, and terminal output.
+          - **Generative composer & 6 bundled sample packs** — tracks compose their own melodies, chord loops, song forms, break grooves, and bass lines, backed by bundled CC0/CC-BY recordings (hand percussion, jazz drum kit, Wurlitzer EP, two-voice vocals, chopped vocal lines, and DJ vinyl cuts).
+          - **Live tempo slider (`t`)** — hold any tempo from 40 to 400 BPM (with decimals) or press `/` to follow the set again.
 
           ### How to run
           1. Download **`JungleKit.exe`** below and double-click it.
@@ -103,12 +114,12 @@ jobs:
           3. Runs best in **Windows Terminal** (default on Windows 11) with full 24-bit TrueColor and native Windows audio (`winmm`).
 
           ### Quick keys
-          - `1`–`9`, `0` — switch between all 10 procedural 3D scenes (`7` Christmas, `9` Chibi Pac-Party, `0` LLM-tan Live Jam)
+          - `1`–`9`, `0` — switch between all 10 procedural 3D scenes (`7` Christmas, `8` Wave Race Jetskis, `9` Chibi Pac-Party, `0` LLM-tan Live Jam)
           - `v` — cycle scene variants
           - `r` — toggle **ASCII** / **HI-RES blocks** mode
-          - `g` / `b` — switch music style / mood (`space` for a drop/fill)
-          - `m` — open live stem mixer · `?` — help · `q` — quit
-          "@
+          - `g` / `b` — switch music style / mood (`space` for a drop, `f` for a fill)
+          - `t` — open tempo slider · `m` — open live stem mixer · `?` — help · `q` — quit
+          '@
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 

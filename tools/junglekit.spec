@@ -22,6 +22,7 @@ for py in pkg_root.rglob("*.py"):
 
 hiddenimports = sorted(pkg_modules | {"tomllib", "ctypes", "ctypes.wintypes"})
 assert "junglekit.scenes.christmas" in hiddenimports, f"missing scene modules: {hiddenimports}"
+assert "junglekit.scenes.jetski" in hiddenimports, f"missing jetski scene module: {hiddenimports}"
 assert "junglekit.audio.winmm" in hiddenimports, f"missing audio modules: {hiddenimports}"
 # the bank finds a builder by its name at run time ("sampkeys:phrase"): nothing imports these modules by name
 assert {"junglekit.audio.sampler", "junglekit.audio.sampkeys", "junglekit.audio.cuts"} <= set(hiddenimports), \
