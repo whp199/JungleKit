@@ -118,11 +118,19 @@ def _load_lib():
     return None
 
 
+# Blocks of sound kept in hand: about a quarter of a second, as much as a player on Linux has with its pipe (see
+# PIPE_BLOCKS in engine.py). With the three blocks of a low-latency stream a phone that is busy building sounds
+# and drawing dropped out every few seconds.
+BUFFER_BLOCKS = 12
+
+
 class AAudioSink:
     """Output sink backed by an open, started AAudioStream."""
 
-    def __init__(self, lib, stream, fmt: int = AAUDIO_FORMAT_PCM_I16, channels: int = 2, write_timeout_ns: int = 25_000_000):
+    def __init__(self, lib, stream, fmt: int = AAUDIO_FORMAT_PCM_I16, channels: int = 2, write_timeout_ns: int = 25_000_000,
+                 blocks: int = 3):
         self._lib = lib
+        self.delay = blocks + 1         # blocks a Telemetry waits, so that the picture lands with the sound
         self._stream = stream
         self._fmt = fmt
         self._channels = channels
@@ -189,11 +197,11 @@ def open_stream(sr: int = SR, channels: int = 2, block: int = BLOCK, _lib=None):
     try:
         lib.AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT)
         lib.AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED)
-        lib.AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY)
+        lib.AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE)
         lib.AAudioStreamBuilder_setSampleRate(builder, sr)
         lib.AAudioStreamBuilder_setChannelCount(builder, channels)
         lib.AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16)
-        lib.AAudioStreamBuilder_setBufferCapacityInFrames(builder, block * 4)
+        lib.AAudioStreamBuilder_setBufferCapacityInFrames(builder, block * (BUFFER_BLOCKS + 2))
         set_usage = getattr(lib, "AAudioStreamBuilder_setUsage", None)
         if set_usage is not None:
             set_usage(builder, AAUDIO_USAGE_MEDIA)
@@ -217,12 +225,12 @@ def open_stream(sr: int = SR, channels: int = 2, block: int = BLOCK, _lib=None):
             return None
 
         cap = int(lib.AAudioStream_getBufferCapacityInFrames(stream))
-        target = min(cap, block * 3) if cap > 0 else block * 3
+        target = min(cap, block * BUFFER_BLOCKS) if cap > 0 else block * BUFFER_BLOCKS
         if target > 0:
             lib.AAudioStream_setBufferSizeInFrames(stream, target)
         buf_size = int(lib.AAudioStream_getBufferSizeInFrames(stream))
 
-        prime_frames = min(buf_size if buf_size > 0 else block * 2, block * 2)
+        prime_frames = min(buf_size if buf_size > 0 else block * 2, block * BUFFER_BLOCKS // 2)
         if prime_frames > 0:
             sample_bytes = 4 if actual_fmt == AAUDIO_FORMAT_PCM_FLOAT else 2
             silence = bytes(prime_frames * channels * sample_bytes)
@@ -235,7 +243,8 @@ def open_stream(sr: int = SR, channels: int = 2, block: int = BLOCK, _lib=None):
             return None
 
         _log(f"aaudio: opened {actual_sr} Hz, {actual_ch} ch, fmt={actual_fmt}, buf={buf_size}/{cap}")
-        return AAudioSink(lib, stream, fmt=actual_fmt, channels=actual_ch)
+        return AAudioSink(lib, stream, fmt=actual_fmt, channels=actual_ch,
+                          blocks=max(1, round(buf_size / block)) if buf_size > 0 else BUFFER_BLOCKS)
     except Exception as e:
         _log(f"aaudio: setup failed: {e}")
         try:

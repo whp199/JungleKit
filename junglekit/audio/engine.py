@@ -1025,7 +1025,7 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
         mark = _server_mark()
         sink, name = _open_backend(backend)
         now = time.monotonic()
-        started = last_io = now
+        started = last_io = seen_at = now   # seen_at: when this loop last came round to the player
         fed = 0                             # bytes the player has taken since the note went up, or since its start
         pending: Any = b""
         held: deque = deque()
@@ -1123,6 +1123,9 @@ def audio_main(conn, init: dict, backend: str = "auto", ui_conn=None) -> None:
 
             n = sink.write(pending)
             now = time.monotonic()
+            if now - seen_at >= STALL_NOTE_SECS:
+                last_io = now               # this process stood still itself (it was stopped): not the player's doing
+            seen_at = now
             if n > 0:
                 if now - last_io >= STALL_NOTE_SECS:
                     _log(f"player {name} took no audio for {now - last_io:.1f} s")
