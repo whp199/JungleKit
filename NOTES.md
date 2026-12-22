@@ -773,6 +773,7 @@ python3 -I tests/compose_check.py   # the melodies, figures and bass lines track
 python3 -I tests/fuzz.py            # the app: every key, every scene, resizes, the command line
 python3 -I tests/encoder_check.py
 python3 -I tests/vterm_check.py
+python3 -I tests/hosted_check.py    # inside the Android app (android/)
 ```
 
 The measuring scripts used during this work lived in a temporary folder and are not part of the

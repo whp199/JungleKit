@@ -30,6 +30,9 @@ _TILDE_KEYS = {
     "1": "home", "2": "insert", "3": "delete", "4": "end",
     "5": "pgup", "6": "pgdn", "7": "home", "8": "end",
     "11": "f1", "12": "f2", "13": "f3", "14": "f4", "15": "f5",
+    # No key sends these: they are how the app around the terminal (android/) speaks to JungleKit
+    "90": "app-hide", "91": "app-show", "92": "app-hush", "93": "app-unhush",
+    "94": "app-peek",
 }
 _WIN_EXT_KEYS = {
     "H": "up", "P": "down", "K": "left", "M": "right",

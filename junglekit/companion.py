@@ -65,6 +65,7 @@ _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CTRL_ML = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _HEX = re.compile(r"#?(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
 _FIELD = re.compile(r"\{\{|\}\}|\{(\w+)\}")
+_KEY = re.compile(r"\[(?:\S|space|tab|esc|enter)\]", re.I)       # how a line names a key: "press [n]"
 
 
 def _num(v, default, lo=-math.inf, hi=math.inf):
@@ -102,6 +103,12 @@ def _clean_lines(node):
     if isinstance(node, list):
         return [s for s in (_CTRL_ML.sub(" ", o).strip() for o in node if isinstance(o, str)) if s]
     return None
+
+
+def _without_keys(node):
+    if isinstance(node, dict):
+        return {k: v for k, v in ((k, _without_keys(v)) for k, v in node.items()) if v}
+    return [s for s in node if not _KEY.search(s)]
 
 
 # =============================================================================
@@ -223,7 +230,8 @@ def draw_portrait(cv, portrait, x, y, state, t, bg=None):
 # Companion
 # =============================================================================
 class Companion:
-    def __init__(self, data, human_name=None):
+    def __init__(self, data, human_name=None, keys=True):
+        """``keys``: False where there is no keyboard: the lines that name a key are left out."""
         self.data = data = data if isinstance(data, dict) else {}
         self.id = _text(data.get("id"), "companion")
         self.name = _text(data.get("name"), self.id, 60)
@@ -235,6 +243,8 @@ class Companion:
         self.cps = _num(data.get("typing_cps"), 36.0, 5.0, 200.0)
         lines = data.get("lines")
         self.lines = _clean_lines(lines) if isinstance(lines, dict) else {}
+        if not keys:
+            self.lines = _without_keys(self.lines)
         self.portrait = Portrait(data.get("portrait", {"kind": "spark"}))
         self._recent = {}
         self.blink_at = 0.0

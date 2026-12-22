@@ -1,0 +1,7 @@
+.work/
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk
+*.jks

@@ -146,7 +146,7 @@ def hud_bottom_rows(cv, app, alpha) -> int:
     """How many bottom rows the HUD occupies right now (0, 1, or 2)."""
     if alpha <= 0.02:
         return 0
-    return 2 if cv.h >= 16 else 1
+    return 2 if cv.h >= 16 and not getattr(app, "hosted", False) else 1
 
 
 # =============================================================================
@@ -417,6 +417,8 @@ def _draw_key_hints(cv, app, y: int, alpha: float, now: float | None = None):
         ("c", "talk"),
     ]
     last = [("?", "help"), ("q", "quit")]
+    if getattr(app, "hosted", False):
+        hints, last = [], []            # the app has buttons for these: the row is for the tag alone
 
     def cells(items):
         return sum(len(k) + len(label) + 3 for k, label in items)
@@ -897,7 +899,7 @@ def draw_boot(cv, app, now):
                 cv.text(x + w - 2 - len(val_fit), yy, val_fit, WARN if is_warn else acc2)
     done_t = 0.30 + len(lines) * step
     if el > done_t and y + h - 2 > y + 2:
-        msg = "ready · press any key"
+        msg = "ready" if getattr(app, "hosted", False) else "ready · press any key"
         cv.text(x + max(2, (w - len(msg)) // 2), y + h - 2, _fit(msg, w - 4),
                 DIM if int(now * 2.0) % 2 else acc)
     return done_t

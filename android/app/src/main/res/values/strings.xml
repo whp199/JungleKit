@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">JungleKit</string>
+    <string name="unpacking">Getting ready… (first start only)</string>
+    <string name="unpack_failed">JungleKit could not unpack its files. Is the phone\'s storage full?\n\n%s</string>
+    <string name="channel">Playing</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="next">Next track</string>
+    <string name="close">Close</string>
+    <string name="drop">Drop</string>
+    <string name="scene_back">‹ Scene</string>
+    <string name="scene_on">Scene ›</string>
+    <string name="style">Style</string>
+    <string name="mood">Mood</string>
+</resources>

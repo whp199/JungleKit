@@ -27,6 +27,7 @@ IDLE_GAP = {1: (480, 900), 2: (200, 420), 3: (90, 180)}
 SCENE_LINE_P = {0: 0.0, 1: 0.30, 2: 0.65, 3: 0.95}
 FLASH_SECS = 1.0    # how long the HUD shows the tag of a fill, drop, next-track or tempo key
 LIVE_GRACE = 0.5    # seconds the last live telemetry stands in for frames that get no new block
+HIDDEN_DT = 0.25    # seconds between two looks at the music while nobody sees the screen
 # What the engine says is playing; the built-in pulse leaves these alone while it bridges a gap
 NOW_PLAYING_FIELDS = (
     "track_title", "track_index", "section", "section_bar", "section_bars", "key_name", "mix_title",
@@ -115,7 +116,8 @@ class App:
         cid = getattr(opts, "companion", None) or state.get("companion") or cfg.get("companion", "gemma")
         if cid not in self.companions:
             cid = "gemma" if "gemma" in self.companions else next(iter(self.companions))
-        self.companion = Companion(self.companions[cid], cfg.get("human_name") or None)
+        self.hosted = bool(os.environ.get("JUNGLEKIT_HOSTED"))   # an app with buttons of its own shows the terminal
+        self.companion = Companion(self.companions[cid], cfg.get("human_name") or None, keys=not self.hosted)
 
         # Scenes: the one asked for (command line, then config.toml), else the last session's
         self.scene_classes = SCENES
@@ -206,6 +208,8 @@ class App:
         self.boot_greeted = False
         self.started = time.time()
         self.sim_time = 0.0
+        self.hidden = False                  # that app is out of sight: nothing is drawn
+        self._title = ""                     # what it was last told is playing
         self.next_idle = self.started + self._idle_gap()
         self.cycle_at = self.started + self._cycle_secs()
         self.flash_tag = ""
@@ -420,8 +424,31 @@ class App:
         gap = IDLE_GAP.get(int(self.cfg.get("chattiness", 2)))
         return random.uniform(*gap) if gap else 1e12
 
+    # ------------------------------------------------------------------ the app around the terminal (android/)
+    def _host_key(self, what: str):
+        """hide / show: is the screen in sight; hush / unhush: fade the sound out before the app stops
+        all of JungleKit's processes to pause, and in again after it; peek: show the HUD for a while."""
+        if what in ("hide", "show"):
+            self.hidden = what == "hide"
+            self.enc.invalidate()
+        elif what == "peek":
+            self.hud_until = time.time() + float(self.cfg.get("hud_seconds", 8.0))
+        elif self.audio is not None:
+            self.audio.set_muted(what == "hush" or self.muted)
+
+    def _tell_title(self):
+        """The window title says what is playing; the app shows it on the lock screen."""
+        name = str(getattr(self._live, "track_title", "") or "")
+        title = f"{name} — {self.style_title} · {self.mood_label}" if name else ""
+        if title and title != self._title:
+            self._title = title
+            self.term.write(f"\x1b]2;{title}\x07")
+
     # ------------------------------------------------------------------ input
     def on_key(self, k: str, now: float):
+        if k.startswith("app-"):
+            self._host_key(k[4:])
+            return
         if self.screensaver:
             self.running = False
             return
@@ -431,7 +458,8 @@ class App:
                 self.boot_greeted = True
                 self.say("greeting", now=now)
             self.hud_until = now + float(self.cfg.get("hud_seconds", 8.0))
-            return
+            if not self.hosted:             # a button says what it does: it also does it
+                return
         if self.panel == "help":
             self.panel = None
             return
@@ -510,7 +538,8 @@ class App:
         elif k == "C":
             ids = sorted(self.companions)
             i = (ids.index(self.companion.id) + 1) % len(ids) if self.companion.id in ids else 0
-            self.companion = Companion(self.companions[ids[i]], self.cfg.get("human_name") or None)
+            self.companion = Companion(self.companions[ids[i]], self.cfg.get("human_name") or None,
+                                       keys=not self.hosted)
             self.say("greeting", now=now)
         elif k == "s":
             self.always_show_companion = not self.always_show_companion
@@ -756,6 +785,8 @@ class App:
             if a > 0.02:
                 ui.draw_hud(cv, self, a, now=now)
                 bottom_off = ui.hud_bottom_rows(cv, self, a)
+        if self.hosted and (a > 0.02 or self.panel == "boot"):
+            bottom_off = max(bottom_off, round(cv.h * 0.2))     # the app's buttons are up then
 
         if self.panel not in ("mixer", "help", "tempo") and cv.w >= 32 and cv.h >= 10:
             ui.draw_speech(cv, self, now, bottom_offset=bottom_off)
@@ -890,6 +921,7 @@ class App:
         next_frame = time.perf_counter()
         last = time.time()
         while self.running:
+            hidden = self.hidden
             keys = term.read_keys(max(0.0, next_frame - time.perf_counter()))
             now = time.time()
             for k in keys:
@@ -899,13 +931,23 @@ class App:
             if not self.running:
                 break
             pc = time.perf_counter()
+            if hidden and not self.hidden:
+                next_frame = pc                     # in sight again: draw at once
             if pc < next_frame:
+                continue
+            if self.hidden:
+                next_frame, last = pc + HIDDEN_DT, now
+                self._update_telemetry(now)
+                self._keep_audio(now)
+                self._tell_title()
                 continue
             next_frame = next_frame + frame_dt if pc - next_frame < frame_dt else pc + frame_dt
             dt = max(0.0, min(max(0.1, 1.5 * frame_dt), now - last))
             last = now
             self.step(dt, now)
             self._keep_audio(now)
+            if self.hosted:
+                self._tell_title()
             gain = self.draw(now)
             out = self.enc.encode(self.cv, gain)
             if out:

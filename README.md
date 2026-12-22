@@ -308,6 +308,7 @@ python3 -I tests/compose_check.py   # the melodies, figures and bass lines track
 python3 -I tests/fuzz.py            # the app: every key, every scene, resizes, the command line
 python3 -I tests/encoder_check.py   # the terminal encoder
 python3 -I tests/vterm_check.py     # the terminal emulator used by the tests
+python3 -I tests/hosted_check.py    # inside the Android app: its buttons, pauses and playing unseen
 ```
 
 The audio test plays into a silent stand-in player, so it makes no sound. `tools/audio_report.py`
@@ -329,6 +330,9 @@ JUNGLEKIT_SAMPLES=0 junglekit --seed 11 -g liquid --genre-variant cruise    # th
 
 JungleKit is free software under the GNU Affero General Public License, version 3 or later
 (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
+
+The terminal view of the Android app comes from Termux and is under the Apache License 2.0: see
+[android/terminal](android/terminal/README.md).
 
 The recordings in `junglekit/audio/samples/` have licences of their own: the hand percussion comes
 from the FreePats World Percussion set (CC0 1.0), the drum kit from Virtuosity Drums by Versilian
