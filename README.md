@@ -19,6 +19,9 @@ in place of the tine piano on about one track in six.
 Sister project of **StasisKit**: the same terminal framework and companions, for work and parties
 instead of sleep.
 
+Scene `9` is also a game of its own: **[Chibi Pac-Party](https://github.com/whp199/Pac-Party)**, a 3D
+maze game for Windows and Linux with music composed by JungleKit.
+
 ![JungleKit visual gallery](docs/gallery.png)
 
 ## Audio samples
