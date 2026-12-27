@@ -43,8 +43,8 @@ from junglekit.scenes import SCENES, SCENE_MAP, get_scene_class
 from junglekit.telemetry import GENRE_DEFAULT_BPMS, Telemetry
 
 
-EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band"]
-PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band")
+EXPECTED_SCENES = ["rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band", "canal"]
+PROCEDURAL_3D_SCENES = ("rave", "ark", "campfire", "snowboard", "kart", "whiplash", "christmas", "jetski", "pacman", "band", "canal")
 STYLE_TITLES = {"atmospheric": "Atmospheric", "liquid": "Liquid", "jungle": "Jungle",
                 "breakcore": "Drumfunk", "phonk": "Halftime", "drill": "Techstep"}
 MOOD_LABELS = ["Focus", "Cruise", "Rave"]
@@ -591,6 +591,7 @@ def test_headless_app_fuzz():
         scripted_batches.extend(([k], [], []))  # allow 0.25s fade-out to complete into each scene
     key_0_done_batch = len(scripted_batches) - 1
     scripted_batches += [
+        ["right"], [], [],              # step to 11th scene (canal)
         ["v"], ["V"],                   # scene variants
         ["l"], ["1"], ["l"],            # style lock toggle + switch
         ["g"], ["G"],                   # style cycle
@@ -656,7 +657,7 @@ def test_headless_app_fuzz():
     )
     assert not off_colour, f"colours out of [0,1] in the frames of key batches {off_colour}"
     assert set(EXPECTED_SCENES) <= visited_scenes, (
-        f"keys 1..9,0 did not visit all 10 scenes: missing {sorted(set(EXPECTED_SCENES) - visited_scenes)}"
+        f"keys 1..9,0 + right did not visit all 11 scenes: missing {sorted(set(EXPECTED_SCENES) - visited_scenes)}"
     )
     assert scene_at_zero == [EXPECTED_SCENES[9]], (
         f"key '0' landed on {scene_at_zero}, expected {[EXPECTED_SCENES[9]]}"

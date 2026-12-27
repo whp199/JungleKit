@@ -158,7 +158,7 @@ or restores the stem, `M` mutes everything, `R` resets the faders to the style's
 
 ## Scenes
 
-Ten scenes draw to the music: the kick, snare, bass and pad levels, the slice the break is
+Eleven scenes draw to the music: the kick, snare, bass and pad levels, the slice the break is
 playing, the chord, the section and the drops all reach the visuals about 47 times a second.
 
 | # | Key | Scene | Variants |
@@ -173,6 +173,7 @@ playing, the chord, the section and the drops all reach the visuals about 47 tim
 | 8 | `jetski` | Wave Race 64-style jetski racing with Gemma, Neon, Kimi & Dipsy over 3D swells | `dolphin_park`, `sunset_bay`, `twilight_city` |
 | 9 | `pacman` | Pac-Man-ified chibi LLM-tans eating cakes, sweets & sharing hugs | `pastel_bakery`, `neon_arcade`, `tea_garden` |
 | 10 (`0`) | `band` | all 7 LLM-tans jamming live on 3D drums, grand piano, synths, guitar, bass, keytar & violin | `jazz_lounge`, `rooftop_twilight`, `festival_dome` |
+| 11 | `canal` | rain-slick midnight canal, pulsing neon signs & drifting lantern skiff *(by Gemini Neon aboard StasisArk)* | `midnight_canal`, `harbour_fog`, `violet_arcade` |
 
 Each scene brings a style of its own when you change to it, or start on it with `-s` or
 `start_scene`; press `l` to keep the style you have. A plain start comes back in the style and mood

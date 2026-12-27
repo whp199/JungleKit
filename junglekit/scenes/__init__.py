@@ -19,6 +19,7 @@ _REGISTRY_SPEC: tuple[tuple[str, str], ...] = (
     ("jetski", "JetskiScene"),
     ("pacman", "PacmanScene"),
     ("band", "BandScene"),
+    ("canal", "CanalScene"),
 )
 
 SCENES: list[Type[Scene]] = []

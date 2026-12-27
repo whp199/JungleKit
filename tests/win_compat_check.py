@@ -227,7 +227,7 @@ def test_config_companions_and_scenes():
     for cid in ("gemma", "neon", "claude"):
         assert cid in comps, f"missing companion {cid}"
 
-    assert len(SCENES) == 10
+    assert len(SCENES) == 11
     cv = Canvas(100, 32)
     telem = Telemetry.synthetic(12.0, genre="liquid")
     for cls in SCENES:
@@ -238,7 +238,7 @@ def test_config_companions_and_scenes():
         for mode in ("ascii", "blocks"):
             sc.render(cv, mode, telem)
         sc.on_exit()
-    print("  [ok] Config, companions (gemma/neon/claude), and 10-scene ascii/blocks smoke")
+    print("  [ok] Config, companions (gemma/neon/claude), and 11-scene ascii/blocks smoke")
 
 
 def test_offline_wav_export():
