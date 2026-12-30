@@ -22,6 +22,10 @@ instead of sleep.
 Scene `9` is also a game of its own: **[Chibi Pac-Party](https://github.com/whp199/Pac-Party)**, a 3D
 maze game for Windows and Linux with music composed by JungleKit.
 
+*This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by any of the companies
+whose AI models inspired its characters, or the makers of the games its scenes nod to. Their names and
+trademarks belong to them.*
+
 ![JungleKit visual gallery](docs/gallery.png)
 
 ## Audio samples
